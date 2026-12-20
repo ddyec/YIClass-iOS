@@ -62,31 +62,67 @@ extension Notification.Name {
         let settings = await center.notificationSettings()
         guard !Task.isCancelled else { return }
         authorization = settings.authorizationStatus
+        let calendar = Calendar.current
         let existing = await center.pendingNotificationRequests()
         guard !Task.isCancelled else { return }
-        center.removePendingNotificationRequests(withIdentifiers: existing.filter { $0.identifier.hasPrefix(LessonReminderPlanner.identifierPrefix) }.map(\.identifier))
-        pendingCount = 0
-        guard enabled, [.authorized, .provisional, .ephemeral].contains(authorization) else { return }
+        let existingSnapshots = existing.map(Self.snapshot(from:))
+        guard enabled, [.authorized, .provisional, .ephemeral].contains(authorization) else {
+            let diff = LessonReminderPlanner.diff(existing: existingSnapshots, desired: [], calendar: calendar)
+            if !diff.removeIdentifiers.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: diff.removeIdentifiers)
+            }
+            if pendingCount != 0 {
+                pendingCount = 0
+            }
+            return
+        }
         let reminders = await Task.detached(priority: .utility) {
-            LessonReminderPlanner.reminders(data: data, leadMinutes: minutes)
+            LessonReminderPlanner.reminders(data: data, leadMinutes: minutes, calendar: calendar)
         }.value
         guard !Task.isCancelled else { return }
-        do {
-            for reminder in reminders {
-                try Task.checkCancellation()
+        let diff = LessonReminderPlanner.diff(existing: existingSnapshots, desired: reminders, calendar: calendar)
+        let result = await LessonReminderSync.apply(
+            diff: diff,
+            remove: { ids in
+                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
+            },
+            add: { reminder in
                 let content = UNMutableNotificationContent()
-                content.title = reminder.title; content.body = reminder.body; content.sound = .default
+                content.title = reminder.title
+                content.body = reminder.body
+                content.sound = .default
                 content.threadIdentifier = "yiclass.lessons"
                 content.userInfo = ["tableID": reminder.tableID.uuidString, "courseID": reminder.courseID.uuidString]
-                var components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: reminder.date)
-                components.timeZone = Calendar.current.timeZone
+                var components = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: reminder.date)
+                components.timeZone = calendar.timeZone
                 let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-                try await center.add(UNNotificationRequest(identifier: reminder.id, content: content, trigger: trigger))
-                pendingCount += 1
+                try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: reminder.id, content: content, trigger: trigger))
             }
-            issue = nil
-        } catch is CancellationError { }
-        catch { issue = "上课提醒未全部安排：\(error.localizedDescription)" }
+        )
+        guard !result.cancelled, !Task.isCancelled else { return }
+        if pendingCount != result.finalPendingCount {
+            pendingCount = result.finalPendingCount
+        }
+        issue = result.errorMessage.map { "上课提醒未全部安排：\($0)" }
+    }
+    private static func snapshot(from request: UNNotificationRequest) -> LessonReminderSnapshot {
+        let content = request.content
+        let tableID = content.userInfo["tableID"] as? String
+        let courseID = content.userInfo["courseID"] as? String
+        let triggerDate: LessonReminderTriggerDate?
+        if let calendarTrigger = request.trigger as? UNCalendarNotificationTrigger, !calendarTrigger.repeats {
+            triggerDate = LessonReminderTriggerDate(dateComponents: calendarTrigger.dateComponents)
+        } else {
+            triggerDate = nil
+        }
+        return LessonReminderSnapshot(
+            id: request.identifier,
+            title: content.title,
+            body: content.body,
+            tableID: tableID,
+            courseID: courseID,
+            trigger: triggerDate
+        )
     }
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {

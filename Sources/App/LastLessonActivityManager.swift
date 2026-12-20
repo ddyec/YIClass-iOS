@@ -13,6 +13,7 @@ import YIClassCore
     private var worker: Task<Void, Never>?
     private var boundary: Task<Void, Never>?
     private var generation = 0
+    @ObservationIgnored private var lastWrittenRecords: [WideLessonBridge.Record]?
     func setEnabled(_ value: Bool, data: AppData) {
         enabled = value
         UserDefaults.standard.set(value, forKey: "wideLastLesson.enabled")
@@ -28,7 +29,7 @@ import YIClassCore
         UserDefaults.standard.set(value, forKey: "lessonActivity.islandEnabled")
         refresh(data: data)
     }
-    func refresh(data: AppData) {
+    func refresh(data: AppData, reloadWidgets: Bool = true) {
         guard UIApplication.shared.applicationState == .active else { return }
         generation += 1
         let revision = generation
@@ -37,7 +38,7 @@ import YIClassCore
         worker = Task {
             await previous?.value
             guard revision == generation else { return }
-            await reconcile(data: data)
+            await reconcile(data: data, reloadWidgets: reloadWidgets)
         }
     }
     private struct Request {
@@ -45,7 +46,7 @@ import YIClassCore
         let state: LastLessonActivityAttributes.ContentState
         var start: Date { state.window.visibleFrom }
     }
-    private func reconcile(data: AppData) async {
+    private func reconcile(data: AppData, reloadWidgets: Bool) async {
         boundary?.cancel()
         let now = Date()
         let allowed = ActivityAuthorizationInfo().areActivitiesEnabled
@@ -101,11 +102,18 @@ import YIClassCore
                 retained.append(activity)
             } catch { issue = "实时活动未能启用，普通锁屏组件仍可使用：\(error.localizedDescription)" }
         }
-        do {
-            try WideLessonBridge.write(retained.filter { !$0.attributes.windowID.hasPrefix("daily-") }
-                .map { .init(activityID: $0.id, window: $0.content.state.window) })
-        } catch { issue = error.localizedDescription }
-        WidgetCenter.shared.reloadAllTimelines()
+        let records = retained.filter { !$0.attributes.windowID.hasPrefix("daily-") }
+            .map { WideLessonBridge.Record(activityID: $0.id, window: $0.content.state.window) }
+        let recordsChanged = records != lastWrittenRecords
+        if recordsChanged {
+            do {
+                try WideLessonBridge.write(records)
+                lastWrittenRecords = records
+            } catch { issue = error.localizedDescription }
+        }
+        if reloadWidgets || recordsChanged {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
         var dates = windows.flatMap { [$0.visibleFrom, $0.start, $0.end] }
         if allLessons { dates += day.lessons.flatMap { [$0.start, $0.end] } }
         if let next = dates.filter({ $0 > Date() }).min() {

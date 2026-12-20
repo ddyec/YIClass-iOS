@@ -267,13 +267,14 @@ actor AppStorePersistence {
         guard let revision = archive.revisions.first(where: { $0.id == id }) else { throw AppFailure("恢复记录不存在。") }
         try commit(revision.data, undoable: true, reason: "恢复历史记录")
     }
-
-    func syncWidgets(force: Bool = false) {
+    func syncWidgets(force: Bool = false, includeReminders: Bool = true) {
         guard isLoaded, !loadFailed else { return }
         let snapshot = data
         #if os(iOS)
-        LessonReminderManager.shared.refresh(data: snapshot)
-        LastLessonActivityManager.shared.refresh(data: snapshot)
+        if includeReminders {
+            LessonReminderManager.shared.refresh(data: snapshot)
+        }
+        LastLessonActivityManager.shared.refresh(data: snapshot, reloadWidgets: false)
         #endif
         if !force, lastSyncedWidgetData == snapshot { return }
         enqueue { [weak self] in
