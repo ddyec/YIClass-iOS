@@ -392,6 +392,28 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(plain["content"] as? String == "你好")
 }
 
+@Test func chatMessageKeepsUniqueStableIDsAndPreservesWireJSON() throws {
+    var first = ChatMessage(role: "user", content: "请按这份资料调整当前课表。")
+    let second = ChatMessage(role: "user", content: "请按这份资料调整当前课表。")
+    let originalID = first.id
+    #expect(first.id != second.id)
+    first.content = "修改后的内容"
+    #expect(first.id == originalID)
+
+    let encodedFirst = try JSONEncoder().encode(second)
+    let jsonObject = try #require(JSONSerialization.jsonObject(with: encodedFirst) as? [String: Any])
+    #expect(jsonObject["id"] == nil)
+    #expect(Set(jsonObject.keys) == ["role", "content"])
+    #expect(jsonObject["role"] as? String == "user")
+    #expect(jsonObject["content"] as? String == "请按这份资料调整当前课表。")
+
+    let decodedA = try JSONDecoder().decode(ChatMessage.self, from: encodedFirst)
+    let decodedB = try JSONDecoder().decode(ChatMessage.self, from: encodedFirst)
+    #expect(decodedA.id != decodedB.id)
+    #expect(decodedA.id != second.id)
+    #expect(decodedA.role == second.role && decodedA.content == second.content)
+}
+
 @Test func deepSeekRequestUsesVisionModelAndDisablesUnboundedThinking() throws {
     let messages = [ChatMessage(role: "user", content: "你好")]
     let request = AIChatRequest(model: "deepseek-chat", messages: messages, maxTokens: 16384, endpoint: URL(string: "https://api.deepseek.com/chat/completions")!)

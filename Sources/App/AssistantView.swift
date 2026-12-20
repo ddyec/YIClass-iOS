@@ -27,7 +27,7 @@ struct AssistantView: View {
     @AppStorage("ai.mode") private var modeName = AssistantMode.onDevice.rawValue
     @AppStorage("ai.endpoint") private var endpoint = "https://api.openai.com/v1/chat/completions"
     @AppStorage("ai.model") private var model = ""
-    @State private var input = ""
+    @State private var composerSync: ComposerDraftSync?
     @State private var messages: [ChatMessage] = []
     @State private var modelHistory: [ChatMessage] = []
     @State private var reply: AssistantReply?
@@ -39,7 +39,6 @@ struct AssistantView: View {
     @State private var selectedPlan: PlanSelection?
     @State private var photo: PhotosPickerItem?
     @State private var importing = false
-    @FocusState private var inputFocused: Bool
     @FocusState private var sourceFocused: Bool
     @State private var importStatus = ""
     @State private var importFilename = ""
@@ -52,12 +51,12 @@ struct AssistantView: View {
         NavigationStack {
             ScrollViewReader { reader in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
                         intro
-                        ForEach(Array(messages.enumerated()), id: \.offset) { _, message in
+                        ForEach(messages) { message in
                             VStack(alignment: .leading, spacing: 8) {
-                                if let image = message.images.first, let preview = UIImage(data: image.data) {
-                                    Image(uiImage: preview).resizable().scaledToFit().frame(maxHeight: 160)
+                                if let image = message.images.first {
+                                    AttachmentThumbnailView(image: image, maxHeight: 160)
                                 }
                                 Text(message.content).font(.subheadline).textSelection(.enabled)
                             }
@@ -104,16 +103,23 @@ struct AssistantView: View {
                     }
                 }
                 .onChange(of: messages.count) { _, _ in reader.scrollTo("end", anchor: .bottom) }
-                .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    AssistantComposerView(
+                        busy: busy,
+                        reading: reading,
+                        pendingImages: pendingImages,
+                        photo: $photo,
+                        draftSync: composerSync,
+                        onSend: { send($0, images: pendingImages) },
+                        onImportFile: { importing = true },
+                        onRemovePendingImages: { pendingImages = [] }
+                    )
+                }
                 .navigationTitle("课表助手")
                 .toolbar {
-                    ToolbarItemGroup(placement: .keyboard) {
-                        Spacer()
-                        Button("收起键盘", systemImage: "keyboard.chevron.compact.down") { inputFocused = false }
-                    }
                     if importMode { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("历史记录", systemImage: "clock.arrow.circlepath") { persistConversation(); inputFocused = false; historyShowing = true }
+                        Button("历史记录", systemImage: "clock.arrow.circlepath") { persistConversation(); syncComposer(dismissKeyboard: true); historyShowing = true }
                             .disabled(busy || reading)
                     }
                 }
@@ -164,7 +170,7 @@ struct AssistantView: View {
                 guard let value else { return }
                 cancelImport()
                 let token = UUID(); importID = token
-                inputFocused = false
+                syncComposer(dismissKeyboard: true)
                 importFilename = "课表截图"
                 importStatus = "正在识别图片…"
                 reading = true
@@ -195,7 +201,7 @@ struct AssistantView: View {
     }
     private func importChosenFile(_ url: URL) {
         cancelImport()
-        inputFocused = false
+        syncComposer(dismissKeyboard: true)
         importFilename = url.lastPathComponent
         importStatus = "正在读取文件…"
         reading = true
@@ -245,7 +251,7 @@ struct AssistantView: View {
             }
             if messages.isEmpty && !importMode {
                 Button("试试：我想每周安排两次自习，怎么选时间？") {
-                    input = "我想每周安排两次自习，怎么选时间？"
+                    syncComposer(text: "我想每周安排两次自习，怎么选时间？")
                 }.font(.subheadline)
             }
         }
@@ -273,59 +279,8 @@ struct AssistantView: View {
             }
         }
     }
-    private var composer: some View {
-        GlassPanel(inset: 8) {
-            VStack(alignment: .leading, spacing: 0) {
-                if !pendingImages.isEmpty {
-                    HStack {
-                        Label("已附原图", systemImage: "photo").font(.caption)
-                        Spacer()
-                        Button("移除") { pendingImages = [] }.font(.caption)
-                    }.padding(.horizontal, 4)
-                }
-                TextField("描述课程，或补充你的偏好…", text: $input, axis: .vertical).lineLimit(1...5)
-                    .focused($inputFocused)
-                    .padding(.horizontal, 4).padding(.top, 2).disabled(busy || reading)
-                HStack(alignment: .bottom, spacing: 8) {
-                    PhotosPicker(selection: $photo, matching: .images) {
-                        Label("截图", systemImage: "photo")
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 10).padding(.bottom, 6)
-                            .frame(minHeight: 44, alignment: .bottom)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).foregroundStyle(.tint)
-                        .accessibilityLabel("选择课表截图").disabled(busy || reading)
-                    Button { inputFocused = false; importing = true } label: {
-                        Label("文件", systemImage: "doc")
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 10).padding(.bottom, 6)
-                            .frame(minHeight: 44, alignment: .bottom)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).foregroundStyle(.tint)
-                        .accessibilityLabel("导入课表文件").disabled(busy || reading)
-                    Spacer(minLength: 0)
-                    if inputFocused {
-                        Button { inputFocused = false } label: {
-                            Image(systemName: "keyboard.chevron.compact.down")
-                                .font(.body)
-                                .padding(.bottom, 6)
-                                .frame(width: 44, height: 44, alignment: .bottom)
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain).foregroundStyle(.tint).accessibilityLabel("收起键盘")
-                    }
-                    Button { send(input, images: pendingImages) } label: {
-                        Image(systemName: "arrow.up").font(.body.weight(.semibold))
-                            .frame(width: 32, height: 32)
-                            .foregroundStyle(.white)
-                            .background(.indigo, in: Circle())
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .opacity(busy || reading || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1)
-                        .accessibilityLabel("发送")
-                        .disabled(busy || reading || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }.padding(.horizontal, 16).padding(.bottom, inputFocused ? 2 : 8)
+    private func syncComposer(text: String? = nil, dismissKeyboard: Bool = false) {
+        composerSync = ComposerDraftSync(text: text, dismissKeyboard: dismissKeyboard)
     }
     private func send(_ text: String, images: [ChatImage] = [], importing: Bool? = nil, display: String? = nil) {
         guard !busy else { return }
@@ -341,8 +296,8 @@ struct AssistantView: View {
         guard deliveredImages.reduce(0, { $0 + $1.data.count }) <= 25_000_000 else { localError = "图片过大，请减少图片后重试。"; return }
         let submission = AssistantSubmission(text: text, images: images, importing: planningImport, display: display ?? text)
         retrySubmission = nil
-        inputFocused = false
-        input = ""; pendingImages = []; busy = true; reply = nil; selections = [:]
+        syncComposer(text: "", dismissKeyboard: true)
+        pendingImages = []; busy = true; reply = nil; selections = [:]
         messages.append(ChatMessage(role: "user", content: submission.display, images: images))
         modelHistory.append(ChatMessage(role: "user", content: text, images: deliveredImages))
         persistConversation()
@@ -376,7 +331,7 @@ struct AssistantView: View {
                 if token == requestID {
                     localError = error.localizedDescription
                     retrySubmission = submission
-                    input = submission.display; pendingImages = images
+                    syncComposer(text: submission.display); pendingImages = images
                     modelHistory = Array(history.dropLast())
                     if messages.last?.role == "user" { messages.removeLast() }
                 }
@@ -389,7 +344,7 @@ struct AssistantView: View {
         if busy, modelHistory.last?.role == "user" {
             let canceled = modelHistory.removeLast()
             if messages.last?.role == "user" {
-                input = messages.removeLast().content
+                syncComposer(text: messages.removeLast().content)
                 pendingImages = canceled.images
             }
         }
@@ -406,10 +361,10 @@ struct AssistantView: View {
         persistConversation(); invalidatePlans()
         conversationID = conversation.id; messages = conversation.messages; modelHistory = conversation.modelHistory
         planningImport = conversation.importing; importTable = conversation.importTable
-        input = ""; pendingImages = []; retrySubmission = nil; historyShowing = false
+        syncComposer(text: "", dismissKeyboard: true); pendingImages = []; retrySubmission = nil; historyShowing = false
     }
     private func reset() {
-        persistConversation(); invalidatePlans(); messages = []; modelHistory = []; input = ""; importTable = nil
+        persistConversation(); invalidatePlans(); messages = []; modelHistory = []; syncComposer(text: "", dismissKeyboard: true); importTable = nil
         cancelImport(); photo = nil
         conversationID = UUID(); planningImport = importMode; pendingImages = []; retrySubmission = nil
         sourceImages = []; sourceText = ""; sourceGrid = nil
@@ -421,8 +376,8 @@ struct AssistantView: View {
                     Text("修改当前课表").tag(true)
                     Text("导入新课表").tag(false)
                 }.pickerStyle(.segmented)
-                if let image = sourceImages.first, let preview = UIImage(data: image.data) {
-                    Section("原图") { Image(uiImage: preview).resizable().scaledToFit().frame(maxHeight: 220).frame(maxWidth: .infinity) }
+                if let image = sourceImages.first {
+                    Section("原图") { AttachmentThumbnailView(image: image, maxHeight: 220).frame(maxWidth: .infinity) }
                 }
                 if !sourceChangesCurrent, let sourceGrid, sourceText == sourceGrid.source {
                     Section {
@@ -461,6 +416,94 @@ struct AssistantView: View {
                         }.disabled((sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sourceImages.isEmpty) || sourceText.count > 18_000)
                     }
                 }
+        }
+    }
+}
+
+private struct ComposerDraftSync: Equatable {
+    let id = UUID()
+    let text: String?
+    let dismissKeyboard: Bool
+}
+
+private struct AssistantComposerView: View {
+    let busy: Bool
+    let reading: Bool
+    let pendingImages: [ChatImage]
+    @Binding var photo: PhotosPickerItem?
+    let draftSync: ComposerDraftSync?
+    let onSend: (String) -> Void
+    let onImportFile: () -> Void
+    let onRemovePendingImages: () -> Void
+
+    @State private var input = ""
+    @FocusState private var inputFocused: Bool
+
+    var body: some View {
+        GlassPanel(inset: 8) {
+            VStack(alignment: .leading, spacing: 0) {
+                if !pendingImages.isEmpty {
+                    HStack {
+                        Label("已附原图", systemImage: "photo").font(.caption)
+                        Spacer()
+                        Button("移除") { onRemovePendingImages() }.font(.caption)
+                    }.padding(.horizontal, 4)
+                }
+                TextField("描述课程，或补充你的偏好…", text: $input, axis: .vertical).lineLimit(1...5)
+                    .focused($inputFocused)
+                    .padding(.horizontal, 4).padding(.top, 2).disabled(busy || reading)
+                HStack(alignment: .bottom, spacing: 8) {
+                    PhotosPicker(selection: $photo, matching: .images) {
+                        Label("截图", systemImage: "photo")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 10).padding(.bottom, 6)
+                            .frame(minHeight: 44, alignment: .bottom)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(.tint)
+                        .accessibilityLabel("选择课表截图").disabled(busy || reading)
+                    Button { inputFocused = false; onImportFile() } label: {
+                        Label("文件", systemImage: "doc")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 10).padding(.bottom, 6)
+                            .frame(minHeight: 44, alignment: .bottom)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(.tint)
+                        .accessibilityLabel("导入课表文件").disabled(busy || reading)
+                    Spacer(minLength: 0)
+                    if inputFocused {
+                        Button { inputFocused = false } label: {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.body)
+                                .padding(.bottom, 6)
+                                .frame(width: 44, height: 44, alignment: .bottom)
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).foregroundStyle(.tint).accessibilityLabel("收起键盘")
+                    }
+                    Button { onSend(input) } label: {
+                        Image(systemName: "arrow.up").font(.body.weight(.semibold))
+                            .frame(width: 32, height: 32)
+                            .foregroundStyle(.white)
+                            .background(.indigo, in: Circle())
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .opacity(busy || reading || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1)
+                        .accessibilityLabel("发送")
+                        .disabled(busy || reading || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, inputFocused ? 2 : 8)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("收起键盘", systemImage: "keyboard.chevron.compact.down") { inputFocused = false }
+            }
+        }
+        .onChange(of: draftSync) { _, sync in
+            guard let sync else { return }
+            if let text = sync.text { input = text }
+            if sync.dismissKeyboard { inputFocused = false }
         }
     }
 }

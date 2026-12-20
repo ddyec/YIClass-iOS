@@ -1,5 +1,8 @@
+import CoreGraphics
+import CryptoKit
 import Foundation
 import ImageIO
+import SwiftUI
 import UniformTypeIdentifiers
 import YIClassCore
 
@@ -27,5 +30,130 @@ enum ImageAttachment {
     }
     static func plainText(_ text: String) -> String {
         text.replacingOccurrences(of: #"(?m)^\[x=[^\]]+\]\s*"#, with: "", options: .regularExpression)
+    }
+}
+
+final class ImageThumbnailLoader: @unchecked Sendable, Equatable {
+    static let shared = ImageThumbnailLoader()
+
+    private final class Entry {
+        let image: CGImage
+        init(_ image: CGImage) { self.image = image }
+    }
+
+    private let cache = NSCache<NSString, Entry>()
+
+    init(totalCostLimit: Int = 32 * 1024 * 1024, countLimit: Int = 64) {
+        cache.totalCostLimit = totalCostLimit
+        cache.countLimit = countLimit
+    }
+
+    static func == (lhs: ImageThumbnailLoader, rhs: ImageThumbnailLoader) -> Bool {
+        lhs === rhs
+    }
+
+    static func maxPixelSize(forHeight maxHeight: CGFloat, displayScale: CGFloat) -> Int {
+        max(1, Int(ceil(maxHeight * max(displayScale, 1))))
+    }
+
+    static func cacheKey(for data: Data, maxPixelSize: Int) -> String {
+        let digest = SHA256.hash(data: data)
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "\(hex)-\(max(1, maxPixelSize))"
+    }
+
+    static func downsample(data: Data, maxPixelSize: Int) -> CGImage? {
+        let clamped = max(1, maxPixelSize)
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: clamped
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    func cachedThumbnail(for data: Data, maxPixelSize: Int) -> CGImage? {
+        guard !data.isEmpty else { return nil }
+        let key = Self.cacheKey(for: data, maxPixelSize: maxPixelSize) as NSString
+        return cache.object(forKey: key)?.image
+    }
+
+    func thumbnail(for data: Data, maxPixelSize: Int) async -> CGImage? {
+        let clamped = max(1, maxPixelSize)
+        guard !data.isEmpty else { return nil }
+        let work = Task.detached(priority: .userInitiated) { [self] () -> CGImage? in
+            guard !Task.isCancelled else { return nil }
+            let key = Self.cacheKey(for: data, maxPixelSize: clamped) as NSString
+            if let cached = self.cache.object(forKey: key)?.image {
+                return cached
+            }
+            guard let decoded = Self.downsample(data: data, maxPixelSize: clamped),
+                  !Task.isCancelled else {
+                return nil
+            }
+            let cost = max(1, decoded.bytesPerRow * decoded.height)
+            self.cache.setObject(Entry(decoded), forKey: key, cost: cost)
+            return decoded
+        }
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+}
+
+struct AttachmentThumbnailView: View {
+    let image: ChatImage
+    let maxHeight: CGFloat
+    var loader: ImageThumbnailLoader = .shared
+    @Environment(\.displayScale) private var displayScale
+    @State private var thumbnail: CGImage?
+    @State private var loadedRequest: ThumbnailRequest?
+
+    private struct ThumbnailRequest: Equatable {
+        let image: ChatImage
+        let maxPixelSize: Int
+    }
+
+    private var maxPixelSize: Int {
+        ImageThumbnailLoader.maxPixelSize(forHeight: maxHeight, displayScale: displayScale)
+    }
+
+    private var request: ThumbnailRequest {
+        ThumbnailRequest(image: image, maxPixelSize: maxPixelSize)
+    }
+
+    var body: some View {
+        let displayed: CGImage? = if loadedRequest == request {
+            thumbnail
+        } else {
+            loader.cachedThumbnail(for: image.data, maxPixelSize: maxPixelSize)
+        }
+        Group {
+            if let displayed {
+                Image(decorative: displayed, scale: displayScale)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxHeight: maxHeight)
+            }
+        }
+        .task(id: request) {
+            let current = request
+            if let cached = loader.cachedThumbnail(for: current.image.data, maxPixelSize: current.maxPixelSize) {
+                thumbnail = cached
+                loadedRequest = current
+                return
+            }
+            let decoded = await loader.thumbnail(for: current.image.data, maxPixelSize: current.maxPixelSize)
+            guard !Task.isCancelled else { return }
+            thumbnail = decoded
+            loadedRequest = current
+        }
     }
 }
