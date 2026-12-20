@@ -53,9 +53,11 @@ private final class AtomicCounter: @unchecked Sendable {
         let reviewThumb = await loader.thumbnail(for: largeAttachment.data, maxPixelSize: reviewPixels)
         precondition(reviewThumb != nil && max(reviewThumb!.width, reviewThumb!.height) <= reviewPixels && reviewThumb !== firstThumb)
         let corrupt = Data("not-an-image".utf8)
-        precondition(await loader.thumbnail(for: corrupt, maxPixelSize: targetPixels) == nil)
+        let corruptThumb = await loader.thumbnail(for: corrupt, maxPixelSize: targetPixels)
+        precondition(corruptThumb == nil)
         precondition(loader.cachedThumbnail(for: corrupt, maxPixelSize: targetPixels) == nil)
-        precondition(await loader.thumbnail(for: Data(), maxPixelSize: targetPixels) == nil)
+        let emptyThumb = await loader.thumbnail(for: Data(), maxPixelSize: targetPixels)
+        precondition(emptyThumb == nil)
         print("PASS: thumbnails downsample off-main-thread to bounded dimensions, reuse cache, keep ChatImage.data intact, and reject corrupt data")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yi-store-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }

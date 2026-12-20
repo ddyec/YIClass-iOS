@@ -130,11 +130,7 @@ struct AttachmentThumbnailView: View {
     }
 
     var body: some View {
-        let displayed: CGImage? = if loadedRequest == request {
-            thumbnail
-        } else {
-            loader.cachedThumbnail(for: image.data, maxPixelSize: maxPixelSize)
-        }
+        let displayed: CGImage? = loadedRequest == request ? thumbnail : nil
         Group {
             if let displayed {
                 Image(decorative: displayed, scale: displayScale)
@@ -145,11 +141,6 @@ struct AttachmentThumbnailView: View {
         }
         .task(id: request) {
             let current = request
-            if let cached = loader.cachedThumbnail(for: current.image.data, maxPixelSize: current.maxPixelSize) {
-                thumbnail = cached
-                loadedRequest = current
-                return
-            }
             let decoded = await loader.thumbnail(for: current.image.data, maxPixelSize: current.maxPixelSize)
             guard !Task.isCancelled else { return }
             thumbnail = decoded
