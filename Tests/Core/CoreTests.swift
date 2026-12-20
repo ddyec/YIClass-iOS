@@ -366,3 +366,129 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(changed[0].date.timeIntervalSince(old[0].date) == 3600)
     #expect(changed[0].id != old[0].id)
 }
+
+@Test func widgetLessonsAndRemindersCacheWeeklyBlocksAndStopAtLimit() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+    let monday = ScheduleEngine.monday(of: calendar.date(from: DateComponents(year: 2026, month: 9, day: 1))!, calendar: calendar)
+    let courses = (0..<20).map { index in
+        let day = (index % 7) + 1
+        let first = ((index % 5) * 2) + 1
+        return Course(name: "课程\(index)", location: "教室\(100 + index)",
+                      schedules: [CourseSchedule(weekday: day, periods: [first, first + 1], weekPattern: Array(1...60))])
+    }
+    let holidays = [calendar.date(byAdding: .day, value: 3, to: monday)!]
+    let table = Timetable(startDate: monday, totalWeeks: 60, holidays: holidays, courses: courses)
+    let data = AppData(timetables: [table], selectedID: table.id)
+
+    // Starting on Wednesday of week 1 for 14 days spans weeks 1, 2, and 3 (3 unique weeks).
+    let wednesday = calendar.date(byAdding: .day, value: 2, to: monday)!
+    var widgetWeeks: [Int] = []
+    let widgetLessons = WidgetSchedule.lessons(data: data, from: wednesday, days: 14, calendar: calendar) { t, w, c in
+        widgetWeeks.append(w)
+        return ScheduleEngine.blocks(table: t, week: w, calendar: c)
+    }
+    #expect(widgetWeeks == [1, 2, 3])
+    #expect(widgetLessons == WidgetSchedule.lessons(data: data, from: wednesday, days: 14, calendar: calendar))
+
+    // 20 courses/week reaches 60 reminders within the first 4 weeks and never scans weeks 5...60.
+    var reminderWeeks: [Int] = []
+    let reminders = LessonReminderPlanner.reminders(data: data, now: monday, leadMinutes: 10, limit: 100, calendar: calendar) { t, w, c in
+        reminderWeeks.append(w)
+        return ScheduleEngine.blocks(table: t, week: w, calendar: c)
+    }
+    #expect(reminders.count == 60)
+    #expect(Set(reminders.map(\.id)).count == 60)
+    #expect(reminderWeeks == [1, 2, 3, 4])
+
+    // Smaller limit stops even earlier.
+    var smallLimitWeeks: [Int] = []
+    let five = LessonReminderPlanner.reminders(data: data, now: monday, leadMinutes: 10, limit: 5, calendar: calendar) { t, w, c in
+        smallLimitWeeks.append(w)
+        return ScheduleEngine.blocks(table: t, week: w, calendar: c)
+    }
+    #expect(five.count == 5)
+    #expect(smallLimitWeeks == [1])
+    #expect(five.map(\.id) == Array(reminders.prefix(5)).map(\.id))
+}
+
+@Test func scheduleAndRemindersHandleDenseSparseHolidaysLeadMinutesAndDST() {
+    // 1. Dense timetable with same-start-time sorting, disjoint period runs, and non-midnight holiday.
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(secondsFromGMT: 0)!
+    let monday = utc.date(from: DateComponents(year: 2026, month: 10, day: 19))!
+    let tuesdayNoonHoliday = utc.date(byAdding: .hour, value: 36, to: monday)!
+    let beta = Course(name: "物理", location: "B201", schedules: [CourseSchedule(weekday: 1, periods: [1, 2, 5], weekPattern: [1]), CourseSchedule(weekday: 2, periods: [1, 2], weekPattern: [1])])
+    let alpha = Course(name: "代数", location: "", schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1])])
+    let denseTable = Timetable(startDate: monday, totalWeeks: 2, holidays: [tuesdayNoonHoliday], courses: [beta, alpha])
+    let denseData = AppData(timetables: [denseTable], selectedID: denseTable.id)
+
+    let blocks = ScheduleEngine.blocks(table: denseTable, week: 1, calendar: utc)
+    #expect(blocks.map { "\($0.weekday):\($0.first)-\($0.last):\($0.course.name)" } == [
+        "1:1-2:代数",
+        "1:1-2:物理",
+        "1:5-5:物理",
+    ])
+    let denseLessons = WidgetSchedule.lessons(data: denseData, from: monday, days: 7, calendar: utc)
+    #expect(denseLessons.map(\.course.name) == ["代数", "物理", "物理"])
+
+    // Lead-minute edge cases: 0, 60, and out-of-range / zero-limit.
+    let zeroLead = LessonReminderPlanner.reminders(data: denseData, now: monday, leadMinutes: 0, calendar: utc)
+    #expect(zeroLead.count == 3)
+    #expect(zeroLead[0].title == "代数开始上课")
+    #expect(zeroLead[0].body == "08:00–09:40")
+    #expect(zeroLead[1].title == "物理开始上课")
+    #expect(zeroLead[1].body == "08:00–09:40 · B201")
+    #expect(zeroLead[0].date == denseLessons[0].start)
+
+    let hourLead = LessonReminderPlanner.reminders(data: denseData, now: monday, leadMinutes: 60, calendar: utc)
+    #expect(hourLead.count == 3)
+    #expect(hourLead[0].title == "代数快上课了")
+    #expect(hourLead[0].date == denseLessons[0].start.addingTimeInterval(-3600))
+    #expect(LessonReminderPlanner.reminders(data: denseData, now: monday, leadMinutes: -1, calendar: utc).isEmpty)
+    #expect(LessonReminderPlanner.reminders(data: denseData, now: monday, leadMinutes: 61, calendar: utc).isEmpty)
+    #expect(LessonReminderPlanner.reminders(data: denseData, now: monday, limit: 0, calendar: utc).isEmpty)
+
+    // 2. Sparse semester with late-term holidays scans full horizon and returns all valid reminders.
+    let sparseCourse = Course(name: "研讨课", location: "研101", schedules: [
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 58]),
+        CourseSchedule(weekday: 5, periods: [3, 4], weekPattern: [58]),
+    ])
+    let week58Monday = ScheduleEngine.date(week: 58, weekday: 1, table: Timetable(startDate: monday, totalWeeks: 60), calendar: utc)
+    let sparseTable = Timetable(startDate: monday, totalWeeks: 60, holidays: [week58Monday], courses: [sparseCourse])
+    let sparseData = AppData(timetables: [sparseTable], selectedID: sparseTable.id)
+    let sparseReminders = LessonReminderPlanner.reminders(data: sparseData, now: monday, calendar: utc)
+    #expect(sparseReminders.count == 2)
+    #expect(sparseReminders[0].body == "08:00–09:40 · 研101")
+    #expect(sparseReminders[1].body == "10:00–11:40 · 研101")
+
+    // 3. DST spring-forward week (America/Los_Angeles: Sun 2026-03-08) and fall-back week (Sun 2026-11-01).
+    var la = Calendar(identifier: .gregorian)
+    la.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+    let springStart = la.date(from: DateComponents(year: 2026, month: 3, day: 2))!
+    let springHoliday = la.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 12))!
+    let dstCourse = Course(name: "跨夏令时", schedules: [
+        CourseSchedule(weekday: 7, periods: [1, 2], weekPattern: [1, 2]),
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [2]),
+    ])
+    let dstTable = Timetable(startDate: springStart, totalWeeks: 4, holidays: [springHoliday], courses: [dstCourse])
+    let dstData = AppData(timetables: [dstTable], selectedID: dstTable.id)
+    let dstReminders = LessonReminderPlanner.reminders(data: dstData, now: springStart, leadMinutes: 10, calendar: la)
+    #expect(dstReminders.count == 2)
+    let postDstMonday = la.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 7, minute: 50))!
+    #expect(dstReminders[0].date == postDstMonday)
+    #expect(dstReminders[0].body == "08:00–09:40")
+
+    let fallStart = la.date(from: DateComponents(year: 2026, month: 10, day: 26))!
+    let fallCourse = Course(name: "跨冬令时", schedules: [
+        CourseSchedule(weekday: 7, periods: [1, 2], weekPattern: [1]),
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [2]),
+    ])
+    let fallTable = Timetable(startDate: fallStart, totalWeeks: 2, courses: [fallCourse])
+    let fallData = AppData(timetables: [fallTable], selectedID: fallTable.id)
+    let fallReminders = LessonReminderPlanner.reminders(data: fallData, now: fallStart, leadMinutes: 10, calendar: la)
+    #expect(fallReminders.count == 2)
+    #expect(fallReminders[0].date == la.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 7, minute: 50))!)
+    #expect(fallReminders[1].date == la.date(from: DateComponents(year: 2026, month: 11, day: 2, hour: 7, minute: 50))!)
+    #expect(fallReminders.allSatisfy { $0.body == "08:00–09:40" })
+}
