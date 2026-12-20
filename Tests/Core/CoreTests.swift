@@ -97,6 +97,91 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(ScheduleEngine.blocks(table: Timetable(courses: [a, b]), week: 2).first?.course.name == "物理")
 }
 
+@Test func conflictCountHandlesBoundaryPeriodsAndWeeks() {
+    let minA = course("早一", day: 1, periods: [1], weeks: [1])
+    let minB = course("早二", day: 1, periods: [1], weeks: [1])
+    let maxA = course("晚一", day: 7, periods: [20], weeks: [60])
+    let maxB = course("晚二", day: 7, periods: [20], weeks: [60])
+    let disjointPeriod = course("不冲突节", day: 1, periods: [20], weeks: [1])
+    let disjointWeek = course("不冲突周", day: 1, periods: [1], weeks: [60])
+    let otherDay = course("不同天", day: 6, periods: [20], weeks: [60])
+    let bit64A = course("边界64A", day: 2, periods: [64], weeks: [64])
+    let bit64B = course("边界64B", day: 2, periods: [64], weeks: [64])
+    let bit63 = course("边界63", day: 2, periods: [63], weeks: [63])
+
+    #expect(ScheduleEngine.conflictCount(courses: []) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [minA]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [minA, minB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [maxA, maxB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [minA, disjointPeriod, disjointWeek]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [maxA, otherDay]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [bit64A, bit64B]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [bit64A, bit63]) == 0)
+}
+
+@Test func conflictCountHandlesMultiScheduleCoursesAndCountsPairsOnce() {
+    let a = Course(name: "高等数学", schedules: [
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2]),
+        CourseSchedule(weekday: 3, periods: [5, 6], weekPattern: [3, 4])
+    ])
+    let b = Course(name: "线性代数", schedules: [
+        CourseSchedule(weekday: 1, periods: [2, 3], weekPattern: [2, 3]),
+        CourseSchedule(weekday: 3, periods: [6, 7], weekPattern: [4, 5])
+    ])
+    let c = Course(name: "大学英语", schedules: [
+        CourseSchedule(weekday: 3, periods: [5], weekPattern: [3])
+    ])
+    let unscheduled = Course(name: "军事理论", schedules: [], unscheduledWeeks: [1, 2])
+
+    #expect(ScheduleEngine.conflictCount(courses: [a, b]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [a, b, c]) == 2)
+    #expect(ScheduleEngine.conflictCount(courses: [a, b, c, unscheduled]) == 2)
+}
+
+@Test func conflictCountFallsBackForOutOfRangePeriodsAndWeeks() {
+    let zeroPeriodA = course("零节A", day: 1, periods: [0], weeks: [1])
+    let zeroPeriodB = course("零节B", day: 1, periods: [0], weeks: [1])
+    let negativePeriod = course("负节", day: 1, periods: [-1], weeks: [1])
+    let highPeriodA = course("高节A", day: 1, periods: [65], weeks: [1])
+    let highPeriodB = course("高节B", day: 1, periods: [65], weeks: [1])
+    let mixedPeriodA = course("混合节A", day: 1, periods: [1, 65], weeks: [1])
+    let mixedPeriodB = course("混合节B", day: 1, periods: [2, 65], weeks: [1])
+    let mixedPeriodC = course("混合节C", day: 1, periods: [1, 66], weeks: [1])
+    let highWeekA = course("高周A", day: 2, periods: [1], weeks: [0, 65])
+    let highWeekB = course("高周B", day: 2, periods: [1], weeks: [65])
+    let highWeekC = course("高周C", day: 2, periods: [1], weeks: [66])
+    let emptySchedule = course("空节", day: 1, periods: [], weeks: [1])
+
+    #expect(ScheduleEngine.conflictCount(courses: [zeroPeriodA, zeroPeriodB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [zeroPeriodA, negativePeriod]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [highPeriodA, highPeriodB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [highPeriodA, course("一节", day: 1, periods: [1], weeks: [1])]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [mixedPeriodA, mixedPeriodB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [mixedPeriodA, mixedPeriodC]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [highWeekA, highWeekB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [highWeekB, highWeekC]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [zeroPeriodA, emptySchedule]) == 0)
+}
+
+@Test func conflictCountScalesForLargeTimetable() {
+    let courses: [Course] = (0..<500).map { i in
+        let uniqueMain = CourseSchedule(weekday: (i % 5) + 1, periods: [((i / 5) % 10) + 1], weekPattern: [(i / 50) + 1])
+        let secondary: CourseSchedule
+        if i < 20 {
+            secondary = CourseSchedule(weekday: 6, periods: [1, 2], weekPattern: Array(1...20))
+        } else {
+            secondary = CourseSchedule(weekday: 7, periods: [(i % 20) + 1], weekPattern: [(i / 20) + 1])
+        }
+        return Course(name: "课程\(i)", schedules: [uniqueMain, secondary])
+    }
+    var conflicts = 0
+    let elapsed = ContinuousClock().measure {
+        conflicts = ScheduleEngine.conflictCount(courses: courses)
+    }
+    #expect(conflicts == 190)
+    #expect(elapsed < .seconds(5))
+}
+
 @Test func holidaySuppressesOnlyThatDate() {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(secondsFromGMT: 0)!

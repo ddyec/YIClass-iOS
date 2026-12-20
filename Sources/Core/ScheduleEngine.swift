@@ -55,15 +55,65 @@ public enum ScheduleEngine {
         }
         return groups
     }
+    private struct PreparedSchedule {
+        let weekday: Int
+        let periodMask: UInt64
+        let weekMask: UInt64
+        let overflowPeriods: Set<Int>?
+        let overflowWeeks: Set<Int>?
+
+        init(_ schedule: CourseSchedule) {
+            weekday = schedule.weekday
+            (periodMask, overflowPeriods) = Self.mask(for: schedule.periods)
+            (weekMask, overflowWeeks) = Self.mask(for: schedule.weekPattern)
+        }
+
+        private static func mask(for values: [Int]) -> (UInt64, Set<Int>?) {
+            var bits: UInt64 = 0
+            var overflow: Set<Int>?
+            for value in values {
+                if (1...64).contains(value) {
+                    bits |= UInt64(1) << UInt64(value - 1)
+                } else if overflow == nil {
+                    overflow = [value]
+                } else {
+                    overflow?.insert(value)
+                }
+            }
+            return (bits, overflow)
+        }
+
+        private static func overlaps(_ lhsMask: UInt64, _ lhsOverflow: Set<Int>?,
+                                     _ rhsMask: UInt64, _ rhsOverflow: Set<Int>?) -> Bool {
+            if (lhsMask & rhsMask) != 0 { return true }
+            if let lhsOverflow, let rhsOverflow { return !lhsOverflow.isDisjoint(with: rhsOverflow) }
+            return false
+        }
+
+        func conflicts(with other: PreparedSchedule) -> Bool {
+            weekday == other.weekday
+                && Self.overlaps(periodMask, overflowPeriods, other.periodMask, other.overflowPeriods)
+                && Self.overlaps(weekMask, overflowWeeks, other.weekMask, other.overflowWeeks)
+        }
+    }
+
     public static func conflictCount(courses: [Course]) -> Int {
+        guard courses.count > 1 else { return 0 }
+        let prepared: [[PreparedSchedule]] = courses.map { course in
+            course.schedules.compactMap { schedule in
+                guard !schedule.periods.isEmpty, !schedule.weekPattern.isEmpty else { return nil }
+                return PreparedSchedule(schedule)
+            }
+        }
         var count = 0
-        for left in courses.indices {
-            for right in courses.indices where right > left {
-                if courses[left].schedules.contains(where: { a in
-                    courses[right].schedules.contains { b in
-                        a.weekday == b.weekday && !Set(a.periods).isDisjoint(with: b.periods)
-                            && !Set(a.weekPattern).isDisjoint(with: b.weekPattern)
-                    }
+        for left in 0..<(prepared.count - 1) {
+            let leftSchedules = prepared[left]
+            guard !leftSchedules.isEmpty else { continue }
+            for right in (left + 1)..<prepared.count {
+                let rightSchedules = prepared[right]
+                guard !rightSchedules.isEmpty else { continue }
+                if leftSchedules.contains(where: { a in
+                    rightSchedules.contains { b in a.conflicts(with: b) }
                 }) { count += 1 }
             }
         }
