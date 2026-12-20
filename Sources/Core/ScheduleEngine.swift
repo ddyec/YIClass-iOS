@@ -16,7 +16,10 @@ public enum ScheduleEngine {
         return calendar.date(byAdding: .day, value: -offset, to: day)!
     }
     public static func week(on date: Date, table: Timetable, calendar: Calendar = .current) -> Int {
-        let days = calendar.dateComponents([.day], from: monday(of: table.startDate, calendar: calendar),
+        week(on: date, semesterMonday: monday(of: table.startDate, calendar: calendar), calendar: calendar)
+    }
+    internal static func week(on date: Date, semesterMonday: Date, calendar: Calendar) -> Int {
+        let days = calendar.dateComponents([.day], from: semesterMonday,
                                           to: calendar.startOfDay(for: date)).day ?? 0
         return Int(floor(Double(days) / 7)) + 1
     }
@@ -25,22 +28,44 @@ public enum ScheduleEngine {
                       to: monday(of: table.startDate, calendar: calendar))!
     }
     public static func blocks(table: Timetable, week: Int, calendar: Calendar = .current) -> [CourseBlock] {
+        guard !table.courses.isEmpty else { return [] }
+        let semesterMonday = monday(of: table.startDate, calendar: calendar)
+        let holidayDays = Set(table.holidays.map { calendar.startOfDay(for: $0) })
+        let weekOffset = (week - 1) * 7
+        var isHoliday = [Bool](repeating: false, count: 8)
+        var hasActiveDay = false
+        for day in 1...7 {
+            let dayDate = calendar.date(byAdding: .day, value: weekOffset + day - 1, to: semesterMonday)!
+            let holiday = holidayDays.contains(calendar.startOfDay(for: dayDate))
+            isHoliday[day] = holiday
+            if !holiday { hasActiveDay = true }
+        }
+        guard hasActiveDay else { return [] }
+
         var blocks: [CourseBlock] = []
         for course in table.courses {
-            for day in 1...7 {
-                let date = date(week: week, weekday: day, table: table, calendar: calendar)
-                if table.holidays.contains(where: { calendar.isDate($0, inSameDayAs: date) }) { continue }
-                let periods = Set(course.schedules.filter { $0.weekday == day && $0.weekPattern.contains(week) }
-                    .flatMap(\.periods)).sorted()
-                var runs: [[Int]] = []
-                for period in periods {
-                    if let last = runs.last?.last, last + 1 == period { runs[runs.count - 1].append(period) }
-                    else { runs.append([period]) }
+            var periodsByDay = [[Int]](repeating: [], count: 8)
+            for schedule in course.schedules where (1...7).contains(schedule.weekday)
+                && !isHoliday[schedule.weekday]
+                && schedule.weekPattern.contains(week) {
+                periodsByDay[schedule.weekday].append(contentsOf: schedule.periods)
+            }
+            for day in 1...7 where !periodsByDay[day].isEmpty {
+                let periods = Set(periodsByDay[day]).sorted()
+                var runStart = periods[0]
+                var runEnd = periods[0]
+                for period in periods.dropFirst() {
+                    if runEnd + 1 == period {
+                        runEnd = period
+                    } else {
+                        blocks.append(CourseBlock(course: course, weekday: day, first: runStart, last: runEnd,
+                                                  key: "\(course.id)-\(day)-\(runStart)"))
+                        runStart = period
+                        runEnd = period
+                    }
                 }
-                for run in runs {
-                    blocks.append(CourseBlock(course: course, weekday: day, first: run[0], last: run.last!,
-                        key: "\(course.id)-\(day)-\(run[0])"))
-                }
+                blocks.append(CourseBlock(course: course, weekday: day, first: runStart, last: runEnd,
+                                          key: "\(course.id)-\(day)-\(runStart)"))
             }
         }
         return blocks.sorted { ($0.weekday, $0.first, $0.course.name) < ($1.weekday, $1.first, $1.course.name) }

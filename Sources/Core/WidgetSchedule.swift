@@ -69,21 +69,49 @@ public enum WidgetSchedule {
         return dates.sorted()
     }
     public static func lessons(data: AppData, from now: Date, days: Int = 14, calendar: Calendar = .current) -> [ScheduledLesson] {
-        guard let table = data.timetables.first(where: { $0.id == data.selectedID }) else { return [] }
+        lessons(data: data, from: now, days: days, calendar: calendar, blocksForWeek: ScheduleEngine.blocks)
+    }
+    internal static func lessons(data: AppData, from now: Date, days: Int = 14, calendar: Calendar = .current,
+                                 blocksForWeek: (Timetable, Int, Calendar) -> [CourseBlock]) -> [ScheduledLesson] {
+        guard days > 0, let table = data.timetables.first(where: { $0.id == data.selectedID }),
+              !table.courses.isEmpty else { return [] }
+        let periodByNumber = Dictionary(data.timeProfile.periods.map { ($0.period, $0) }, uniquingKeysWith: { first, _ in first })
+        let startDay = calendar.startOfDay(for: now)
+        let semesterMonday = ScheduleEngine.monday(of: table.startDate, calendar: calendar)
+        var weeklyBlocks: [Int: [Int: [CourseBlock]]] = [:]
         var result: [ScheduledLesson] = []
         for offset in 0..<days {
-            guard let day = calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: now)) else { continue }
-            let week = ScheduleEngine.week(on: day, table: table, calendar: calendar)
-            guard (1...table.totalWeeks).contains(week) else { continue }
+            guard let day = calendar.date(byAdding: .day, value: offset, to: startDay) else { continue }
+            let week = ScheduleEngine.week(on: day, semesterMonday: semesterMonday, calendar: calendar)
+            if week < 1 { continue }
+            if week > table.totalWeeks { break }
             let weekday = (calendar.component(.weekday, from: day) + 5) % 7 + 1
-            for block in ScheduleEngine.blocks(table: table, week: week, calendar: calendar) where block.weekday == weekday {
-                guard let first = data.timeProfile.periods.first(where: { $0.period == block.first }),
-                      let last = data.timeProfile.periods.first(where: { $0.period == block.last }),
-                      let start = calendar.date(bySettingHour: first.start / 60, minute: first.start % 60, second: 0, of: day),
-                      let end = calendar.date(bySettingHour: last.end / 60, minute: last.end % 60, second: 0, of: day), end > now else { continue }
-                result.append(ScheduledLesson(course: block.course, start: start, end: end))
+            let blocksByWeekday: [Int: [CourseBlock]]
+            if let cached = weeklyBlocks[week] {
+                blocksByWeekday = cached
+            } else {
+                let grouped = Dictionary(grouping: blocksForWeek(table, week, calendar), by: \.weekday)
+                weeklyBlocks[week] = grouped
+                blocksByWeekday = grouped
             }
+            guard let dayBlocks = blocksByWeekday[weekday] else { continue }
+            result.append(contentsOf: dayLessons(blocks: dayBlocks, on: day, now: now,
+                                                 periodByNumber: periodByNumber, calendar: calendar))
         }
         return result.sorted { $0.start == $1.start ? $0.course.name < $1.course.name : $0.start < $1.start }
+    }
+    internal static func dayLessons(blocks: [CourseBlock], on day: Date, now: Date,
+                                    periodByNumber: [Int: PeriodTime], calendar: Calendar) -> [ScheduledLesson] {
+        var result: [ScheduledLesson] = []
+        result.reserveCapacity(blocks.count)
+        for block in blocks {
+            guard let first = periodByNumber[block.first],
+                  let last = periodByNumber[block.last],
+                  let start = calendar.date(bySettingHour: first.start / 60, minute: first.start % 60, second: 0, of: day),
+                  let end = calendar.date(bySettingHour: last.end / 60, minute: last.end % 60, second: 0, of: day),
+                  end > now else { continue }
+            result.append(ScheduledLesson(course: block.course, start: start, end: end))
+        }
+        return result
     }
 }
