@@ -21,14 +21,15 @@ import YIClassCore
                 } else { RootView() }
             }
             .task {
+                await store.waitForInitialLoad()
                 if launchSync.handleLaunchTask(loadFailed: store.loadFailed) == .initialLaunch {
                     store.syncWidgets(includeReminders: false)
                     await LessonReminderManager.shared.start(data: store.data)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
-                if !store.loadFailed { LessonReminderManager.shared.refresh(data: store.data) }
-                if !store.loadFailed { LastLessonActivityManager.shared.refresh(data: store.data) }
+                if store.isLoaded, !store.loadFailed { LessonReminderManager.shared.refresh(data: store.data) }
+                if store.isLoaded, !store.loadFailed { LastLessonActivityManager.shared.refresh(data: store.data) }
             }
             .onChange(of: scenePhase) { _, phase in
                 let mapped: AppScenePhase
@@ -38,7 +39,7 @@ import YIClassCore
                 case .background: mapped = .background
                 @unknown default: mapped = .inactive
                 }
-                if launchSync.handleScenePhaseChange(mapped, loadFailed: store.loadFailed) == .foregroundRefresh {
+                if store.isLoaded, launchSync.handleScenePhaseChange(mapped, loadFailed: store.loadFailed) == .foregroundRefresh {
                     store.syncWidgets()
                 }
             }

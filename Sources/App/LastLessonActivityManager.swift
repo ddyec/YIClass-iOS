@@ -13,6 +13,7 @@ import YIClassCore
     private var worker: Task<Void, Never>?
     private var boundary: Task<Void, Never>?
     private var generation = 0
+    @ObservationIgnored private var lastWrittenRecords: [WideLessonBridge.Record]?
     func setEnabled(_ value: Bool, data: AppData) {
         enabled = value
         UserDefaults.standard.set(value, forKey: "wideLastLesson.enabled")
@@ -101,11 +102,16 @@ import YIClassCore
                 retained.append(activity)
             } catch { issue = "实时活动未能启用，普通锁屏组件仍可使用：\(error.localizedDescription)" }
         }
-        do {
-            try WideLessonBridge.write(retained.filter { !$0.attributes.windowID.hasPrefix("daily-") }
-                .map { .init(activityID: $0.id, window: $0.content.state.window) })
-        } catch { issue = error.localizedDescription }
-        if reloadWidgets {
+        let records = retained.filter { !$0.attributes.windowID.hasPrefix("daily-") }
+            .map { WideLessonBridge.Record(activityID: $0.id, window: $0.content.state.window) }
+        let recordsChanged = records != lastWrittenRecords
+        if recordsChanged {
+            do {
+                try WideLessonBridge.write(records)
+                lastWrittenRecords = records
+            } catch { issue = error.localizedDescription }
+        }
+        if reloadWidgets || recordsChanged {
             WidgetCenter.shared.reloadAllTimelines()
         }
         var dates = windows.flatMap { [$0.visibleFrom, $0.start, $0.end] }

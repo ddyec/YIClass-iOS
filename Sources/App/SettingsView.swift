@@ -97,7 +97,7 @@ struct SettingsView: View {
                         Text("各添加一个长方形的“课程安排”和“后续课程”，两门课会分别使用完整空间。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    Button("同步课表到小组件", systemImage: "arrow.triangle.2.circlepath") { store.syncWidgets() }
+                    Button("同步课表到小组件", systemImage: "arrow.triangle.2.circlepath") { store.syncWidgets(force: true) }
                     if let date = store.widgetLastSync { LabeledContent("最近同步") { Text(date, style: .time) } }
                     if let issue = store.widgetSyncIssue { Text(issue).font(.footnote).foregroundStyle(.secondary) }
                 }

@@ -20,11 +20,14 @@ struct LessonProvider: TimelineProvider {
         LessonEntry(date: Date(), displayDay: Date(), tableName: "我的课表", lessons: [], configured: false, syncIssue: nil)
     }
     func getSnapshot(in context: Context, completion: @escaping (LessonEntry) -> Void) {
-        completion(entry(at: Date(), result: SharedLibrary.readResult()))
+        let result = SharedLibrary.readResult()
+        let wideSnapshot = (try? result.get()) == nil ? WideLessonBridge.Snapshot() : WideLessonBridge.snapshot()
+        completion(entry(at: Date(), result: result, wideSnapshot: wideSnapshot))
     }
     func getTimeline(in context: Context, completion: @escaping (Timeline<LessonEntry>) -> Void) {
         let now = Date(), result = SharedLibrary.readResult()
         let data = try? result.get()
+        let wideSnapshot = data == nil ? WideLessonBridge.Snapshot() : WideLessonBridge.snapshot()
         let horizon = Calendar.current.date(byAdding: .day, value: 1, to: now)!
         var dates = data.map { WidgetSchedule.displayTimelineDates(data: $0, from: now, until: horizon) } ?? [now]
         if let data {
@@ -32,10 +35,10 @@ struct LessonProvider: TimelineProvider {
                 .filter { $0 > now && $0 < horizon }
             dates = Array(Set(dates)).sorted()
         }
-        let entries = dates.map { entry(at: $0, result: result) }
+        let entries = dates.map { entry(at: $0, result: result, wideSnapshot: wideSnapshot) }
         completion(Timeline(entries: entries, policy: .after(data == nil ? now.addingTimeInterval(15 * 60) : horizon)))
     }
-    private func entry(at date: Date, result: Result<AppData, AppFailure>) -> LessonEntry {
+    private func entry(at date: Date, result: Result<AppData, AppFailure>, wideSnapshot: WideLessonBridge.Snapshot) -> LessonEntry {
         let data = try? result.get()
         let issue: String?
         if case .failure(let error) = result { issue = error.localizedDescription } else { issue = nil }
@@ -44,7 +47,7 @@ struct LessonProvider: TimelineProvider {
                     lessons: schedule?.lessons ?? [], configured: data != nil, syncIssue: issue,
                     usesWideLastLesson: data.map { library in
                         guard let lessons = schedule?.lessons, lessons.count == 1 else { return false }
-                        return WideLessonBridge.covers(lessons[0], tableID: library.selectedID, at: date)
+                        return wideSnapshot.covers(lessons[0], tableID: library.selectedID, at: date)
                     } ?? false)
     }
 }
