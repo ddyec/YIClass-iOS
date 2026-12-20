@@ -3,6 +3,7 @@ import YIClassCore
 
 @main struct YIClassApp: App {
     @State private var store = AppStore()
+    @State private var launchSync = LaunchSyncCoordinator()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("appearance") private var appearance = AppearanceMode.system.rawValue
     var body: some Scene {
@@ -20,15 +21,26 @@ import YIClassCore
                 } else { RootView() }
             }
             .task {
-                if !store.loadFailed { await LessonReminderManager.shared.start(data: store.data) }
-                if !store.loadFailed { LastLessonActivityManager.shared.refresh(data: store.data) }
+                if launchSync.handleLaunchTask(loadFailed: store.loadFailed) == .initialLaunch {
+                    store.syncWidgets(includeReminders: false)
+                    await LessonReminderManager.shared.start(data: store.data)
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
                 if !store.loadFailed { LessonReminderManager.shared.refresh(data: store.data) }
                 if !store.loadFailed { LastLessonActivityManager.shared.refresh(data: store.data) }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { store.syncWidgets() }
+                let mapped: AppScenePhase
+                switch phase {
+                case .active: mapped = .active
+                case .inactive: mapped = .inactive
+                case .background: mapped = .background
+                @unknown default: mapped = .inactive
+                }
+                if launchSync.handleScenePhaseChange(mapped, loadFailed: store.loadFailed) == .foregroundRefresh {
+                    store.syncWidgets()
+                }
             }
             .environment(store)
             .tint(.indigo)

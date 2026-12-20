@@ -51,7 +51,6 @@ import YIClassCore
                 let loaded = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: file))
                 try loaded.validate(); data = loaded
             }
-            syncWidgets()
         } catch {
             self.error = "本地数据读取失败，原文件已保留。\(error.localizedDescription)"; loadFailed = true
         }
@@ -118,11 +117,13 @@ import YIClassCore
         guard let revision = archive.revisions.first(where: { $0.id == id }) else { throw AppFailure("恢复记录不存在。") }
         try commit(revision.data, undoable: true, reason: "恢复历史记录")
     }
-    func syncWidgets() {
+    func syncWidgets(includeReminders: Bool = true) {
         guard !loadFailed else { return }
         #if os(iOS)
-        LessonReminderManager.shared.refresh(data: data)
-        LastLessonActivityManager.shared.refresh(data: data)
+        if includeReminders {
+            LessonReminderManager.shared.refresh(data: data)
+        }
+        LastLessonActivityManager.shared.refresh(data: data, reloadWidgets: false)
         #endif
         do { try SharedLibrary.write(data); widgetSyncIssue = nil; widgetLastSync = Date(); WidgetCenter.shared.reloadAllTimelines() }
         catch { widgetSyncIssue = error.localizedDescription; widgetLastSync = nil }

@@ -28,7 +28,7 @@ import YIClassCore
         UserDefaults.standard.set(value, forKey: "lessonActivity.islandEnabled")
         refresh(data: data)
     }
-    func refresh(data: AppData) {
+    func refresh(data: AppData, reloadWidgets: Bool = true) {
         guard UIApplication.shared.applicationState == .active else { return }
         generation += 1
         let revision = generation
@@ -37,7 +37,7 @@ import YIClassCore
         worker = Task {
             await previous?.value
             guard revision == generation else { return }
-            await reconcile(data: data)
+            await reconcile(data: data, reloadWidgets: reloadWidgets)
         }
     }
     private struct Request {
@@ -45,7 +45,7 @@ import YIClassCore
         let state: LastLessonActivityAttributes.ContentState
         var start: Date { state.window.visibleFrom }
     }
-    private func reconcile(data: AppData) async {
+    private func reconcile(data: AppData, reloadWidgets: Bool) async {
         boundary?.cancel()
         let now = Date()
         let allowed = ActivityAuthorizationInfo().areActivitiesEnabled
@@ -105,7 +105,9 @@ import YIClassCore
             try WideLessonBridge.write(retained.filter { !$0.attributes.windowID.hasPrefix("daily-") }
                 .map { .init(activityID: $0.id, window: $0.content.state.window) })
         } catch { issue = error.localizedDescription }
-        WidgetCenter.shared.reloadAllTimelines()
+        if reloadWidgets {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
         var dates = windows.flatMap { [$0.visibleFrom, $0.start, $0.end] }
         if allLessons { dates += day.lessons.flatMap { [$0.start, $0.end] } }
         if let next = dates.filter({ $0 > Date() }).min() {
