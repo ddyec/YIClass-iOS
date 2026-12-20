@@ -366,3 +366,68 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(changed[0].date.timeIntervalSince(old[0].date) == 3600)
     #expect(changed[0].id != old[0].id)
 }
+
+@Test func wideLessonWindowCoversMatchesExactLessonFieldsAndTimeBounds() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let monday = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let start = calendar.date(bySettingHour: 8, minute: 0, second: 0, of: monday)!
+    let end = calendar.date(bySettingHour: 9, minute: 40, second: 0, of: monday)!
+    let visibleFrom = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: monday)!
+    let tableID = UUID()
+    let lessonCourse = Course(name: "高等数学", location: "理教101", teacher: "张老师",
+                              schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1])])
+    let lesson = ScheduledLesson(course: lessonCourse, start: start, end: end)
+    let window = WideLessonWindow(tableID: tableID, courseID: lessonCourse.id, name: lessonCourse.name,
+                                  location: lessonCourse.location, visibleFrom: visibleFrom, start: start, end: end)
+
+    #expect(window.covers(lesson, tableID: tableID, at: visibleFrom))
+    #expect(window.covers(lesson, tableID: tableID, at: start))
+    #expect(window.covers(lesson, tableID: tableID, at: end.addingTimeInterval(-1)))
+    #expect(!window.covers(lesson, tableID: tableID, at: visibleFrom.addingTimeInterval(-1)))
+    #expect(!window.covers(lesson, tableID: tableID, at: end))
+    #expect(!window.covers(lesson, tableID: UUID(), at: start))
+
+    var renamed = lessonCourse
+    renamed.name = "线性代数"
+    #expect(!window.covers(ScheduledLesson(course: renamed, start: start, end: end), tableID: tableID, at: start))
+
+    var relocated = lessonCourse
+    relocated.location = "理教202"
+    #expect(!window.covers(ScheduledLesson(course: relocated, start: start, end: end), tableID: tableID, at: start))
+
+    let differentCourse = Course(name: lessonCourse.name, location: lessonCourse.location,
+                                 schedules: lessonCourse.schedules)
+    #expect(!window.covers(ScheduledLesson(course: differentCourse, start: start, end: end), tableID: tableID, at: start))
+    #expect(!window.covers(ScheduledLesson(course: lessonCourse, start: start.addingTimeInterval(60), end: end), tableID: tableID, at: start))
+    #expect(!window.covers(ScheduledLesson(course: lessonCourse, start: start, end: end.addingTimeInterval(60)), tableID: tableID, at: start))
+}
+
+@Test func singleLessonTimelineEvaluatesFiveMinuteProgressTicksInMemory() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let monday = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let now = calendar.date(bySettingHour: 7, minute: 30, second: 0, of: monday)!
+    let horizon = calendar.date(byAdding: .day, value: 1, to: now)!
+    let lessonCourse = Course(name: "大学物理", location: "三教301",
+                              schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1])])
+    let table = Timetable(startDate: monday, courses: [lessonCourse])
+    let data = AppData(timetables: [table], selectedID: table.id)
+    let windows = WideLessonPlanner.windows(data: data, at: now, calendar: calendar)
+    #expect(windows.count == 1)
+
+    var dates = WidgetSchedule.displayTimelineDates(data: data, from: now, until: horizon, calendar: calendar)
+    dates += windows.flatMap { [$0.visibleFrom, $0.end] }.filter { $0 > now && $0 < horizon }
+    dates = Array(Set(dates)).sorted()
+    #expect(dates.count >= 20)
+
+    var coveredCount = 0
+    for date in dates {
+        let schedule = WidgetSchedule.daySchedule(data: data, at: date, calendar: calendar)
+        if schedule.lessons.count == 1, windows.contains(where: { $0.covers(schedule.lessons[0], tableID: data.selectedID, at: date) }) {
+            coveredCount += 1
+        }
+    }
+    #expect(coveredCount >= 20)
+}
+
