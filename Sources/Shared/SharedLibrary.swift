@@ -8,19 +8,26 @@ enum SharedLibrary {
     }
     static func read() -> AppData? { try? readResult().get() }
     static func readResult() -> Result<AppData, AppFailure> {
-        let candidates = files.sorted {
-            let first = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let second = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return first > second
-        }
-        guard !candidates.isEmpty else { return readResult(from: nil) }
-        var failure = readResult(from: candidates[0])
+        readResult(candidates: files)
+    }
+    static func readResult(
+        candidates files: [URL],
+        reader: (URL?) -> Result<AppData, AppFailure> = { SharedLibrary.readResult(from: $0) }
+    ) -> Result<AppData, AppFailure> {
+        let candidates = files.count <= 1 ? files : files
+            .map { url in
+                (url, (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+            }
+            .sorted { $0.1 > $1.1 }
+            .map(\.0)
+        guard !candidates.isEmpty else { return reader(nil) }
+        var failure: Result<AppData, AppFailure>?
         for file in candidates {
-            let result = readResult(from: file)
+            let result = reader(file)
             if case .success = result { return result }
             failure = result
         }
-        return failure
+        return failure ?? reader(nil)
     }
     static func readResult(from file: URL?) -> Result<AppData, AppFailure> {
         guard let file else { return .failure(AppFailure("小组件共享权限不可用，请检查重签时的 App Group。")) }
