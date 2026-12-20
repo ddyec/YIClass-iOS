@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import YIClassCore
 import UniformTypeIdentifiers
 
@@ -9,6 +11,40 @@ import UniformTypeIdentifiers
         precondition(attachment.data == png && attachment.mimeType == "image/png")
         precondition(ImageAttachment.plainText("[x=0.1 y=0.2 w=0.3 h=0.4] 关于调课的通知") == "关于调课的通知")
         print("PASS: original PNG is preserved byte-for-byte and OCR coordinates stay out of display text")
+        let width = 1200, height = 900
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let largeOutput = NSMutableData()
+        let destination = CGImageDestinationCreateWithData(largeOutput, UTType.png.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+        precondition(CGImageDestinationFinalize(destination))
+        let largePNG = largeOutput as Data
+        let originalCopy = Data(largePNG)
+        let largeAttachment = try await ImageAttachment.read(largePNG)
+        precondition(largeAttachment.data == originalCopy)
+        let loader = ImageThumbnailLoader(totalCostLimit: 4 * 1024 * 1024, countLimit: 8)
+        let targetPixels = ImageThumbnailLoader.maxPixelSize(forHeight: 160, displayScale: 2)
+        precondition(targetPixels == 320)
+        precondition(loader.cachedThumbnail(for: largeAttachment.data, maxPixelSize: targetPixels) == nil)
+        let firstThumb = await loader.thumbnail(for: largeAttachment.data, maxPixelSize: targetPixels)
+        precondition(firstThumb != nil)
+        precondition(max(firstThumb!.width, firstThumb!.height) <= targetPixels)
+        precondition(firstThumb!.width < width && firstThumb!.height < height)
+        precondition(largeAttachment.data == originalCopy)
+        let cachedThumb = loader.cachedThumbnail(for: largeAttachment.data, maxPixelSize: targetPixels)
+        precondition(cachedThumb != nil && cachedThumb === firstThumb)
+        let secondThumb = await loader.thumbnail(for: largeAttachment.data, maxPixelSize: targetPixels)
+        precondition(secondThumb != nil && secondThumb === firstThumb)
+        let reviewPixels = ImageThumbnailLoader.maxPixelSize(forHeight: 220, displayScale: 2)
+        let reviewThumb = await loader.thumbnail(for: largeAttachment.data, maxPixelSize: reviewPixels)
+        precondition(reviewThumb != nil && max(reviewThumb!.width, reviewThumb!.height) <= reviewPixels && reviewThumb !== firstThumb)
+        let corrupt = Data("not-an-image".utf8)
+        precondition(await loader.thumbnail(for: corrupt, maxPixelSize: targetPixels) == nil)
+        precondition(loader.cachedThumbnail(for: corrupt, maxPixelSize: targetPixels) == nil)
+        precondition(await loader.thumbnail(for: Data(), maxPixelSize: targetPixels) == nil)
+        print("PASS: thumbnails downsample off-main-thread to bounded dimensions, reuse cache, keep ChatImage.data intact, and reject corrupt data")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yi-store-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

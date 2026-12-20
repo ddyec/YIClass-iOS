@@ -15,14 +15,14 @@ public struct ChatToolCall: Codable, Sendable {
 }
 
 public struct ChatMessage: Codable, Sendable, Identifiable {
+    public let id: UUID
     public var role: String
     public var content: String
     public var images: [ChatImage]
     public var tool_calls: [ChatToolCall]?
     public var tool_call_id: String?
-    public var id: String { role + content }
-    public init(role: String, content: String, images: [ChatImage] = [], toolCalls: [ChatToolCall]? = nil, toolCallID: String? = nil) {
-        self.role = role; self.content = content; self.images = images; tool_calls = toolCalls; tool_call_id = toolCallID
+    public init(id: UUID = UUID(), role: String, content: String, images: [ChatImage] = [], toolCalls: [ChatToolCall]? = nil, toolCallID: String? = nil) {
+        self.id = id; self.role = role; self.content = content; self.images = images; tool_calls = toolCalls; tool_call_id = toolCallID
     }
     private enum Keys: String, CodingKey { case role, content, tool_calls, tool_call_id }
     private struct Part: Codable {
@@ -47,6 +47,7 @@ public struct ChatMessage: Codable, Sendable, Identifiable {
         }
     }
     public init(from decoder: any Decoder) throws {
+        id = UUID()
         let container = try decoder.container(keyedBy: Keys.self)
         role = try container.decodeIfPresent(String.self, forKey: .role) ?? "assistant"
         images = []
