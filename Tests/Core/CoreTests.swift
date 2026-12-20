@@ -366,3 +366,151 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(changed[0].date.timeIntervalSince(old[0].date) == 3600)
     #expect(changed[0].id != old[0].id)
 }
+
+@Test func singlePassWeekGridDerivationMatchesPerReadBaseline() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let start = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let holiday = ScheduleEngine.date(week: 1, weekday: 4, table: Timetable(startDate: start), calendar: calendar)
+    let profile = TimeProfile.standard
+    let daytimePeriodCount = profile.counts[0] + profile.counts[1]
+
+    let courses = [
+        course("高等数学", day: 1, periods: [1, 2], weeks: [1, 2]),
+        course("线性代数", day: 1, periods: [2, 3], weeks: [1, 2]),
+        course("大学英语", day: 1, periods: [3, 4], weeks: [1, 2]),
+        course("数据结构", day: 2, periods: [5, 6], weeks: [1, 2]),
+        course("计算机网络", day: 3, periods: [1, 2], weeks: [1, 2]),
+        course("假期课程", day: 4, periods: [1, 2], weeks: [1, 2]),
+        course("操作系统", day: 5, periods: [3, 4], weeks: [1, 2]),
+        course("周末晚课", day: 7, periods: [9, 10], weeks: [1, 2])
+    ]
+
+    for showWeekend in [true, false] {
+        let table = Timetable(startDate: start, showWeekend: showWeekend, holidays: [holiday], courses: courses)
+        let days = table.showWeekend ? 7 : 5
+
+        // Single-pass derivation (1x blocks + days x overlapGroups)
+        let blocks = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar)
+        let blocksByDay = Dictionary(grouping: blocks, by: \.weekday)
+        let dayGroups = Dictionary(uniqueKeysWithValues: (1...days).map { day in
+            (day, ScheduleEngine.overlapGroups(blocksByDay[day] ?? []))
+        })
+        let hasEveningCourses = blocks.contains { $0.last > daytimePeriodCount }
+        let canCollapseEvening = profile.counts[2] > 0 && !hasEveningCourses
+        let visibleCount = hasEveningCourses ? profile.periods.count : max(1, daytimePeriodCount)
+        let visiblePeriods = Array(profile.periods.prefix(visibleCount))
+        let maxLanes = (1...days).flatMap { (dayGroups[$0] ?? []).map(\.count) }.max() ?? 1
+
+        // Baseline per-read derivation
+        let baselineDayGroups = Dictionary(uniqueKeysWithValues: (1...days).map { day in
+            (day, ScheduleEngine.overlapGroups(ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).filter { $0.weekday == day }))
+        })
+        let baselineHasEvening = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).contains { $0.last > daytimePeriodCount }
+        let baselineCanCollapse = profile.counts[2] > 0 && !baselineHasEvening
+        let baselineVisible = Array(profile.periods.prefix(baselineHasEvening ? profile.periods.count : max(1, daytimePeriodCount)))
+        let baselineMaxLanes = (1...days).flatMap { day in
+            ScheduleEngine.overlapGroups(ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).filter { $0.weekday == day }).map(\.count)
+        }.max() ?? 1
+
+        #expect(dayGroups == baselineDayGroups)
+        #expect(dayGroups[4] == [])
+        #expect(hasEveningCourses == baselineHasEvening)
+        #expect(hasEveningCourses == true)
+        #expect(canCollapseEvening == baselineCanCollapse)
+        #expect(visiblePeriods == baselineVisible)
+        #expect(maxLanes == baselineMaxLanes)
+        #expect(maxLanes == 3)
+    }
+
+    // Empty timetable defaults to 1 lane and collapsible evening.
+    let emptyTable = Timetable(startDate: start, showWeekend: true, courses: [])
+    let emptyBlocks = ScheduleEngine.blocks(table: emptyTable, week: 1, calendar: calendar)
+    let emptyByDay = Dictionary(grouping: emptyBlocks, by: \.weekday)
+    let emptyGroups = Dictionary(uniqueKeysWithValues: (1...7).map { ($0, ScheduleEngine.overlapGroups(emptyByDay[$0] ?? [])) })
+    let emptyHasEvening = emptyBlocks.contains { $0.last > daytimePeriodCount }
+    let emptyCanCollapse = profile.counts[2] > 0 && !emptyHasEvening
+    let emptyMaxLanes = (1...7).flatMap { (emptyGroups[$0] ?? []).map(\.count) }.max() ?? 1
+    #expect(emptyHasEvening == false)
+    #expect(emptyCanCollapse == true)
+    #expect(emptyMaxLanes == 1)
+}
+
+@Test func singlePassWeekGridDerivationOutperformsRepeatedBaseline() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let start = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let profile = TimeProfile.standard
+    let daytimePeriodCount = profile.counts[0] + profile.counts[1]
+    let days = 7
+    let holidays = [
+        calendar.date(byAdding: .day, value: 14, to: start)!,
+        calendar.date(byAdding: .day, value: 21, to: start)!
+    ]
+    let courses: [Course] = (1...7).flatMap { day in
+        [
+            course("课程A-\(day)", day: day, periods: [1, 2], weeks: Array(1...16)),
+            course("课程B-\(day)", day: day, periods: [2, 3], weeks: Array(1...16)),
+            course("课程C-\(day)", day: day, periods: [5, 6], weeks: Array(1...16)),
+            course("课程D-\(day)", day: day, periods: [9, 10], weeks: [1, 3, 5, 7])
+        ]
+    }
+    let table = Timetable(startDate: start, showWeekend: true, holidays: holidays, courses: courses)
+    let iterations = 40
+    let clock = ContinuousClock()
+
+    var baselineChecksum = 0
+    var baselineVisibleChecks = 0
+    let baselineDuration = clock.measure {
+        for _ in 0..<iterations {
+            // 7x blocks + 7x overlapGroups in minimumLaneWidth
+            let maxLanes = (1...days).flatMap { day in
+                ScheduleEngine.overlapGroups(ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).filter { $0.weekday == day }).map(\.count)
+            }.max() ?? 1
+            // 6x blocks from visiblePeriods and canCollapseEvening reads in body
+            var visibleCount = 0
+            for _ in 0..<6 {
+                let hasEvening = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).contains { $0.last > daytimePeriodCount }
+                visibleCount = hasEvening ? profile.periods.count : max(1, daytimePeriodCount)
+            }
+            // 21x blocks (3 per day) + 7x overlapGroups across 7 dayColumn calls
+            var groupCount = 0
+            for day in 1...days {
+                let dayBlocks = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).filter { $0.weekday == day }
+                let groups = ScheduleEngine.overlapGroups(dayBlocks)
+                if ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).contains(where: { $0.last > daytimePeriodCount }) {
+                    baselineVisibleChecks += 1
+                }
+                if ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).contains(where: { $0.last > daytimePeriodCount }) {
+                    baselineVisibleChecks += 1
+                }
+                groupCount += groups.count
+            }
+            baselineChecksum &+= maxLanes &+ visibleCount &+ groupCount
+        }
+    }
+
+    var singlePassChecksum = 0
+    let singlePassDuration = clock.measure {
+        for _ in 0..<iterations {
+            // 1x blocks + 1x Dictionary(grouping:) + 7x overlapGroups
+            let blocks = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar)
+            let blocksByDay = Dictionary(grouping: blocks, by: \.weekday)
+            let dayGroups = Dictionary(uniqueKeysWithValues: (1...days).map { day in
+                (day, ScheduleEngine.overlapGroups(blocksByDay[day] ?? []))
+            })
+            let hasEvening = blocks.contains { $0.last > daytimePeriodCount }
+            let visibleCount = hasEvening ? profile.periods.count : max(1, daytimePeriodCount)
+            let maxLanes = (1...days).flatMap { (dayGroups[$0] ?? []).map(\.count) }.max() ?? 1
+            var groupCount = 0
+            for day in 1...days {
+                groupCount += (dayGroups[day] ?? []).count
+            }
+            singlePassChecksum &+= maxLanes &+ visibleCount &+ groupCount
+        }
+    }
+
+    #expect(baselineVisibleChecks == days * 2 * iterations)
+    #expect(singlePassChecksum == baselineChecksum)
+    #expect(singlePassDuration < baselineDuration)
+}
