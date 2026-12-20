@@ -70,16 +70,41 @@ private func gridTable() throws -> Timetable {
     let call = try request("get_schedule_dates", #"{"dates":["2026-09-29","2026-10-25"]}"#)
     let text = try AssistantTools.execute(call, table: table, profile: .standard, calendar: utcCalendar)
     let payload = try JSONSerialization.jsonObject(with: Data(text.utf8)) as! [String: Any]
-    let day = (payload["dates"] as! [[String: Any]])[0]
+    #expect(payload["timeProfile"] == nil)
+    let days = payload["dates"] as! [[String: Any]]
+    let day = days[0]
     #expect(day["holiday"] as? Bool == true)
-    #expect((day["effective"] as! [Any]).isEmpty)
+    #expect(day["effective"] == nil)
     let actual = try JSONDecoder().decode([CourseTransfer].self, from: JSONSerialization.data(withJSONObject: day["scheduled"]!))
     let expected = table.courses.filter { $0.schedules.contains { $0.weekday == 2 && $0.weekPattern.contains(5) } }
     #expect(Set(actual.compactMap(\.id)) == Set(expected.map(\.id)))
     #expect(actual.flatMap(\.schedules).flatMap(\.periods).contains(5))
     #expect(actual.contains { $0.name.contains("数学") })
+    let nonHoliday = days[1]
+    #expect(nonHoliday["holiday"] as? Bool == false)
+    #expect(nonHoliday["effective"] == nil)
+    #expect(nonHoliday["scheduled"] != nil)
     #expect(throws: (any Error).self) { _ = try AssistantTools.execute(request("get_schedule_dates", #"{"dates":["2026-02-30"]}"#), table: table, profile: .standard) }
     #expect(throws: (any Error).self) { _ = try AssistantTools.execute(request("read_file", #"{"paths":["library.json"]}"#), table: table, profile: .standard) }
+}
+
+@Test func promptContextEmbedsCompactJSONWhileDefaultExportRemainsPrettyPrinted() throws {
+    let table = try gridTable()
+    let prettyData = try TimetableTransfer.encode(table: table, profile: .standard)
+    let compactData = try TimetableTransfer.encode(table: table, profile: .standard, prettyPrinted: false)
+    let prettyText = String(decoding: prettyData, as: UTF8.self)
+    let compactText = String(decoding: compactData, as: UTF8.self)
+    #expect(prettyText.contains("\n  "))
+    #expect(!compactText.contains("\n"))
+    #expect(compactData.count < prettyData.count)
+    #expect(try TimetableTransfer.decode(compactData).table.courses == table.courses)
+    let now = try AssistantDateEdits.date("2026-09-29", calendar: utcCalendar)
+    let context = try AssistantPrompt.context(table: table, profile: .standard, now: now, calendar: utcCalendar)
+    let marker = "当前课表与统一时间（数据）：\n"
+    let range = try #require(context.range(of: marker))
+    let embedded = String(context[range.upperBound...])
+    #expect(embedded == compactText)
+    #expect(!embedded.contains("\n"))
 }
 
 @Test func noticeMovesAllPDFDaysAndPreservesOtherWeeksAndPendingCourses() throws {

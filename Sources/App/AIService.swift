@@ -66,12 +66,15 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
             try Task.checkCancellation()
             return try AssistantReply.parse(response.content, table: table, profile: profile)
         case .remote:
+            let key = try APIKeyStore.read()
+            let session = makeRemoteSession()
+            defer { session.invalidateAndCancel() }
             var turns = [ChatMessage(role: "system", content: AssistantPrompt.instructions + "\n" + context)] + messages
             var queriedDates = Set<String>()
             var repaired = false
             let requireLookup = AssistantTools.needsLookup(messages.last(where: { $0.role == "user" })?.content ?? "")
             for round in 0..<6 {
-                let turn = try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: APIKeyStore.read(), tools: AssistantTools.definitions, requireTool: round == 0 && requireLookup)
+                let turn = try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: key, session: session, tools: AssistantTools.definitions, requireTool: round == 0 && requireLookup)
                 try Task.checkCancellation()
                 if let calls = turn.tool_calls, !calls.isEmpty {
                     turns.append(turn)
@@ -107,13 +110,20 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
         }
     }
     static func test(endpoint: String, model: String, key: String) async throws -> String {
+        let session = makeRemoteSession()
+        defer { session.invalidateAndCancel() }
         let result = try await remoteTurn(messages: [ChatMessage(role: "user", content: "请只回复 OK")],
-                                      endpoint: endpoint, model: model, key: key, testing: true)
+                                      endpoint: endpoint, model: model, key: key, session: session, testing: true)
         guard !result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("接口返回空内容。") }
         return "连接成功 · \(model)"
     }
+    private static func makeRemoteSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 190
+        return URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
+    }
     private static func remoteTurn(messages: [ChatMessage], endpoint: String, model: String, key: String,
-                               testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false) async throws -> ChatMessage {
+                               session: URLSession, testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false) async throws -> ChatMessage {
             let endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
             let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -126,10 +136,6 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
             guard messages.flatMap(\.images).reduce(0, { $0 + $1.data.count }) <= 30_000_000 else {
                 throw AppFailure("本轮对话的原图合计过大，请开始新对话后重试。")
             }
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForResource = 190
-            let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
-            defer { session.invalidateAndCancel() }
             for attempt in 0..<2 {
                 try Task.checkCancellation()
                 let budget = testing ? 64 : (attempt == 0 ? 16_384 : 32_768)

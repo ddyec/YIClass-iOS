@@ -222,9 +222,10 @@ public struct AppData: Codable, Equatable, Sendable {
 }
 
 public enum JSONCoding {
-    public static func encoder() -> JSONEncoder {
+    public static func encoder(prettyPrinted: Bool = true) -> JSONEncoder {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; return encoder
+        encoder.outputFormatting = prettyPrinted ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        return encoder
     }
     public static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601; return decoder

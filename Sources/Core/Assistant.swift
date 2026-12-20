@@ -137,7 +137,7 @@ public enum AssistantPrompt {
     questions 与 plans 无内容时返回 []。applyDirectly:true 时必须没有问题、且恰好有一个完整 plan。
     """
     public static func context(table: Timetable, profile: TimeProfile, now: Date = Date(), calendar: Calendar = .current, focusText: String = "") throws -> String {
-        let data = try TimetableTransfer.encode(table: table, profile: profile)
+        let data = try TimetableTransfer.encode(table: table, profile: profile, prettyPrinted: false)
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = calendar; formatter.timeZone = calendar.timeZone; formatter.dateFormat = "yyyy-MM-dd HH:mm"
         let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]

@@ -26,7 +26,7 @@ public enum AssistantTools {
         text.range(of: #"今天|明天|后天|昨天|前天|本周|下周|上周|周[一二三四五六日天]|星期[一二三四五六日天]|\d{1,2}[月日号]|\d{4}-\d{2}-\d{2}|调课|搬课|移课"#, options: .regularExpression) != nil
     }
     public static let definitions: [AssistantToolDefinition] = [
-        AssistantToolDefinition(function: .init(name: "get_schedule_dates", description: "查询当前课表指定日期的完整课程 JSON（全天、原排课、有效课和停课状态）。查课或调课前先查源日及目标日。只读，不保存。", parameters: .init(properties: ["dates": .init(description: "1–30 个 yyyy-MM-dd 日期，含源日与目标日")], required: ["dates"]))),
+        AssistantToolDefinition(function: .init(name: "get_schedule_dates", description: "查询当前课表指定日期的完整课程 JSON（全天排课和停课状态）。查课或调课前先查源日及目标日。只读，不保存。", parameters: .init(properties: ["dates": .init(description: "1–30 个 yyyy-MM-dd 日期，含源日与目标日")], required: ["dates"]))),
         AssistantToolDefinition(function: .init(name: "get_course_records", description: "按 UUID 获取课程完整 JSON，包括所有周次、固定安排和未排时间。只读，不保存。", parameters: .init(properties: ["courseIDs": .init(description: "1–30 个当前课表课程 UUID")], required: ["courseIDs"])))
     ]
     public static func execute(_ call: ChatToolCall, table: Timetable, profile: TimeProfile,
@@ -39,7 +39,7 @@ public enum AssistantTools {
             guard Set(object.keys) == ["dates"], let dates = object["dates"], (1...30).contains(dates.count) else { throw AppFailure("请提供 1–30 个查询日期。") }
             struct Day: Encodable {
                 var date: String; var week: Int; var weekday: Int; var inSemester: Bool; var holiday: Bool
-                var scheduled: [CourseTransfer]; var effective: [CourseTransfer]
+                var scheduled: [CourseTransfer]
             }
             let days = try dates.map { value -> Day in
                 let date = try AssistantDateEdits.date(value, calendar: calendar)
@@ -56,10 +56,10 @@ public enum AssistantTools {
                     return CourseTransfer(course: copy)
                 } : []
                 return Day(date: value, week: week, weekday: weekday, inSemester: inside, holiday: holiday,
-                           scheduled: courses, effective: holiday ? [] : courses)
+                           scheduled: courses)
             }
-            struct Result: Encodable { var tableID: UUID; var dates: [Day]; var timeProfile: TimeProfile; var note: String }
-            output = try JSONEncoder().encode(Result(tableID: table.id, dates: days, timeProfile: profile, note: "这是执行前快照的真实记录。scheduled 是原排课，effective 排除停课日。未排时间不在固定日期内，查完整记录用 get_course_records。"))
+            struct Result: Encodable { var tableID: UUID; var dates: [Day]; var note: String }
+            output = try JSONEncoder().encode(Result(tableID: table.id, dates: days, note: "这是执行前快照的真实记录。scheduled 是当日全天原排课；holiday 为 true 时停课（当日无有效课）。课节时间见系统提示中的 timeProfile。未排时间不在固定日期内，查完整记录用 get_course_records。"))
         case "get_course_records":
             guard Set(object.keys) == ["courseIDs"], let values = object["courseIDs"], (1...30).contains(values.count) else { throw AppFailure("请提供 1–30 个课程 UUID。") }
             let ids = try values.map { value -> UUID in

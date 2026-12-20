@@ -1,10 +1,25 @@
 import Foundation
 
 public struct ChatImage: Equatable, Sendable {
-    public var data: Data
-    public var mimeType: String
-    public init(data: Data, mimeType: String) { self.data = data; self.mimeType = mimeType }
-    public var dataURL: String { "data:\(mimeType);base64," + data.base64EncodedString() }
+    public var data: Data {
+        didSet { cachedDataURL = Self.makeDataURL(data: data, mimeType: mimeType) }
+    }
+    public var mimeType: String {
+        didSet { cachedDataURL = Self.makeDataURL(data: data, mimeType: mimeType) }
+    }
+    private var cachedDataURL: String
+    public var dataURL: String { cachedDataURL }
+    public init(data: Data, mimeType: String) {
+        self.data = data
+        self.mimeType = mimeType
+        self.cachedDataURL = Self.makeDataURL(data: data, mimeType: mimeType)
+    }
+    public static func == (lhs: ChatImage, rhs: ChatImage) -> Bool {
+        lhs.data == rhs.data && lhs.mimeType == rhs.mimeType
+    }
+    private static func makeDataURL(data: Data, mimeType: String) -> String {
+        "data:\(mimeType);base64," + data.base64EncodedString()
+    }
 }
 
 public struct ChatToolCall: Codable, Sendable {

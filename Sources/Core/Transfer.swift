@@ -76,14 +76,14 @@ public enum TimetableTransfer {
         }
         return nil
     }
-    public static func encode(table: Timetable, profile: TimeProfile) throws -> Data {
+    public static func encode(table: Timetable, profile: TimeProfile, prettyPrinted: Bool = true) throws -> Data {
         try table.validate(profile: profile)
         let formatter = ISO8601DateFormatter()
         let envelope = Envelope(version: "3.0", name: table.name,
             settings: Settings(startDate: formatter.string(from: table.startDate), totalWeeks: table.totalWeeks,
                 showWeekend: table.showWeekend, holidays: table.holidays.map { formatter.string(from: $0) }),
             timeProfile: profile, courses: table.courses.map(CourseTransfer.init))
-        return try JSONCoding.encoder().encode(envelope)
+        return try JSONCoding.encoder(prettyPrinted: prettyPrinted).encode(envelope)
     }
     /// Normal import always keeps the user's shared time profile.
     public static func applying(_ preview: ImportPreview, to data: AppData, adoptTimes: Bool = false) throws -> AppData {

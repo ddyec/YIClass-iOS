@@ -1,4 +1,6 @@
 import Foundation
+import CoreGraphics
+import ImageIO
 import YIClassCore
 import UniformTypeIdentifiers
 
@@ -9,6 +11,48 @@ import UniformTypeIdentifiers
         precondition(attachment.data == png && attachment.mimeType == "image/png")
         precondition(ImageAttachment.plainText("[x=0.1 y=0.2 w=0.3 h=0.4] 关于调课的通知") == "关于调课的通知")
         print("PASS: original PNG is preserved byte-for-byte and OCR coordinates stay out of display text")
+        let width = 2400, height = 1600
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        pixels.withUnsafeMutableBufferPointer { buf in
+            for y in 0..<height {
+                let row = y * width * 4
+                let gBase = (y * 200) / height
+                for x in 0..<width {
+                    let idx = row + x * 4
+                    let grain = Int((UInt32(truncatingIfNeeded: x) &* 2654435761 ^ UInt32(truncatingIfNeeded: y) &* 2246822519) >> 24) & 31
+                    buf[idx] = UInt8(((x * 200) / width) + grain)
+                    buf[idx + 1] = UInt8(gBase + (grain >> 1))
+                    buf[idx + 2] = UInt8(120 + grain)
+                }
+            }
+        }
+        let cgImage = pixels.withUnsafeMutableBytes { ptr -> CGImage in
+            let context = CGContext(data: ptr.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            return context.makeImage()!
+        }
+        let oversizedPNG = NSMutableData()
+        let pngDest = CGImageDestinationCreateWithData(oversizedPNG, UTType.png.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(pngDest, cgImage, nil)
+        precondition(CGImageDestinationFinalize(pngDest))
+        let compressed = try await ImageAttachment.read(oversizedPNG as Data)
+        precondition(compressed.mimeType == "image/jpeg")
+        precondition(compressed.data.count < oversizedPNG.length)
+        let compressedSource = CGImageSourceCreateWithData(compressed.data as CFData, nil)!
+        let compressedProps = CGImageSourceCopyPropertiesAtIndex(compressedSource, 0, nil) as! [CFString: Any]
+        let outWidth = (compressedProps[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let outHeight = (compressedProps[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        precondition(max(outWidth, outHeight) <= ImageAttachment.maxPixelDimension)
+        let heicBuffer = NSMutableData()
+        if let heicDest = CGImageDestinationCreateWithData(heicBuffer, UTType.heic.identifier as CFString, 1, nil) {
+            CGImageDestinationAddImage(heicDest, cgImage, nil)
+            if CGImageDestinationFinalize(heicDest) {
+                let fromHEIC = try await ImageAttachment.read(heicBuffer as Data)
+                precondition(fromHEIC.mimeType == "image/jpeg")
+                precondition(fromHEIC.data.count < oversizedPNG.length)
+            }
+        }
+        print("PASS: oversized and HEIC images downscale to <= \(ImageAttachment.maxPixelDimension)px JPEG (\(oversizedPNG.length)B PNG -> \(compressed.data.count)B JPEG)")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yi-store-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

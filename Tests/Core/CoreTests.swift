@@ -307,6 +307,24 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(plain["content"] as? String == "你好")
 }
 
+@Test func chatImageCachesDataURLAcrossRepeatedReadsAndUpdatesOnMutation() throws {
+    let payload = Data(repeating: 0xAB, count: 4096)
+    var image = ChatImage(data: payload, mimeType: "image/jpeg")
+    let expected = "data:image/jpeg;base64," + payload.base64EncodedString()
+    #expect(image.dataURL == expected)
+    #expect(image.dataURL == expected)
+    let message = ChatMessage(role: "user", content: "检查通知", images: [image])
+    let firstEncode = try JSONEncoder().encode(message)
+    let secondEncode = try JSONEncoder().encode(message)
+    #expect(firstEncode == secondEncode)
+    image.mimeType = "image/png"
+    #expect(image.dataURL == "data:image/png;base64," + payload.base64EncodedString())
+    let updated = Data([1, 2, 3, 4])
+    image.data = updated
+    #expect(image.dataURL == "data:image/png;base64," + updated.base64EncodedString())
+    #expect(image == ChatImage(data: updated, mimeType: "image/png"))
+}
+
 @Test func deepSeekRequestUsesVisionModelAndDisablesUnboundedThinking() throws {
     let messages = [ChatMessage(role: "user", content: "你好")]
     let request = AIChatRequest(model: "deepseek-chat", messages: messages, maxTokens: 16384, endpoint: URL(string: "https://api.deepseek.com/chat/completions")!)
