@@ -20,13 +20,50 @@ enum SharedGroup {
         return identifiers.filter { $0.hasPrefix("group.") && !$0.contains("*") && seen.insert($0).inserted }
     }
 
-    static func containers() -> [(identifier: String, url: URL)] {
-        let profile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
-            .flatMap { try? Data(contentsOf: $0) }
-        return candidates(configured: Bundle.main.object(forInfoDictionaryKey: "YIClassAppGroup") as? String, profile: profile)
+    final class ContainerCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: [(identifier: String, url: URL)]?
+        private let loader: @Sendable () -> [(identifier: String, url: URL)]
+
+        init(loader: @escaping @Sendable () -> [(identifier: String, url: URL)]) {
+            self.loader = loader
+        }
+
+        func containers() -> [(identifier: String, url: URL)] {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached { return cached }
+            let resolved = loader()
+            cached = resolved
+            return resolved
+        }
+    }
+
+    static func resolveContainers(
+        configured: String?,
+        loadProfile: () -> Data?,
+        containerURL: (String) -> URL?
+    ) -> [(identifier: String, url: URL)] {
+        candidates(configured: configured, profile: loadProfile())
             .compactMap { identifier in
-                FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)
-                    .map { (identifier, $0) }
+                containerURL(identifier).map { (identifier, $0) }
             }
+    }
+
+    private static let sharedCache = ContainerCache {
+        resolveContainers(
+            configured: Bundle.main.object(forInfoDictionaryKey: "YIClassAppGroup") as? String,
+            loadProfile: {
+                Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+                    .flatMap { try? Data(contentsOf: $0) }
+            },
+            containerURL: {
+                FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
+            }
+        )
+    }
+
+    static func containers() -> [(identifier: String, url: URL)] {
+        sharedCache.containers()
     }
 }
