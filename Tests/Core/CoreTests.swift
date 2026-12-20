@@ -366,3 +366,26 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(changed[0].date.timeIntervalSince(old[0].date) == 3600)
     #expect(changed[0].id != old[0].id)
 }
+
+@Test func compactEncoderRoundTripsAndReducesSizeWhileExportStaysPrettyPrinted() throws {
+    let start = Date(timeIntervalSince1970: 1_788_220_800)
+    let courses = (1...8).map { index in
+        Course(name: "课程 \(index)", location: "教学楼 \(index)01", teacher: "教师 \(index)",
+               schedules: [CourseSchedule(weekday: ((index - 1) % 5) + 1, periods: [1, 2], weekPattern: Array(1...16))])
+    }
+    let table = Timetable(name: "秋季学期", startDate: start, totalWeeks: 20, showWeekend: true, courses: courses)
+    let data = AppData(timetables: [table], selectedID: table.id)
+    let pretty = try JSONCoding.encoder().encode(data)
+    let compact = try JSONCoding.compactEncoder().encode(data)
+    #expect(compact.count < pretty.count)
+    #expect(!compact.contains(UInt8(ascii: "\n")))
+    #expect(pretty.contains(UInt8(ascii: "\n")))
+    let decoded = try JSONCoding.decoder().decode(AppData.self, from: compact)
+    try decoded.validate()
+    #expect(decoded == data)
+    let exported = try TimetableTransfer.encode(table: table, profile: data.timeProfile)
+    #expect(exported.contains(UInt8(ascii: "\n")))
+    let preview = try TimetableTransfer.decode(exported)
+    #expect(preview.table.courses == table.courses)
+}
+

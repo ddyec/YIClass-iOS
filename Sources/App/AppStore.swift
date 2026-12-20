@@ -3,27 +3,111 @@ import Observation
 import WidgetKit
 import YIClassCore
 
+actor AppStorePersistence {
+    struct LoadResult: Sendable {
+        var data: AppData?
+        var loadError: String?
+        var archive: AssistantArchive?
+        var historyIssue: String?
+    }
+
+    private let file: URL
+    private var historyFile: URL { file.appendingPathExtension("history.json") }
+    private var backup: URL { file.appendingPathExtension("backup") }
+    private let widgetWriter: @Sendable (AppData) throws -> Void
+    private var historyDamaged = false
+
+    init(file: URL, widgetWriter: @escaping @Sendable (AppData) throws -> Void = { try SharedLibrary.write($0) }) {
+        self.file = file
+        self.widgetWriter = widgetWriter
+    }
+
+    func load() -> LoadResult {
+        var result = LoadResult()
+        do {
+            if FileManager.default.fileExists(atPath: file.path) {
+                let loaded = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: file))
+                try loaded.validate()
+                result.data = loaded
+            }
+        } catch {
+            result.loadError = "本地数据读取失败，原文件已保留。\(error.localizedDescription)"
+        }
+        if FileManager.default.fileExists(atPath: historyFile.path) {
+            do {
+                result.archive = try JSONCoding.decoder().decode(AssistantArchive.self, from: Data(contentsOf: historyFile))
+                historyDamaged = false
+            } catch {
+                historyDamaged = true
+                result.historyIssue = "历史记录读取失败，原文件将保留备份。"
+            }
+        }
+        return result
+    }
+
+    func recoverBackup() throws -> AppData {
+        let restored = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: backup))
+        try restored.validate()
+        let preserved = file.deletingLastPathComponent().appending(path: "library-damaged-\(UUID()).json")
+        try FileManager.default.copyItem(at: file, to: preserved)
+        try JSONCoding.compactEncoder().encode(restored).write(to: file, options: [.atomic, .completeFileProtection])
+        return restored
+    }
+
+    func writeLibrary(_ next: AppData, archive: AssistantArchive?) throws {
+        let encoded = try JSONCoding.compactEncoder().encode(next)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: file.path) {
+            try Data(contentsOf: file).write(to: backup, options: [.atomic, .completeFileProtection])
+        }
+        if let archive {
+            try writeArchive(archive)
+        }
+        try encoded.write(to: file, options: [.atomic, .completeFileProtection])
+    }
+
+    func writeArchive(_ history: AssistantArchive) throws {
+        try FileManager.default.createDirectory(at: historyFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if historyDamaged {
+            let preserved = historyFile.appendingPathExtension("damaged-\(UUID())")
+            try FileManager.default.copyItem(at: historyFile, to: preserved)
+            historyDamaged = false
+        }
+        try JSONCoding.compactEncoder().encode(history).write(to: historyFile, options: [.atomic, .completeFileProtection])
+    }
+
+    func writeWidgets(_ data: AppData) throws {
+        try widgetWriter(data)
+    }
+}
+
 @MainActor @Observable final class AppStore {
     private(set) var data = AppData.fresh()
     var error: String?
     private(set) var loadFailed = false
+    private(set) var isLoaded = false
     private(set) var undoData: AppData?
     private let file: URL
-    private var historyFile: URL { file.appendingPathExtension("history.json") }
-    private var historyDamaged = false
+    private let persistence: AppStorePersistence
+    @ObservationIgnored private var pendingWork: Task<Void, Never>?
+    @ObservationIgnored private var initialLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var workGeneration: UInt64 = 0
+    @ObservationIgnored private var lastSyncedWidgetData: AppData?
     private(set) var archive = AssistantArchive()
     private(set) var historyIssue: String?
     var conversations: [ConversationRecord] { archive.conversations }
     var revisions: [LibraryRevision] { archive.revisions }
-    private var backup: URL { file.appendingPathExtension("backup") }
     var table: Timetable { data.timetables.first { $0.id == data.selectedID }! }
     var profile: TimeProfile { data.timeProfile }
 
-    init(storageURL: URL? = nil) {
+    init(storageURL: URL? = nil, widgetWriter: (@Sendable (AppData) throws -> Void)? = nil) {
+        let writer: @Sendable (AppData) throws -> Void = widgetWriter ?? { try SharedLibrary.write($0) }
         #if DEBUG
         if CommandLine.arguments.contains("--ui-testing-demo") {
             // Isolate UI fixtures from real user data; this branch is absent from Release builds.
-            file = FileManager.default.temporaryDirectory.appending(path: "yi-ui-\(UUID()).json")
+            let demoFile = FileManager.default.temporaryDirectory.appending(path: "yi-ui-\(UUID()).json")
+            file = demoFile
+            persistence = AppStorePersistence(file: demoFile, widgetWriter: writer)
             let entries: [(String, String, Int, [Int], UInt32)] = [
                 ("高等数学", "教学楼 A301", 1, [1, 2], 0xFF637EEA),
                 ("大学英语", "外语楼 202", 2, [3, 4], 0xFF298F84),
@@ -41,66 +125,118 @@ import YIClassCore
                         schedules: [CourseSchedule(weekday: day, periods: periods, weekPattern: Array(1...20))])
                 })
             data = AppData(timetables: [table], selectedID: table.id)
+            isLoaded = true
             return
         }
         #endif
-        file = storageURL ?? URL.applicationSupportDirectory.appending(path: "YIClass", directoryHint: .isDirectory)
+        let resolvedFile = storageURL ?? URL.applicationSupportDirectory.appending(path: "YIClass", directoryHint: .isDirectory)
             .appending(path: "library.json")
-        do {
-            if FileManager.default.fileExists(atPath: file.path) {
-                let loaded = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: file))
-                try loaded.validate(); data = loaded
+        file = resolvedFile
+        let actor = AppStorePersistence(file: resolvedFile, widgetWriter: writer)
+        persistence = actor
+        enqueue { [weak self] in
+            let result = await actor.load()
+            guard let self else { return }
+            if let loadError = result.loadError {
+                self.error = loadError
+                self.loadFailed = true
+            } else {
+                if let loaded = result.data { self.data = loaded }
+                self.loadFailed = false
             }
-            syncWidgets()
-        } catch {
-            self.error = "本地数据读取失败，原文件已保留。\(error.localizedDescription)"; loadFailed = true
+            if let loadedArchive = result.archive {
+                self.archive = loadedArchive
+                self.historyIssue = nil
+            } else if let issue = result.historyIssue {
+                self.historyIssue = issue
+            }
+            self.isLoaded = true
+            if !self.loadFailed {
+                await self.performWidgetWriteIfNeeded(self.data, force: false)
+            }
         }
-        if FileManager.default.fileExists(atPath: historyFile.path) {
-            do { archive = try JSONCoding.decoder().decode(AssistantArchive.self, from: Data(contentsOf: historyFile)) }
-            catch { historyDamaged = true; historyIssue = "历史记录读取失败，原文件将保留备份。" }
+        initialLoadTask = pendingWork
+    }
+
+    func waitForInitialLoad() async {
+        await initialLoadTask?.value
+    }
+
+    func waitForPendingWrites() async {
+        while true {
+            let generation = workGeneration
+            guard let task = pendingWork else { return }
+            await task.value
+            if workGeneration == generation { return }
         }
     }
+
+    private func enqueue(_ operation: @escaping @Sendable @MainActor () async -> Void) {
+        workGeneration &+= 1
+        let previous = pendingWork
+        pendingWork = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+    }
+
     var damagedFile: URL { file }
+
     func recoverBackup() {
-        do {
-            let restored = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: backup))
-            try restored.validate()
-            let preserved = file.deletingLastPathComponent().appending(path: "library-damaged-\(UUID()).json")
-            try FileManager.default.copyItem(at: file, to: preserved)
-            try JSONCoding.encoder().encode(restored).write(to: file, options: [.atomic, .completeFileProtection])
-            data = restored; loadFailed = false; error = nil; syncWidgets()
-        } catch { self.error = "恢复失败：\(error.localizedDescription)" }
+        guard isLoaded else { return }
+        let actor = persistence
+        enqueue { [weak self] in
+            guard let self else { return }
+            do {
+                let restored = try await actor.recoverBackup()
+                self.data = restored
+                self.loadFailed = false
+                self.error = nil
+                #if os(iOS)
+                LessonReminderManager.shared.refresh(data: restored)
+                LastLessonActivityManager.shared.refresh(data: restored)
+                #endif
+                await self.performWidgetWriteIfNeeded(restored, force: true)
+            } catch {
+                self.error = "恢复失败：\(error.localizedDescription)"
+            }
+        }
     }
+
     private func commit(_ next: AppData, undoable: Bool = false, reason: String = "修改课表") throws {
+        guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
         guard !loadFailed else { throw AppFailure("请先恢复本地数据。") }
         try next.validate()
-        let encoded = try JSONCoding.encoder().encode(next)
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: file.path) {
-            try Data(contentsOf: file).write(to: backup, options: [.atomic, .completeFileProtection])
-        }
-        if next.timetables != data.timetables || next.timeProfile != data.timeProfile {
+        let previousData = data
+        var archiveToPersist: AssistantArchive?
+        if next.timetables != previousData.timetables || next.timeProfile != previousData.timeProfile {
             var history = archive
-            history.revisions.insert(LibraryRevision(title: reason, data: data), at: 0)
+            history.revisions.insert(LibraryRevision(title: reason, data: previousData), at: 0)
             history.revisions = Array(history.revisions.prefix(30))
-            try persistArchive(history)
+            archive = history
+            historyIssue = nil
+            archiveToPersist = history
         }
-        try encoded.write(to: file, options: [.atomic, .completeFileProtection])
-        undoData = undoable ? data : nil
+        undoData = undoable ? previousData : nil
         data = next
-        syncWidgets()
-    }
-    private func persistArchive(_ history: AssistantArchive) throws {
-        try FileManager.default.createDirectory(at: historyFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if historyDamaged {
-            let preserved = historyFile.appendingPathExtension("damaged-\(UUID())")
-            try FileManager.default.copyItem(at: historyFile, to: preserved)
-            historyDamaged = false
+        #if os(iOS)
+        LessonReminderManager.shared.refresh(data: next)
+        LastLessonActivityManager.shared.refresh(data: next)
+        #endif
+        let actor = persistence
+        let historySnapshot = archiveToPersist
+        enqueue { [weak self] in
+            do {
+                try await actor.writeLibrary(next, archive: historySnapshot)
+                await self?.performWidgetWriteIfNeeded(next, force: false)
+            } catch {
+                self?.error = error.localizedDescription
+            }
         }
-        try JSONCoding.encoder().encode(history).write(to: historyFile, options: [.atomic, .completeFileProtection])
-        archive = history; historyIssue = nil
     }
+
     func saveConversation(id: UUID, messages: [ChatMessage], modelHistory: [ChatMessage], importing: Bool, importTable: Timetable?) throws {
+        guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
         func withoutImages(_ messages: [ChatMessage]) -> [ChatMessage] {
             messages.suffix(100).map { message in
                 ChatMessage(role: message.role, content: message.content + (message.images.isEmpty ? "" : "\n[曾附原图，原图不存入历史，重新识图需再附图。]"))
@@ -112,20 +248,52 @@ import YIClassCore
         history.conversations.insert(ConversationRecord(id: id, title: title, date: Date(), messages: withoutImages(messages),
             modelHistory: withoutImages(modelHistory), importing: importing, importTable: importTable), at: 0)
         history.conversations = Array(history.conversations.prefix(20))
-        try persistArchive(history)
+        archive = history
+        historyIssue = nil
+        let actor = persistence
+        let historySnapshot = history
+        enqueue { [weak self] in
+            do {
+                try await actor.writeArchive(historySnapshot)
+            } catch {
+                self?.historyIssue = error.localizedDescription
+                self?.error = error.localizedDescription
+            }
+        }
     }
+
     func restoreRevision(_ id: UUID) throws {
+        guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
         guard let revision = archive.revisions.first(where: { $0.id == id }) else { throw AppFailure("恢复记录不存在。") }
         try commit(revision.data, undoable: true, reason: "恢复历史记录")
     }
-    func syncWidgets() {
-        guard !loadFailed else { return }
+
+    func syncWidgets(force: Bool = false) {
+        guard isLoaded, !loadFailed else { return }
+        let snapshot = data
         #if os(iOS)
-        LessonReminderManager.shared.refresh(data: data)
-        LastLessonActivityManager.shared.refresh(data: data)
+        LessonReminderManager.shared.refresh(data: snapshot)
+        LastLessonActivityManager.shared.refresh(data: snapshot)
         #endif
-        do { try SharedLibrary.write(data); widgetSyncIssue = nil; widgetLastSync = Date(); WidgetCenter.shared.reloadAllTimelines() }
-        catch { widgetSyncIssue = error.localizedDescription; widgetLastSync = nil }
+        if !force, lastSyncedWidgetData == snapshot { return }
+        enqueue { [weak self] in
+            await self?.performWidgetWriteIfNeeded(snapshot, force: force)
+        }
+    }
+
+    private func performWidgetWriteIfNeeded(_ snapshot: AppData, force: Bool) async {
+        guard !loadFailed else { return }
+        if !force, lastSyncedWidgetData == snapshot { return }
+        do {
+            try await persistence.writeWidgets(snapshot)
+            lastSyncedWidgetData = snapshot
+            widgetSyncIssue = nil
+            widgetLastSync = Date()
+            WidgetCenter.shared.reloadAllTimelines()
+        } catch {
+            widgetSyncIssue = error.localizedDescription
+            widgetLastSync = nil
+        }
     }
     private(set) var widgetLastSync: Date?
     private(set) var widgetSyncIssue: String?
