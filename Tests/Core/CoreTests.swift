@@ -97,6 +97,91 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(ScheduleEngine.blocks(table: Timetable(courses: [a, b]), week: 2).first?.course.name == "物理")
 }
 
+@Test func conflictCountHandlesBoundaryPeriodsAndWeeks() {
+    let minA = course("早一", day: 1, periods: [1], weeks: [1])
+    let minB = course("早二", day: 1, periods: [1], weeks: [1])
+    let maxA = course("晚一", day: 7, periods: [20], weeks: [60])
+    let maxB = course("晚二", day: 7, periods: [20], weeks: [60])
+    let disjointPeriod = course("不冲突节", day: 1, periods: [20], weeks: [1])
+    let disjointWeek = course("不冲突周", day: 1, periods: [1], weeks: [60])
+    let otherDay = course("不同天", day: 6, periods: [20], weeks: [60])
+    let bit64A = course("边界64A", day: 2, periods: [64], weeks: [64])
+    let bit64B = course("边界64B", day: 2, periods: [64], weeks: [64])
+    let bit63 = course("边界63", day: 2, periods: [63], weeks: [63])
+
+    #expect(ScheduleEngine.conflictCount(courses: []) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [minA]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [minA, minB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [maxA, maxB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [minA, disjointPeriod, disjointWeek]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [maxA, otherDay]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [bit64A, bit64B]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [bit64A, bit63]) == 0)
+}
+
+@Test func conflictCountHandlesMultiScheduleCoursesAndCountsPairsOnce() {
+    let a = Course(name: "高等数学", schedules: [
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2]),
+        CourseSchedule(weekday: 3, periods: [5, 6], weekPattern: [3, 4])
+    ])
+    let b = Course(name: "线性代数", schedules: [
+        CourseSchedule(weekday: 1, periods: [2, 3], weekPattern: [2, 3]),
+        CourseSchedule(weekday: 3, periods: [6, 7], weekPattern: [4, 5])
+    ])
+    let c = Course(name: "大学英语", schedules: [
+        CourseSchedule(weekday: 3, periods: [5], weekPattern: [3])
+    ])
+    let unscheduled = Course(name: "军事理论", schedules: [], unscheduledWeeks: [1, 2])
+
+    #expect(ScheduleEngine.conflictCount(courses: [a, b]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [a, b, c]) == 2)
+    #expect(ScheduleEngine.conflictCount(courses: [a, b, c, unscheduled]) == 2)
+}
+
+@Test func conflictCountFallsBackForOutOfRangePeriodsAndWeeks() {
+    let zeroPeriodA = course("零节A", day: 1, periods: [0], weeks: [1])
+    let zeroPeriodB = course("零节B", day: 1, periods: [0], weeks: [1])
+    let negativePeriod = course("负节", day: 1, periods: [-1], weeks: [1])
+    let highPeriodA = course("高节A", day: 1, periods: [65], weeks: [1])
+    let highPeriodB = course("高节B", day: 1, periods: [65], weeks: [1])
+    let mixedPeriodA = course("混合节A", day: 1, periods: [1, 65], weeks: [1])
+    let mixedPeriodB = course("混合节B", day: 1, periods: [2, 65], weeks: [1])
+    let mixedPeriodC = course("混合节C", day: 1, periods: [1, 66], weeks: [1])
+    let highWeekA = course("高周A", day: 2, periods: [1], weeks: [0, 65])
+    let highWeekB = course("高周B", day: 2, periods: [1], weeks: [65])
+    let highWeekC = course("高周C", day: 2, periods: [1], weeks: [66])
+    let emptySchedule = course("空节", day: 1, periods: [], weeks: [1])
+
+    #expect(ScheduleEngine.conflictCount(courses: [zeroPeriodA, zeroPeriodB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [zeroPeriodA, negativePeriod]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [highPeriodA, highPeriodB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [highPeriodA, course("一节", day: 1, periods: [1], weeks: [1])]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [mixedPeriodA, mixedPeriodB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [mixedPeriodA, mixedPeriodC]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [highWeekA, highWeekB]) == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [highWeekB, highWeekC]) == 0)
+    #expect(ScheduleEngine.conflictCount(courses: [zeroPeriodA, emptySchedule]) == 0)
+}
+
+@Test func conflictCountScalesForLargeTimetable() {
+    let courses: [Course] = (0..<500).map { i in
+        let uniqueMain = CourseSchedule(weekday: (i % 5) + 1, periods: [((i / 5) % 10) + 1], weekPattern: [(i / 50) + 1])
+        let secondary: CourseSchedule
+        if i < 20 {
+            secondary = CourseSchedule(weekday: 6, periods: [1, 2], weekPattern: Array(1...20))
+        } else {
+            secondary = CourseSchedule(weekday: 7, periods: [(i % 20) + 1], weekPattern: [(i / 20) + 1])
+        }
+        return Course(name: "课程\(i)", schedules: [uniqueMain, secondary])
+    }
+    var conflicts = 0
+    let elapsed = ContinuousClock().measure {
+        conflicts = ScheduleEngine.conflictCount(courses: courses)
+    }
+    #expect(conflicts == 190)
+    #expect(elapsed < .seconds(5))
+}
+
 @Test func holidaySuppressesOnlyThatDate() {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -387,4 +472,364 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     let changed = LessonReminderPlanner.reminders(data: data, now: monday, calendar: calendar)
     #expect(changed[0].date.timeIntervalSince(old[0].date) == 3600)
     #expect(changed[0].id != old[0].id)
+}
+
+@Test func compactEncoderRoundTripsAndReducesSizeWhileExportStaysPrettyPrinted() throws {
+    let start = Date(timeIntervalSince1970: 1_788_220_800)
+    let courses = (1...8).map { index in
+        Course(name: "课程 \(index)", location: "教学楼 \(index)01", teacher: "教师 \(index)",
+               schedules: [CourseSchedule(weekday: ((index - 1) % 5) + 1, periods: [1, 2], weekPattern: Array(1...16))])
+    }
+    let table = Timetable(name: "秋季学期", startDate: start, totalWeeks: 20, showWeekend: true, courses: courses)
+    let data = AppData(timetables: [table], selectedID: table.id)
+    let pretty = try JSONCoding.encoder().encode(data)
+    let compact = try JSONCoding.compactEncoder().encode(data)
+    #expect(compact.count < pretty.count)
+    #expect(!compact.contains(UInt8(ascii: "\n")))
+    #expect(pretty.contains(UInt8(ascii: "\n")))
+    let decoded = try JSONCoding.decoder().decode(AppData.self, from: compact)
+    try decoded.validate()
+    #expect(decoded == data)
+    let exported = try TimetableTransfer.encode(table: table, profile: data.timeProfile)
+    #expect(exported.contains(UInt8(ascii: "\n")))
+    let preview = try TimetableTransfer.decode(exported)
+    #expect(preview.table.courses == table.courses)
+}
+
+@Test func singlePassWeekGridDerivationMatchesPerReadBaseline() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let start = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let holiday = ScheduleEngine.date(week: 1, weekday: 4, table: Timetable(startDate: start), calendar: calendar)
+    let profile = TimeProfile.standard
+    let daytimePeriodCount = profile.counts[0] + profile.counts[1]
+
+    let courses = [
+        course("高等数学", day: 1, periods: [1, 2], weeks: [1, 2]),
+        course("线性代数", day: 1, periods: [2, 3], weeks: [1, 2]),
+        course("大学英语", day: 1, periods: [3, 4], weeks: [1, 2]),
+        course("数据结构", day: 2, periods: [5, 6], weeks: [1, 2]),
+        course("计算机网络", day: 3, periods: [1, 2], weeks: [1, 2]),
+        course("假期课程", day: 4, periods: [1, 2], weeks: [1, 2]),
+        course("操作系统", day: 5, periods: [3, 4], weeks: [1, 2]),
+        course("周末晚课", day: 7, periods: [9, 10], weeks: [1, 2])
+    ]
+
+    for showWeekend in [true, false] {
+        let table = Timetable(startDate: start, showWeekend: showWeekend, holidays: [holiday], courses: courses)
+        let days = table.showWeekend ? 7 : 5
+
+        // Single-pass derivation (1x blocks + days x overlapGroups)
+        let blocks = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar)
+        let blocksByDay = Dictionary(grouping: blocks, by: \.weekday)
+        let dayGroups = Dictionary(uniqueKeysWithValues: (1...days).map { day in
+            (day, ScheduleEngine.overlapGroups(blocksByDay[day] ?? []))
+        })
+        let hasEveningCourses = blocks.contains { $0.last > daytimePeriodCount }
+        let canCollapseEvening = profile.counts[2] > 0 && !hasEveningCourses
+        let visibleCount = hasEveningCourses ? profile.periods.count : max(1, daytimePeriodCount)
+        let visiblePeriods = Array(profile.periods.prefix(visibleCount))
+        let maxLanes = (1...days).flatMap { (dayGroups[$0] ?? []).map(\.count) }.max() ?? 1
+
+        // Baseline per-read derivation
+        let baselineDayGroups = Dictionary(uniqueKeysWithValues: (1...days).map { day in
+            (day, ScheduleEngine.overlapGroups(ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).filter { $0.weekday == day }))
+        })
+        let baselineHasEvening = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).contains { $0.last > daytimePeriodCount }
+        let baselineCanCollapse = profile.counts[2] > 0 && !baselineHasEvening
+        let baselineVisible = Array(profile.periods.prefix(baselineHasEvening ? profile.periods.count : max(1, daytimePeriodCount)))
+        let baselineMaxLanes = (1...days).flatMap { day in
+            ScheduleEngine.overlapGroups(ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).filter { $0.weekday == day }).map(\.count)
+        }.max() ?? 1
+
+        #expect(dayGroups == baselineDayGroups)
+        #expect(dayGroups[4] == [])
+        #expect(hasEveningCourses == baselineHasEvening)
+        #expect(hasEveningCourses == true)
+        #expect(canCollapseEvening == baselineCanCollapse)
+        #expect(visiblePeriods == baselineVisible)
+        #expect(maxLanes == baselineMaxLanes)
+        #expect(maxLanes == 3)
+    }
+
+    // Empty timetable defaults to 1 lane and collapsible evening.
+    let emptyTable = Timetable(startDate: start, showWeekend: true, courses: [])
+    let emptyBlocks = ScheduleEngine.blocks(table: emptyTable, week: 1, calendar: calendar)
+    let emptyByDay = Dictionary(grouping: emptyBlocks, by: \.weekday)
+    let emptyGroups = Dictionary(uniqueKeysWithValues: (1...7).map { ($0, ScheduleEngine.overlapGroups(emptyByDay[$0] ?? [])) })
+    let emptyHasEvening = emptyBlocks.contains { $0.last > daytimePeriodCount }
+    let emptyCanCollapse = profile.counts[2] > 0 && !emptyHasEvening
+    let emptyMaxLanes = (1...7).flatMap { (emptyGroups[$0] ?? []).map(\.count) }.max() ?? 1
+    #expect(emptyHasEvening == false)
+    #expect(emptyCanCollapse == true)
+    #expect(emptyMaxLanes == 1)
+}
+
+@Test func singlePassWeekGridDerivationOutperformsRepeatedBaseline() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let start = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let profile = TimeProfile.standard
+    let daytimePeriodCount = profile.counts[0] + profile.counts[1]
+    let days = 7
+    let holidays = [
+        calendar.date(byAdding: .day, value: 14, to: start)!,
+        calendar.date(byAdding: .day, value: 21, to: start)!
+    ]
+    let courses: [Course] = (1...7).flatMap { day in
+        [
+            course("课程A-\(day)", day: day, periods: [1, 2], weeks: Array(1...16)),
+            course("课程B-\(day)", day: day, periods: [2, 3], weeks: Array(1...16)),
+            course("课程C-\(day)", day: day, periods: [5, 6], weeks: Array(1...16)),
+            course("课程D-\(day)", day: day, periods: [9, 10], weeks: [1, 3, 5, 7])
+        ]
+    }
+    let table = Timetable(startDate: start, showWeekend: true, holidays: holidays, courses: courses)
+    let iterations = 40
+    let clock = ContinuousClock()
+
+    var baselineChecksum = 0
+    var baselineVisibleChecks = 0
+    let baselineDuration = clock.measure {
+        for _ in 0..<iterations {
+            // 7x blocks + 7x overlapGroups in minimumLaneWidth
+            let maxLanes = (1...days).flatMap { day in
+                ScheduleEngine.overlapGroups(ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).filter { $0.weekday == day }).map(\.count)
+            }.max() ?? 1
+            // 6x blocks from visiblePeriods and canCollapseEvening reads in body
+            var visibleCount = 0
+            for _ in 0..<6 {
+                let hasEvening = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).contains { $0.last > daytimePeriodCount }
+                visibleCount = hasEvening ? profile.periods.count : max(1, daytimePeriodCount)
+            }
+            // 21x blocks (3 per day) + 7x overlapGroups across 7 dayColumn calls
+            var groupCount = 0
+            for day in 1...days {
+                let dayBlocks = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).filter { $0.weekday == day }
+                let groups = ScheduleEngine.overlapGroups(dayBlocks)
+                if ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).contains(where: { $0.last > daytimePeriodCount }) {
+                    baselineVisibleChecks += 1
+                }
+                if ScheduleEngine.blocks(table: table, week: 1, calendar: calendar).contains(where: { $0.last > daytimePeriodCount }) {
+                    baselineVisibleChecks += 1
+                }
+                groupCount += groups.count
+            }
+            baselineChecksum &+= maxLanes &+ visibleCount &+ groupCount
+        }
+    }
+
+    var singlePassChecksum = 0
+    let singlePassDuration = clock.measure {
+        for _ in 0..<iterations {
+            // 1x blocks + 1x Dictionary(grouping:) + 7x overlapGroups
+            let blocks = ScheduleEngine.blocks(table: table, week: 1, calendar: calendar)
+            let blocksByDay = Dictionary(grouping: blocks, by: \.weekday)
+            let dayGroups = Dictionary(uniqueKeysWithValues: (1...days).map { day in
+                (day, ScheduleEngine.overlapGroups(blocksByDay[day] ?? []))
+            })
+            let hasEvening = blocks.contains { $0.last > daytimePeriodCount }
+            let visibleCount = hasEvening ? profile.periods.count : max(1, daytimePeriodCount)
+            let maxLanes = (1...days).flatMap { (dayGroups[$0] ?? []).map(\.count) }.max() ?? 1
+            var groupCount = 0
+            for day in 1...days {
+                groupCount += (dayGroups[day] ?? []).count
+            }
+            singlePassChecksum &+= maxLanes &+ visibleCount &+ groupCount
+        }
+    }
+
+    #expect(baselineVisibleChecks == days * 2 * iterations)
+    #expect(singlePassChecksum == baselineChecksum)
+    #expect(singlePassDuration < baselineDuration)
+}
+
+@Test func widgetLessonsAndRemindersCacheWeeklyBlocksAndStopAtLimit() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+    let monday = ScheduleEngine.monday(of: calendar.date(from: DateComponents(year: 2026, month: 9, day: 1))!, calendar: calendar)
+    let courses = (0..<20).map { index in
+        let day = (index % 7) + 1
+        let first = ((index % 5) * 2) + 1
+        return Course(name: "课程\(index)", location: "教室\(100 + index)",
+                      schedules: [CourseSchedule(weekday: day, periods: [first, first + 1], weekPattern: Array(1...60))])
+    }
+    let holidays = [calendar.date(byAdding: .day, value: 3, to: monday)!]
+    let table = Timetable(startDate: monday, totalWeeks: 60, holidays: holidays, courses: courses)
+    let data = AppData(timetables: [table], selectedID: table.id)
+
+    // Starting on Wednesday of week 1 for 14 days spans weeks 1, 2, and 3 (3 unique weeks).
+    let wednesday = calendar.date(byAdding: .day, value: 2, to: monday)!
+    var widgetWeeks: [Int] = []
+    let widgetLessons = WidgetSchedule.lessons(data: data, from: wednesday, days: 14, calendar: calendar) { t, w, c in
+        widgetWeeks.append(w)
+        return ScheduleEngine.blocks(table: t, week: w, calendar: c)
+    }
+    #expect(widgetWeeks == [1, 2, 3])
+    #expect(widgetLessons == WidgetSchedule.lessons(data: data, from: wednesday, days: 14, calendar: calendar))
+
+    // 20 courses/week reaches 60 reminders within the first 4 weeks and never scans weeks 5...60.
+    var reminderWeeks: [Int] = []
+    let reminders = LessonReminderPlanner.reminders(data: data, now: monday, leadMinutes: 10, limit: 100, calendar: calendar) { t, w, c in
+        reminderWeeks.append(w)
+        return ScheduleEngine.blocks(table: t, week: w, calendar: c)
+    }
+    #expect(reminders.count == 60)
+    #expect(Set(reminders.map(\.id)).count == 60)
+    #expect(reminderWeeks == [1, 2, 3, 4])
+
+    // Smaller limit stops even earlier.
+    var smallLimitWeeks: [Int] = []
+    let five = LessonReminderPlanner.reminders(data: data, now: monday, leadMinutes: 10, limit: 5, calendar: calendar) { t, w, c in
+        smallLimitWeeks.append(w)
+        return ScheduleEngine.blocks(table: t, week: w, calendar: c)
+    }
+    #expect(five.count == 5)
+    #expect(smallLimitWeeks == [1])
+    #expect(five.map(\.id) == Array(reminders.prefix(5)).map(\.id))
+}
+
+@Test func scheduleAndRemindersHandleDenseSparseHolidaysLeadMinutesAndDST() {
+    // 1. Dense timetable with same-start-time sorting, disjoint period runs, and non-midnight holiday.
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(secondsFromGMT: 0)!
+    let monday = utc.date(from: DateComponents(year: 2026, month: 10, day: 19))!
+    let tuesdayNoonHoliday = utc.date(byAdding: .hour, value: 36, to: monday)!
+    let beta = Course(name: "物理", location: "B201", schedules: [CourseSchedule(weekday: 1, periods: [1, 2, 5], weekPattern: [1]), CourseSchedule(weekday: 2, periods: [1, 2], weekPattern: [1])])
+    let alpha = Course(name: "代数", location: "", schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1])])
+    let denseTable = Timetable(startDate: monday, totalWeeks: 2, holidays: [tuesdayNoonHoliday], courses: [beta, alpha])
+    let denseData = AppData(timetables: [denseTable], selectedID: denseTable.id)
+
+    let blocks = ScheduleEngine.blocks(table: denseTable, week: 1, calendar: utc)
+    #expect(blocks.map { "\($0.weekday):\($0.first)-\($0.last):\($0.course.name)" } == [
+        "1:1-2:代数",
+        "1:1-2:物理",
+        "1:5-5:物理",
+    ])
+    let denseLessons = WidgetSchedule.lessons(data: denseData, from: monday, days: 7, calendar: utc)
+    #expect(denseLessons.map(\.course.name) == ["代数", "物理", "物理"])
+
+    // Lead-minute edge cases: 0, 60, and out-of-range / zero-limit.
+    let zeroLead = LessonReminderPlanner.reminders(data: denseData, now: monday, leadMinutes: 0, calendar: utc)
+    #expect(zeroLead.count == 3)
+    #expect(zeroLead[0].title == "代数开始上课")
+    #expect(zeroLead[0].body == "08:00–09:40")
+    #expect(zeroLead[1].title == "物理开始上课")
+    #expect(zeroLead[1].body == "08:00–09:40 · B201")
+    #expect(zeroLead[0].date == denseLessons[0].start)
+
+    let hourLead = LessonReminderPlanner.reminders(data: denseData, now: monday, leadMinutes: 60, calendar: utc)
+    #expect(hourLead.count == 3)
+    #expect(hourLead[0].title == "代数快上课了")
+    #expect(hourLead[0].date == denseLessons[0].start.addingTimeInterval(-3600))
+    #expect(LessonReminderPlanner.reminders(data: denseData, now: monday, leadMinutes: -1, calendar: utc).isEmpty)
+    #expect(LessonReminderPlanner.reminders(data: denseData, now: monday, leadMinutes: 61, calendar: utc).isEmpty)
+    #expect(LessonReminderPlanner.reminders(data: denseData, now: monday, limit: 0, calendar: utc).isEmpty)
+
+    // 2. Sparse semester with late-term holidays scans full horizon and returns all valid reminders.
+    let sparseCourse = Course(name: "研讨课", location: "研101", schedules: [
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 58]),
+        CourseSchedule(weekday: 5, periods: [3, 4], weekPattern: [58]),
+    ])
+    let week58Monday = ScheduleEngine.date(week: 58, weekday: 1, table: Timetable(startDate: monday, totalWeeks: 60), calendar: utc)
+    let sparseTable = Timetable(startDate: monday, totalWeeks: 60, holidays: [week58Monday], courses: [sparseCourse])
+    let sparseData = AppData(timetables: [sparseTable], selectedID: sparseTable.id)
+    let sparseReminders = LessonReminderPlanner.reminders(data: sparseData, now: monday, calendar: utc)
+    #expect(sparseReminders.count == 2)
+    #expect(sparseReminders[0].body == "08:00–09:40 · 研101")
+    #expect(sparseReminders[1].body == "10:00–11:40 · 研101")
+
+    // 3. DST spring-forward week (America/Los_Angeles: Sun 2026-03-08) and fall-back week (Sun 2026-11-01).
+    var la = Calendar(identifier: .gregorian)
+    la.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+    let springStart = la.date(from: DateComponents(year: 2026, month: 3, day: 2))!
+    let springHoliday = la.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 12))!
+    let dstCourse = Course(name: "跨夏令时", schedules: [
+        CourseSchedule(weekday: 7, periods: [1, 2], weekPattern: [1, 2]),
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [2]),
+    ])
+    let dstTable = Timetable(startDate: springStart, totalWeeks: 4, holidays: [springHoliday], courses: [dstCourse])
+    let dstData = AppData(timetables: [dstTable], selectedID: dstTable.id)
+    let dstReminders = LessonReminderPlanner.reminders(data: dstData, now: springStart, leadMinutes: 10, calendar: la)
+    #expect(dstReminders.count == 2)
+    let postDstMonday = la.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 7, minute: 50))!
+    #expect(dstReminders[0].date == postDstMonday)
+    #expect(dstReminders[0].body == "08:00–09:40")
+
+    let fallStart = la.date(from: DateComponents(year: 2026, month: 10, day: 26))!
+    let fallCourse = Course(name: "跨冬令时", schedules: [
+        CourseSchedule(weekday: 7, periods: [1, 2], weekPattern: [1]),
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [2]),
+    ])
+    let fallTable = Timetable(startDate: fallStart, totalWeeks: 2, courses: [fallCourse])
+    let fallData = AppData(timetables: [fallTable], selectedID: fallTable.id)
+    let fallReminders = LessonReminderPlanner.reminders(data: fallData, now: fallStart, leadMinutes: 10, calendar: la)
+    #expect(fallReminders.count == 2)
+    #expect(fallReminders[0].date == la.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 7, minute: 50))!)
+    #expect(fallReminders[1].date == la.date(from: DateComponents(year: 2026, month: 11, day: 2, hour: 7, minute: 50))!)
+    #expect(fallReminders.allSatisfy { $0.body == "08:00–09:40" })
+}
+
+@Test func wideLessonWindowCoversMatchesExactLessonFieldsAndTimeBounds() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let monday = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let start = calendar.date(bySettingHour: 8, minute: 0, second: 0, of: monday)!
+    let end = calendar.date(bySettingHour: 9, minute: 40, second: 0, of: monday)!
+    let visibleFrom = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: monday)!
+    let tableID = UUID()
+    let lessonCourse = Course(name: "高等数学", location: "理教101", teacher: "张老师",
+                              schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1])])
+    let lesson = ScheduledLesson(course: lessonCourse, start: start, end: end)
+    let window = WideLessonWindow(tableID: tableID, courseID: lessonCourse.id, name: lessonCourse.name,
+                                  location: lessonCourse.location, visibleFrom: visibleFrom, start: start, end: end)
+
+    #expect(window.covers(lesson, tableID: tableID, at: visibleFrom))
+    #expect(window.covers(lesson, tableID: tableID, at: start))
+    #expect(window.covers(lesson, tableID: tableID, at: end.addingTimeInterval(-1)))
+    #expect(!window.covers(lesson, tableID: tableID, at: visibleFrom.addingTimeInterval(-1)))
+    #expect(!window.covers(lesson, tableID: tableID, at: end))
+    #expect(!window.covers(lesson, tableID: UUID(), at: start))
+
+    var renamed = lessonCourse
+    renamed.name = "线性代数"
+    #expect(!window.covers(ScheduledLesson(course: renamed, start: start, end: end), tableID: tableID, at: start))
+
+    var relocated = lessonCourse
+    relocated.location = "理教202"
+    #expect(!window.covers(ScheduledLesson(course: relocated, start: start, end: end), tableID: tableID, at: start))
+
+    let differentCourse = Course(name: lessonCourse.name, location: lessonCourse.location,
+                                 schedules: lessonCourse.schedules)
+    #expect(!window.covers(ScheduledLesson(course: differentCourse, start: start, end: end), tableID: tableID, at: start))
+    #expect(!window.covers(ScheduledLesson(course: lessonCourse, start: start.addingTimeInterval(60), end: end), tableID: tableID, at: start))
+    #expect(!window.covers(ScheduledLesson(course: lessonCourse, start: start, end: end.addingTimeInterval(60)), tableID: tableID, at: start))
+}
+
+@Test func singleLessonTimelineEvaluatesFiveMinuteProgressTicksInMemory() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let monday = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let now = calendar.date(bySettingHour: 7, minute: 30, second: 0, of: monday)!
+    let horizon = calendar.date(byAdding: .day, value: 1, to: now)!
+    let lessonCourse = Course(name: "大学物理", location: "三教301",
+                              schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1])])
+    let table = Timetable(startDate: monday, courses: [lessonCourse])
+    let data = AppData(timetables: [table], selectedID: table.id)
+    let windows = WideLessonPlanner.windows(data: data, at: now, calendar: calendar)
+    #expect(windows.count == 1)
+
+    var dates = WidgetSchedule.displayTimelineDates(data: data, from: now, until: horizon, calendar: calendar)
+    dates += windows.flatMap { [$0.visibleFrom, $0.end] }.filter { $0 > now && $0 < horizon }
+    dates = Array(Set(dates)).sorted()
+    #expect(dates.count >= 20)
+
+    var coveredCount = 0
+    for date in dates {
+        let schedule = WidgetSchedule.daySchedule(data: data, at: date, calendar: calendar)
+        if schedule.lessons.count == 1, windows.contains(where: { $0.covers(schedule.lessons[0], tableID: data.selectedID, at: date) }) {
+            coveredCount += 1
+        }
+    }
+    #expect(coveredCount >= 20)
 }

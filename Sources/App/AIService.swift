@@ -3,6 +3,7 @@ import FoundationModels
 import Security
 import Vision
 import ImageIO
+import CoreGraphics
 import YIClassCore
 
 enum AssistantMode: String, CaseIterable { case onDevice = "设备端 Apple Intelligence", remote = "自定义 AI 接口" }
@@ -161,7 +162,8 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
 
 enum ImageTextRecognition {
     static func recognize(_ data: Data) async throws -> String {
-        try await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             guard data.count <= 20_000_000, let source = CGImageSourceCreateWithData(data as CFData, nil),
                   let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -169,21 +171,42 @@ enum ImageTextRecognition {
                     kCGImageSourceThumbnailMaxPixelSize: 3000] as CFDictionary) else {
                 throw AppFailure("无法读取图片，请选择 20 MB 以下的课表截图。")
             }
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.usesLanguageCorrection = false
-            try VNImageRequestHandler(cgImage: image).perform([request])
-            let text = request.results?.sorted { a, b in
-                if abs(a.boundingBox.midY - b.boundingBox.midY) > 0.015 { return a.boundingBox.midY > b.boundingBox.midY }
-                return a.boundingBox.minX < b.boundingBox.minX
-            }.compactMap { observation -> String? in
-                guard let text = observation.topCandidates(1).first?.string else { return nil }
-                let box = observation.boundingBox
-                return String(format: "[x=%.3f y=%.3f w=%.3f h=%.3f] %@", box.minX, 1 - box.maxY, box.width, box.height, text)
-            }.joined(separator: "\n") ?? ""
-            guard !text.isEmpty else { throw AppFailure("没有识别到文字，请选择更清晰的课表截图。") }
-            return text
-        }.value
+            return try recognizeSynchronously(cgImage: image)
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    static func recognize(cgImage: CGImage) async throws -> String {
+        let task = Task.detached(priority: .userInitiated) {
+            try recognizeSynchronously(cgImage: cgImage)
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private static func recognizeSynchronously(cgImage: CGImage) throws -> String {
+        try Task.checkCancellation()
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: cgImage).perform([request])
+        let text = request.results?.sorted { a, b in
+            if abs(a.boundingBox.midY - b.boundingBox.midY) > 0.015 { return a.boundingBox.midY > b.boundingBox.midY }
+            return a.boundingBox.minX < b.boundingBox.minX
+        }.compactMap { observation -> String? in
+            guard let text = observation.topCandidates(1).first?.string else { return nil }
+            let box = observation.boundingBox
+            return String(format: "[x=%.3f y=%.3f w=%.3f h=%.3f] %@", box.minX, 1 - box.maxY, box.width, box.height, text)
+        }.joined(separator: "\n") ?? ""
+        guard !text.isEmpty else { throw AppFailure("没有识别到文字，请选择更清晰的课表截图。") }
+        return text
     }
 }

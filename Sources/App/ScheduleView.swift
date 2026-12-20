@@ -200,18 +200,22 @@ struct WeekGrid: View {
     @State private var showFullEvening = false
     private var days: Int { table.showWeekend ? 7 : 5 }
     private var daytimePeriodCount: Int { profile.counts[0] + profile.counts[1] }
-    private var hasEveningCourses: Bool { blocks.contains { $0.last > daytimePeriodCount } }
-    private var canCollapseEvening: Bool { profile.counts[2] > 0 && !hasEveningCourses }
-    private var visiblePeriods: [PeriodTime] {
-        let count = hasEveningCourses || showFullEvening ? profile.periods.count : max(1, daytimePeriodCount)
-        return Array(profile.periods.prefix(count))
-    }
-    private var blocks: [CourseBlock] { ScheduleEngine.blocks(table: table, week: week) }
 
     var body: some View {
+        let blocks = ScheduleEngine.blocks(table: table, week: week)
+        let blocksByDay = Dictionary(grouping: blocks, by: \.weekday)
+        let dayGroups = Dictionary(uniqueKeysWithValues: (1...days).map { day in
+            (day, ScheduleEngine.overlapGroups(blocksByDay[day] ?? []))
+        })
+        let hasEveningCourses = blocks.contains { $0.last > daytimePeriodCount }
+        let canCollapseEvening = profile.counts[2] > 0 && !hasEveningCourses
+        let visibleCount = hasEveningCourses || showFullEvening ? profile.periods.count : max(1, daytimePeriodCount)
+        let visiblePeriods = Array(profile.periods.prefix(visibleCount))
+        let laneWidth = minimumLaneWidth(dayGroups: dayGroups)
+
         GeometryReader { geometry in
-            let columnWidth = max(minimumWidth, minimumLaneWidth, (geometry.size.width - 44) / CGFloat(days))
-            let daytimeCount = min(visiblePeriods.count, max(1, profile.counts[0] + profile.counts[1]))
+            let columnWidth = max(minimumWidth, laneWidth, (geometry.size.width - 44) / CGFloat(days))
+            let daytimeCount = min(visiblePeriods.count, max(1, daytimePeriodCount))
             let daytimeGaps = CGFloat(visiblePeriods.prefix(daytimeCount).filter { isSessionStart($0.period) }.count) * sessionGap
             let footerHeight: CGFloat = canCollapseEvening ? 44 : 0
             let eveningPeek: CGFloat = visiblePeriods.count > daytimeCount ? sessionGap + 16 : 0
@@ -236,7 +240,7 @@ struct WeekGrid: View {
                                 }
                             }
                             ForEach(1...days, id: \.self) { day in
-                                dayColumn(day, width: columnWidth, rowHeight: rowHeight)
+                                dayColumn(day, groups: dayGroups[day] ?? [], visiblePeriods: visiblePeriods, width: columnWidth, rowHeight: rowHeight)
                             }
                         }.padding(.bottom, 4)
                             .background { TabBarScrollConnection() }
@@ -254,9 +258,9 @@ struct WeekGrid: View {
         .onChange(of: week) { _, _ in showFullEvening = false }
         .onChange(of: table.id) { _, _ in showFullEvening = false }
     }
-    private var minimumLaneWidth: CGFloat {
+    private func minimumLaneWidth(dayGroups: [Int: [[CourseBlock]]]) -> CGFloat {
         let lanes = (1...days).flatMap { day in
-            ScheduleEngine.overlapGroups(blocks.filter { $0.weekday == day }).map(\.count)
+            (dayGroups[day] ?? []).map(\.count)
         }.max() ?? 1
         return lanes > 1 ? CGFloat(lanes) * (minimumWidth + 5) : minimumWidth
     }
@@ -277,9 +281,7 @@ struct WeekGrid: View {
                 .foregroundStyle(today ? Color.white : Color.primary)
         }.padding(.vertical, 6).accessibilityElement(children: .combine)
     }
-    private func dayColumn(_ day: Int, width: CGFloat, rowHeight: CGFloat) -> some View {
-        let dayBlocks = blocks.filter { $0.weekday == day }
-        let groups = ScheduleEngine.overlapGroups(dayBlocks)
+    private func dayColumn(_ day: Int, groups: [[CourseBlock]], visiblePeriods: [PeriodTime], width: CGFloat, rowHeight: CGFloat) -> some View {
         let date = ScheduleEngine.date(week: week, weekday: day, table: table)
         return ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {

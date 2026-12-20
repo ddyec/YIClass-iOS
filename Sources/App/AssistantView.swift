@@ -529,8 +529,24 @@ struct PlanReviewView: View {
     @State private var issue: String?
     @State private var removedConfirmation = false
     @State private var semesterStart = Date()
-    private var proposed: [Course] { (try? plan.proposedTable(from: snapshot.table, profile: snapshot.profile).courses) ?? [] }
-    private var removed: [Course] { snapshot.table.courses.filter { old in !proposed.contains { $0.id == old.id } } }
+    private let proposed: [Course]
+    private let removed: [Course]
+    private let existingByID: [UUID: Course]
+    private let conflicts: Int
+
+    init(plan: AssistantPlan, snapshot: PlanSnapshot, importing: Bool = false, onApply: @escaping () -> Void) {
+        self.plan = plan
+        self.snapshot = snapshot
+        self.importing = importing
+        self.onApply = onApply
+        let proposed = (try? plan.proposedTable(from: snapshot.table, profile: snapshot.profile).courses) ?? []
+        let proposedIDs = Set(proposed.map(\.id))
+        self.proposed = proposed
+        self.removed = snapshot.table.courses.filter { !proposedIDs.contains($0.id) }
+        self.existingByID = Dictionary(snapshot.table.courses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        self.conflicts = ScheduleEngine.conflictCount(courses: proposed)
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -539,13 +555,12 @@ struct PlanReviewView: View {
                     if importing { DatePicker("开学日期", selection: $semesterStart, displayedComponents: .date) }
                     Text(importing ? "导入为新课表，保留已有课表与统一时间。" : "应用到“\(snapshot.table.name)”。")
                         .font(.footnote).foregroundStyle(.secondary)
-                    let conflicts = ScheduleEngine.conflictCount(courses: proposed)
                     Label("\(conflicts) 组课程冲突", systemImage: conflicts > 0 ? "exclamationmark.triangle" : "checkmark.circle")
                         .foregroundStyle(conflicts > 0 ? Color.orange : Color.green)
                 }
                 Section("应用后的课程记录（\(proposed.count) 条）") {
                     ForEach(Array(proposed.enumerated()), id: \.offset) { _, course in
-                        let old = snapshot.table.courses.first { $0.id == course.id }
+                        let old = existingByID[course.id]
                         VStack(alignment: .leading, spacing: 6) {
                             Text(course.name).font(.headline)
                             Text(old == nil ? "新增" : (old == course ? "保留" : "已调整"))

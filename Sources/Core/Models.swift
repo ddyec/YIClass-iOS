@@ -226,6 +226,10 @@ public enum JSONCoding {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; return encoder
     }
+    public static func compactEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
     public static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601; return decoder
     }
