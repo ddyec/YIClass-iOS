@@ -58,7 +58,7 @@ enum APIKeyStore {
             let conversation = messages.map { "\($0.role): \($0.content)" }.joined(separator: "\n")
             let response = try await session.respond(to: "对话：\n" + conversation + "\n以下为本次执行前的权威数据，优先于历史方案：\n" + context)
             try Task.checkCancellation()
-            return try AssistantReply.parse(response.content, table: table, profile: profile)
+            return try await parseReply(response.content, table: table, profile: profile)
         case .remote:
             var turns = [ChatMessage(role: "system", content: AssistantPrompt.instructions + "\n" + context)] + messages
             var queriedDates = Set<String>()
@@ -86,10 +86,12 @@ enum APIKeyStore {
                     continue
                 }
                 do {
-                    let reply = try AssistantReply.parse(turn.content, table: table, profile: profile)
+                    let reply = try await parseReply(turn.content, table: table, profile: profile)
                     let requiredDates = Set(reply.plans.flatMap { $0.dateMoves ?? [] }.flatMap { [$0.from, $0.to] })
                     guard requiredDates.isSubset(of: queriedDates) else { throw AppFailure("请先调用 get_schedule_dates 查询所有调课源日和目标日，再返回方案。") }
                     return reply
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     guard !repaired else { throw error }
                     repaired = true
@@ -158,6 +160,18 @@ enum APIKeyStore {
             maxSuccessBytes: AIRemoteResponseReader.maxSuccessBytes,
             maxErrorBytes: AIRemoteResponseReader.maxErrorBytes
         )
+    }
+
+    private static func parseReply(_ content: String, table: Timetable, profile: TimeProfile) async throws -> AssistantReply {
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try AssistantReply.parse(content, table: table, profile: profile)
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
 }
