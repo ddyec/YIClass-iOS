@@ -175,13 +175,16 @@ public enum AssistantTurnRunner {
             )
             let response = try await transport(request)
             guard (200...299).contains(response.statusCode) else {
-                struct ServiceError: Decodable { struct Detail: Decodable { var message: String? }; var error: Detail? }
-                let detail = (try? JSONDecoder().decode(ServiceError.self, from: response.data))?.error?.message ?? "请核对接口、额度及模型。"
-                let safeDetail = String(detail.replacingOccurrences(of: key, with: "[已隐藏]").prefix(350))
-                let imageHint = messages.contains { !$0.images.isEmpty } ? " 请确认所选模型支持图片；DeepSeek 官方可选 deepseek-flash。" : ""
-                throw AppFailure("AI 请求失败（HTTP \(response.statusCode)）：\(safeDetail)" + imageHint)
+                throw AIRemoteResponseReader.formatServiceError(
+                    statusCode: response.statusCode,
+                    data: response.data,
+                    apiKey: key,
+                    hasImages: messages.contains { !$0.images.isEmpty }
+                )
             }
-            guard response.data.count <= 4_000_000 else { throw AppFailure("AI 返回内容过大。") }
+            guard response.data.count <= AIRemoteResponseReader.maxSuccessBytes else {
+                throw AppFailure(AIRemoteResponseReader.oversizedResponseMessage)
+            }
             do { return try AIChatResponse.turn(from: response.data) }
             catch AITransportFailure.truncated {
                 if attempt == 1 || testing {

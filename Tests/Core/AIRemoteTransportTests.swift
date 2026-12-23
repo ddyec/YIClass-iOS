@@ -442,6 +442,10 @@ struct AIRemoteTransportTests {
             // Expected when URLSession cancels the underlying data task.
         }
 
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !stopped.withLock({ $0 }), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(stopped.withLock { $0 } == true)
 
         // The same reused URLSession remains valid for subsequent rounds until explicitly invalidated.

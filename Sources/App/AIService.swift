@@ -72,7 +72,7 @@ enum AIService {
             try Task.checkCancellation()
             return try AssistantReply.parse(response.content, table: table, profile: profile)
         case .remote:
-            let session = AIRemoteTransport.makeSession()
+            let session = AIRemoteTransport.makeBoundedSession()
             defer { session.invalidateAndCancel() }
             return try await AssistantTurnRunner.runRemoteReply(
                 messages: messages,
@@ -89,23 +89,23 @@ enum AIService {
                         key: key,
                         tools: tools,
                         requireTool: requireTool,
-                        session: session
+                        boundedSession: session
                     )
                 }
             )
         }
     }
     static func test(endpoint: String, model: String, key: String) async throws -> String {
-        let session = AIRemoteTransport.makeSession()
+        let session = AIRemoteTransport.makeBoundedSession()
         defer { session.invalidateAndCancel() }
         let result = try await remoteTurn(messages: [ChatMessage(role: "user", content: "请只回复 OK")],
-                                      endpoint: endpoint, model: model, key: key, testing: true, session: session)
+                                      endpoint: endpoint, model: model, key: key, testing: true, boundedSession: session)
         guard !result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("接口返回空内容。") }
         return "连接成功 · \(model)"
     }
     private static func remoteTurn(messages: [ChatMessage], endpoint: String, model: String, key: String,
                                testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false,
-                               session: URLSession) async throws -> ChatMessage {
+                               boundedSession: AIRemoteBoundedSession) async throws -> ChatMessage {
         try await AIRemoteTransport.remoteTurn(
             messages: messages,
             endpoint: endpoint,
@@ -114,7 +114,7 @@ enum AIService {
             testing: testing,
             tools: tools,
             requireTool: requireTool,
-            session: session
+            boundedSession: boundedSession
         )
     }
 }

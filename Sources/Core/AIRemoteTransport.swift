@@ -37,6 +37,12 @@ public enum AIRemoteTransport {
         URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 
+    public static func makeBoundedSession(
+        configuration: URLSessionConfiguration = makeSessionConfiguration()
+    ) -> AIRemoteBoundedSession {
+        AIRemoteBoundedSession(configuration: configuration)
+    }
+
     public static func remoteTurn(
         messages: [ChatMessage],
         endpoint: String,
@@ -56,15 +62,49 @@ public enum AIRemoteTransport {
             tools: tools,
             requireTool: requireTool
         ) { transportRequest in
-            var request = URLRequest(url: transportRequest.url)
-            request.httpMethod = "POST"
-            request.timeoutInterval = transportRequest.timeoutInterval
-            for (header, value) in transportRequest.headers {
-                request.setValue(value, forHTTPHeaderField: header)
-            }
-            request.httpBody = transportRequest.body
+            let request = makeURLRequest(from: transportRequest)
             let (data, response) = try await session.data(for: request)
             return AITransportResponse(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0, data: data)
         }
+    }
+
+    public static func remoteTurn(
+        messages: [ChatMessage],
+        endpoint: String,
+        model: String,
+        key: String,
+        testing: Bool = false,
+        tools: [AssistantToolDefinition]? = nil,
+        requireTool: Bool = false,
+        boundedSession: AIRemoteBoundedSession
+    ) async throws -> ChatMessage {
+        try await AssistantTurnRunner.remoteTurn(
+            messages: messages,
+            endpoint: endpoint,
+            model: model,
+            key: key,
+            testing: testing,
+            tools: tools,
+            requireTool: requireTool
+        ) { transportRequest in
+            let request = makeURLRequest(from: transportRequest)
+            let httpResponse = try await boundedSession.readResponse(
+                for: request,
+                maxSuccessBytes: AIRemoteResponseReader.maxSuccessBytes,
+                maxErrorBytes: AIRemoteResponseReader.maxErrorBytes
+            )
+            return AITransportResponse(statusCode: httpResponse.statusCode, data: httpResponse.data)
+        }
+    }
+
+    private static func makeURLRequest(from transportRequest: AITransportRequest) -> URLRequest {
+        var request = URLRequest(url: transportRequest.url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = transportRequest.timeoutInterval
+        for (header, value) in transportRequest.headers {
+            request.setValue(value, forHTTPHeaderField: header)
+        }
+        request.httpBody = transportRequest.body
+        return request
     }
 }
