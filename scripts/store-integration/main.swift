@@ -115,19 +115,18 @@ private final class AtomicCounter: @unchecked Sendable {
         let webpAttachment = try await ImageAttachment.read(webpData)
         precondition(webpAttachment.data == webpData && webpAttachment.mimeType == "image/webp")
 
-        // Bounded TIFF and HEIC conversion (>3000px downsampled to <=3000px) and EXIF orientation (6 -> rotated upright, no orientation tag)
-        let wideImage = makeTestImage(width: 3600, height: 1200)
+        // Valid TIFF and HEIC conversion preserves full resolution (>3000px tall screenshot not downscaled) and bakes EXIF orientation (6 -> rotated upright, no orientation tag)
+        let tallScreenshot = makeTestImage(width: 1290, height: 4000)
         let orientedImage = makeTestImage(width: 400, height: 200)
         for format in [UTType.tiff, UTType.heic] {
-            if let wideData = encodeTestImage(wideImage, type: format) {
-                let converted = try await ImageAttachment.read(wideData)
+            if let tallData = encodeTestImage(tallScreenshot, type: format) {
+                let converted = try await ImageAttachment.read(tallData)
                 precondition(converted.mimeType == "image/png")
                 let convertedSource = CGImageSourceCreateWithData(converted.data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)!
                 let props = CGImageSourceCopyPropertiesAtIndex(convertedSource, 0, nil) as! [CFString: Any]
                 let outW = (props[kCGImagePropertyPixelWidth] as! NSNumber).intValue
                 let outH = (props[kCGImagePropertyPixelHeight] as! NSNumber).intValue
-                precondition(max(outW, outH) <= ImageAttachmentBounds.maxConvertedPixelSize)
-                precondition(outW == 3000 && outH == 1000)
+                precondition(outW == 1290 && outH == 4000, "Valid \(format.identifier) should preserve original resolution 1290x4000, got \(outW)x\(outH)")
             } else {
                 precondition(format != .tiff, "TIFF encoding must be supported on macOS")
             }
@@ -162,7 +161,7 @@ private final class AtomicCounter: @unchecked Sendable {
             do { _ = try await ImageAttachment.read(invalid); fatalError("Corrupt image payload accepted") }
             catch is AppFailure { }
         }
-        print("PASS: ImageAttachment.read preserves JPEG/PNG/GIF/WebP, bounds TIFF/HEIC decoding, applies EXIF orientation without double rotation, rejects oversized headers and corrupt payloads")
+        print("PASS: ImageAttachment.read preserves JPEG/PNG/GIF/WebP, preserves validated TIFF/HEIC resolution, applies EXIF orientation without double rotation, rejects oversized headers and corrupt payloads")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yi-store-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

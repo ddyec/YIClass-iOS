@@ -4,7 +4,7 @@ public enum ImageAttachmentBounds {
     public static let maxByteCount = 20_000_000
     public static let maxPixelDimension = 16_384
     public static let maxTotalPixels = 64_000_000
-    public static let maxConvertedPixelSize = 3_000
+    public static let fallbackMaxPixelSize = 3_000
 
     public enum DimensionValidation: Equatable, Sendable {
         case valid(width: Int, height: Int)
@@ -23,5 +23,16 @@ public enum ImageAttachmentBounds {
             return .exceedsLimit
         }
         return .valid(width: width, height: height)
+    }
+
+    public static func conversionMaxPixelSize(for validation: DimensionValidation) -> Int? {
+        switch validation {
+        case let .valid(width, height):
+            return max(width, height)
+        case .missingOrZero:
+            return fallbackMaxPixelSize
+        case .exceedsLimit:
+            return nil
+        }
     }
 }

@@ -19,7 +19,7 @@ enum ImageAttachment {
             let declaredWidth = pixelDimension(from: properties?[kCGImagePropertyPixelWidth])
             let declaredHeight = pixelDimension(from: properties?[kCGImagePropertyPixelHeight])
             let validation = ImageAttachmentBounds.validateDimensions(width: declaredWidth, height: declaredHeight)
-            if case .exceedsLimit = validation {
+            guard let conversionMaxPixelSize = ImageAttachmentBounds.conversionMaxPixelSize(for: validation) else {
                 throw AppFailure("图片尺寸过大，请缩小后重试。")
             }
             let type = UTType(identifier as String)
@@ -28,12 +28,12 @@ enum ImageAttachment {
                let mime = formats.first(where: { type?.conforms(to: $0.0) == true })?.1 {
                 return ChatImage(data: data, mimeType: mime)
             }
-            // Convert unsupported formats such as HEIC or TIFF to PNG with bounded decoding.
+            // Convert unsupported formats such as HEIC or TIFF to PNG while preserving validated pixel resolution.
             let thumbnailOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: ImageAttachmentBounds.maxConvertedPixelSize
+                kCGImageSourceThumbnailMaxPixelSize: conversionMaxPixelSize
             ]
             let output = NSMutableData()
             guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),

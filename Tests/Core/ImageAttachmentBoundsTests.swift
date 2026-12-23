@@ -28,3 +28,12 @@ import Testing
     #expect(ImageAttachmentBounds.validateDimensions(width: 400, height: 0) == .missingOrZero)
     #expect(ImageAttachmentBounds.validateDimensions(width: -10, height: 300) == .missingOrZero)
 }
+
+@Test func conversionMaxPixelSizePreservesValidatedDimensionsAndFallsBackWhenMissing() {
+    #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .valid(width: 4032, height: 3024)) == 4032)
+    #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .valid(width: 8064, height: 6048)) == 8064)
+    #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .valid(width: 1290, height: 6000)) == 6000)
+    #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .valid(width: 1290, height: 12_000)) == 12_000)
+    #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .missingOrZero) == ImageAttachmentBounds.fallbackMaxPixelSize)
+    #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .exceedsLimit) == nil)
+}
