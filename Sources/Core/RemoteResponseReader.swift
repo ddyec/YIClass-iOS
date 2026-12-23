@@ -24,90 +24,26 @@ public enum AIRemoteResponseReader {
 
     public static func readResponse(
         for request: URLRequest,
-        using session: URLSession,
+        configuration makeConfiguration: @Sendable () -> URLSessionConfiguration = { .ephemeral },
         maxSuccessBytes: Int = AIRemoteResponseReader.maxSuccessBytes,
         maxErrorBytes: Int = AIRemoteResponseReader.maxErrorBytes
     ) async throws -> BoundedHTTPResponse {
         try Task.checkCancellation()
-        let successLimit = max(0, maxSuccessBytes)
-        let errorLimit = max(0, maxErrorBytes)
-
-        #if !canImport(FoundationNetworking)
-        let (bytes, response) = try await session.bytes(for: request)
-        var finishedNormally = false
-        defer {
-            if !finishedNormally {
-                bytes.task.cancel()
-            }
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            return BoundedHTTPResponse(statusCode: 0, data: Data(), truncated: false)
-        }
-
-        let isSuccess = (200...299).contains(http.statusCode)
-        if isSuccess {
-            if http.expectedContentLength != NSURLSessionTransferSizeUnknown,
-               http.expectedContentLength >= 0,
-               http.expectedContentLength > Int64(successLimit) {
-                throw AppFailure(oversizedResponseMessage)
-            }
-            let (data, _) = try await readBoundedBytes(
-                from: bytes,
-                maximumBytes: successLimit,
-                expectedLength: http.expectedContentLength,
-                failOnOverflow: true
-            )
-            finishedNormally = true
-            return BoundedHTTPResponse(statusCode: http.statusCode, data: data, truncated: false)
-        } else {
-            let (data, truncated) = try await readBoundedBytes(
-                from: bytes,
-                maximumBytes: errorLimit,
-                expectedLength: http.expectedContentLength,
-                failOnOverflow: false
-            )
-            finishedNormally = !truncated
-            return BoundedHTTPResponse(statusCode: http.statusCode, data: data, truncated: truncated)
-        }
-        #else
-        return try await readResponseLinux(
-            for: request,
-            configuration: session.configuration,
-            maxSuccessBytes: successLimit,
-            maxErrorBytes: errorLimit
+        let delegate = BoundedStreamDelegate(
+            maxSuccessBytes: max(0, maxSuccessBytes),
+            maxErrorBytes: max(0, maxErrorBytes)
         )
-        #endif
-    }
-
-    public static func readBoundedBytes<S: AsyncSequence>(
-        from sequence: S,
-        maximumBytes: Int,
-        expectedLength: Int64 = Int64(NSURLSessionTransferSizeUnknown),
-        failOnOverflow: Bool
-    ) async throws -> (data: Data, truncated: Bool) where S.Element == UInt8 {
-        let limit = max(0, maximumBytes)
-        var data = Data()
-        if expectedLength > 0 && expectedLength <= Int64(limit) {
-            data.reserveCapacity(Int(expectedLength))
-        }
-
-        var truncated = false
-        for try await byte in sequence {
-            if data.count & 4095 == 0 {
-                try Task.checkCancellation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(
+                    request: request,
+                    configuration: makeConfiguration(),
+                    continuation: continuation
+                )
             }
-            if data.count >= limit {
-                if failOnOverflow {
-                    throw AppFailure(oversizedResponseMessage)
-                }
-                truncated = true
-                break
-            }
-            data.append(byte)
+        } onCancel: {
+            delegate.cancel()
         }
-        try Task.checkCancellation()
-        return (data, truncated)
     }
 
     public static func formatServiceError(
@@ -128,8 +64,9 @@ public enum AIRemoteResponseReader {
     }
 }
 
-#if canImport(FoundationNetworking)
 private final class BoundedStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let maxInitialReserveBytes = 262_144
+
     private let maxSuccessBytes: Int
     private let maxErrorBytes: Int
     private let lock = NSLock()
@@ -191,6 +128,16 @@ private final class BoundedStreamDelegate: NSObject, URLSessionDataDelegate, @un
 
     func urlSession(
         _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
@@ -225,7 +172,7 @@ private final class BoundedStreamDelegate: NSObject, URLSessionDataDelegate, @un
         isSuccess = success
         let limit = success ? maxSuccessBytes : maxErrorBytes
         if http.expectedContentLength > 0 && http.expectedContentLength <= Int64(limit) {
-            buffer.reserveCapacity(Int(http.expectedContentLength))
+            buffer.reserveCapacity(min(Int(http.expectedContentLength), Self.maxInitialReserveBytes))
         }
         lock.unlock()
         completionHandler(.allow)
@@ -238,7 +185,7 @@ private final class BoundedStreamDelegate: NSObject, URLSessionDataDelegate, @un
             return
         }
         if isSuccess {
-            if buffer.count + data.count > maxSuccessBytes {
+            if data.count > maxSuccessBytes - buffer.count {
                 finished = true
                 let cont = continuation
                 continuation = nil
@@ -301,22 +248,3 @@ private final class BoundedStreamDelegate: NSObject, URLSessionDataDelegate, @un
         }
     }
 }
-
-private extension AIRemoteResponseReader {
-    static func readResponseLinux(
-        for request: URLRequest,
-        configuration: URLSessionConfiguration,
-        maxSuccessBytes: Int,
-        maxErrorBytes: Int
-    ) async throws -> BoundedHTTPResponse {
-        let delegate = BoundedStreamDelegate(maxSuccessBytes: maxSuccessBytes, maxErrorBytes: maxErrorBytes)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                delegate.start(request: request, configuration: configuration, continuation: continuation)
-            }
-        } onCancel: {
-            delegate.cancel()
-        }
-    }
-}
-#endif

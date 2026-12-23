@@ -40,13 +40,6 @@ enum APIKeyStore {
     }
 }
 
-private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 @MainActor enum AIService {
     static var availability: String {
         switch SystemLanguageModel.default.availability {
@@ -127,10 +120,6 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
             guard messages.flatMap(\.images).reduce(0, { $0 + $1.data.count }) <= 30_000_000 else {
                 throw AppFailure("本轮对话的原图合计过大，请开始新对话后重试。")
             }
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForResource = 190
-            let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
-            defer { session.invalidateAndCancel() }
             for attempt in 0..<2 {
                 try Task.checkCancellation()
                 let budget = testing ? 64 : (attempt == 0 ? 16_384 : 32_768)
@@ -141,7 +130,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
                 request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
                 request.httpBody = try JSONEncoder().encode(body)
                 guard (request.httpBody?.count ?? 0) <= 45_000_000 else { throw AppFailure("图片与对话合计过大，请开始新对话或减少图片。") }
-                let httpResponse = try await fetchBoundedResponse(for: request, using: session)
+                let httpResponse = try await fetchBoundedResponse(for: request)
                 guard httpResponse.isSuccess else {
                     throw AIRemoteResponseReader.formatServiceError(
                         statusCode: httpResponse.statusCode,
@@ -158,10 +147,14 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
             throw AppFailure("AI 未完成回答，请重试。")
     }
 
-    private static func fetchBoundedResponse(for request: URLRequest, using session: URLSession) async throws -> BoundedHTTPResponse {
+    private static func fetchBoundedResponse(for request: URLRequest) async throws -> BoundedHTTPResponse {
         try await AIRemoteResponseReader.readResponse(
             for: request,
-            using: session,
+            configuration: {
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForResource = 190
+                return config
+            },
             maxSuccessBytes: AIRemoteResponseReader.maxSuccessBytes,
             maxErrorBytes: AIRemoteResponseReader.maxErrorBytes
         )

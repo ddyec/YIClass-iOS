@@ -2,6 +2,11 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Testing
 @testable import YIClassCore
 
@@ -182,10 +187,162 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
-private func makeStubSession() -> URLSession {
+private func makeStubConfiguration() -> URLSessionConfiguration {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [StubURLProtocol.self]
-    return URLSession(configuration: config)
+    return config
+}
+
+#if canImport(Darwin)
+private let tcpSocketStream = SOCK_STREAM
+private let shutdownReadWrite = SHUT_RDWR
+#else
+private let tcpSocketStream = Int32(SOCK_STREAM.rawValue)
+private let shutdownReadWrite = Int32(SHUT_RDWR)
+#endif
+
+private final class LoopbackRedirectServer: @unchecked Sendable {
+    private let listenFD: Int32
+    let port: UInt16
+    private let lock = NSLock()
+    private var _redirectHits = 0
+    private var _targetHits = 0
+    private var _leakedAuthorization = false
+    private var _closed = false
+
+    var redirectHits: Int {
+        lock.lock(); defer { lock.unlock() }; return _redirectHits
+    }
+
+    var targetHits: Int {
+        lock.lock(); defer { lock.unlock() }; return _targetHits
+    }
+
+    var leakedAuthorization: Bool {
+        lock.lock(); defer { lock.unlock() }; return _leakedAuthorization
+    }
+
+    init() throws {
+        let fd = socket(AF_INET, tcpSocketStream, 0)
+        guard fd >= 0 else { throw AppFailure("Failed to create test socket") }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        #if canImport(Darwin)
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0, listen(fd, 4) == 0 else {
+            close(fd)
+            throw AppFailure("Failed to bind/listen test socket")
+        }
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                getsockname(fd, sockPtr, &addrLen)
+            }
+        }
+        guard nameResult == 0 else {
+            close(fd)
+            throw AppFailure("Failed to read bound port")
+        }
+
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.serveLoop()
+        }
+    }
+
+    private func serveLoop() {
+        let portNumber = self.port
+        while true {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    accept(listenFD, sockPtr, &clientLen)
+                }
+            }
+            if clientFD < 0 { break }
+            defer { close(clientFD) }
+
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            let bytesRead = recv(clientFD, &buffer, buffer.count, 0)
+            guard bytesRead > 0 else { continue }
+            let rawRequest = String(decoding: buffer.prefix(bytesRead), as: UTF8.self)
+            let firstLine = rawRequest.split(separator: "\r\n", maxSplits: 1).first ?? ""
+
+            let response: String
+            if firstLine.contains(" /redirect ") {
+                lock.lock()
+                _redirectHits += 1
+                lock.unlock()
+                response = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(portNumber)/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                lock.lock()
+                _targetHits += 1
+                if rawRequest.localizedCaseInsensitiveContains("authorization:") {
+                    _leakedAuthorization = true
+                }
+                lock.unlock()
+                let body = #"{"choices":[{"message":{"role":"assistant","content":"LEAKED"}}]}"#
+                response = "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            }
+
+            let responseBytes = Array(response.utf8)
+            _ = responseBytes.withUnsafeBytes { rawBuf in
+                send(clientFD, rawBuf.baseAddress, rawBuf.count, 0)
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        let alreadyClosed = _closed
+        _closed = true
+        lock.unlock()
+        if !alreadyClosed {
+            shutdown(listenFD, shutdownReadWrite)
+            close(listenFD)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+@Test func httpRedirectIsNotFollowedAndDoesNotLeakAuthorizationHeader() async throws {
+    let server = try LoopbackRedirectServer()
+    defer { server.stop() }
+
+    let redirectURL = URL(string: "http://127.0.0.1:\(server.port)/redirect")!
+    var request = URLRequest(url: redirectURL)
+    request.setValue("Bearer sk-top-secret-key", forHTTPHeaderField: "Authorization")
+
+    let response = try await AIRemoteResponseReader.readResponse(
+        for: request,
+        configuration: { .ephemeral }
+    )
+    #expect(!response.isSuccess)
+    #expect(response.statusCode == 302)
+    #expect(server.redirectHits == 1)
+    #expect(server.targetHits == 0)
+    #expect(!server.leakedAuthorization)
 }
 
 @Test func oversized2xxContentLengthIsRejectedBeforeStreamingBody() async {
@@ -199,11 +356,11 @@ private func makeStubSession() -> URLSession {
     let (url, _) = StubRegistry.shared.register(plan: plan)
     defer { StubRegistry.shared.unregister(url) }
 
-    let session = makeStubSession()
-    defer { session.invalidateAndCancel() }
-
     do {
-        _ = try await AIRemoteResponseReader.readResponse(for: URLRequest(url: url), using: session)
+        _ = try await AIRemoteResponseReader.readResponse(
+            for: URLRequest(url: url),
+            configuration: makeStubConfiguration
+        )
         Issue.record("Expected AppFailure for oversized Content-Length")
     } catch let failure as AppFailure {
         #expect(failure.message == AIRemoteResponseReader.oversizedResponseMessage)
@@ -224,11 +381,11 @@ private func makeStubSession() -> URLSession {
     let (url, stats) = StubRegistry.shared.register(plan: plan)
     defer { StubRegistry.shared.unregister(url) }
 
-    let session = makeStubSession()
-    defer { session.invalidateAndCancel() }
-
     do {
-        _ = try await AIRemoteResponseReader.readResponse(for: URLRequest(url: url), using: session)
+        _ = try await AIRemoteResponseReader.readResponse(
+            for: URLRequest(url: url),
+            configuration: makeStubConfiguration
+        )
         Issue.record("Expected AppFailure for chunked response exceeding 4 MB")
     } catch let failure as AppFailure {
         #expect(failure.message == AIRemoteResponseReader.oversizedResponseMessage)
@@ -250,10 +407,10 @@ private func makeStubSession() -> URLSession {
     let (url, stats) = StubRegistry.shared.register(plan: plan)
     defer { StubRegistry.shared.unregister(url) }
 
-    let session = makeStubSession()
-    defer { session.invalidateAndCancel() }
-
-    let response = try await AIRemoteResponseReader.readResponse(for: URLRequest(url: url), using: session)
+    let response = try await AIRemoteResponseReader.readResponse(
+        for: URLRequest(url: url),
+        configuration: makeStubConfiguration
+    )
     #expect(!response.isSuccess)
     #expect(response.statusCode == 502)
     #expect(response.truncated)
@@ -282,10 +439,10 @@ private func makeStubSession() -> URLSession {
     let (url, _) = StubRegistry.shared.register(plan: plan)
     defer { StubRegistry.shared.unregister(url) }
 
-    let session = makeStubSession()
-    defer { session.invalidateAndCancel() }
-
-    let response = try await AIRemoteResponseReader.readResponse(for: URLRequest(url: url), using: session)
+    let response = try await AIRemoteResponseReader.readResponse(
+        for: URLRequest(url: url),
+        configuration: makeStubConfiguration
+    )
     #expect(!response.isSuccess)
     #expect(response.statusCode == 401)
     #expect(!response.truncated)
@@ -317,10 +474,10 @@ private func makeStubSession() -> URLSession {
     let (url, _) = StubRegistry.shared.register(plan: plan)
     defer { StubRegistry.shared.unregister(url) }
 
-    let session = makeStubSession()
-    defer { session.invalidateAndCancel() }
-
-    let response = try await AIRemoteResponseReader.readResponse(for: URLRequest(url: url), using: session)
+    let response = try await AIRemoteResponseReader.readResponse(
+        for: URLRequest(url: url),
+        configuration: makeStubConfiguration
+    )
     #expect(response.isSuccess)
     #expect(response.statusCode == 200)
     #expect(!response.truncated)
@@ -339,11 +496,11 @@ private func makeStubSession() -> URLSession {
     let (url, stats) = StubRegistry.shared.register(plan: plan)
     defer { StubRegistry.shared.unregister(url) }
 
-    let session = makeStubSession()
-    defer { session.invalidateAndCancel() }
-
     let task = Task {
-        try await AIRemoteResponseReader.readResponse(for: URLRequest(url: url), using: session)
+        try await AIRemoteResponseReader.readResponse(
+            for: URLRequest(url: url),
+            configuration: makeStubConfiguration
+        )
     }
 
     try? await Task.sleep(for: .milliseconds(50))
@@ -364,40 +521,82 @@ private func makeStubSession() -> URLSession {
     #expect(stats.isStopped)
 }
 
-@Test func readBoundedBytesEnforcesExactCapForSuccessAndErrorModes() async throws {
-    func byteStream(_ bytes: [UInt8]) -> AsyncStream<UInt8> {
-        AsyncStream { continuation in
-            for byte in bytes {
-                continuation.yield(byte)
-            }
-            continuation.finish()
-        }
-    }
+@Test func exactByteCapBoundariesWorkForSuccessAndErrorResponses() async throws {
+    let exactSuccess = Data([1, 2, 3, 4])
+    let (exactURL, _) = StubRegistry.shared.register(plan: StubStreamPlan(
+        statusCode: 200,
+        headers: ["Transfer-Encoding": "chunked"],
+        chunkSize: 2,
+        fixedBody: exactSuccess
+    ))
+    defer { StubRegistry.shared.unregister(exactURL) }
 
-    let exact = try await AIRemoteResponseReader.readBoundedBytes(
-        from: byteStream([1, 2, 3, 4]),
-        maximumBytes: 4,
-        failOnOverflow: true
+    let exactResponse = try await AIRemoteResponseReader.readResponse(
+        for: URLRequest(url: exactURL),
+        configuration: makeStubConfiguration,
+        maxSuccessBytes: 4,
+        maxErrorBytes: 3
     )
-    #expect(exact.data == Data([1, 2, 3, 4]))
-    #expect(!exact.truncated)
+    #expect(exactResponse.isSuccess)
+    #expect(exactResponse.data == exactSuccess)
+    #expect(!exactResponse.truncated)
+
+    let overflowSuccess = Data([1, 2, 3, 4, 5])
+    let (overflowURL, _) = StubRegistry.shared.register(plan: StubStreamPlan(
+        statusCode: 200,
+        headers: ["Transfer-Encoding": "chunked"],
+        chunkSize: 2,
+        fixedBody: overflowSuccess
+    ))
+    defer { StubRegistry.shared.unregister(overflowURL) }
 
     do {
-        _ = try await AIRemoteResponseReader.readBoundedBytes(
-            from: byteStream([1, 2, 3, 4, 5]),
-            maximumBytes: 4,
-            failOnOverflow: true
+        _ = try await AIRemoteResponseReader.readResponse(
+            for: URLRequest(url: overflowURL),
+            configuration: makeStubConfiguration,
+            maxSuccessBytes: 4,
+            maxErrorBytes: 3
         )
-        Issue.record("Expected AppFailure when byte stream exceeds cap")
+        Issue.record("Expected AppFailure when 2xx stream exceeds exact cap")
     } catch let failure as AppFailure {
         #expect(failure.message == AIRemoteResponseReader.oversizedResponseMessage)
     }
 
-    let truncated = try await AIRemoteResponseReader.readBoundedBytes(
-        from: byteStream([10, 20, 30, 40, 50]),
-        maximumBytes: 3,
-        failOnOverflow: false
+    let exactError = Data([10, 20, 30])
+    let (exactErrorURL, _) = StubRegistry.shared.register(plan: StubStreamPlan(
+        statusCode: 500,
+        headers: ["Transfer-Encoding": "chunked"],
+        chunkSize: 2,
+        fixedBody: exactError
+    ))
+    defer { StubRegistry.shared.unregister(exactErrorURL) }
+
+    let exactErrorResponse = try await AIRemoteResponseReader.readResponse(
+        for: URLRequest(url: exactErrorURL),
+        configuration: makeStubConfiguration,
+        maxSuccessBytes: 4,
+        maxErrorBytes: 3
     )
-    #expect(truncated.data == Data([10, 20, 30]))
-    #expect(truncated.truncated)
+    #expect(!exactErrorResponse.isSuccess)
+    #expect(exactErrorResponse.data == exactError)
+    #expect(!exactErrorResponse.truncated)
+
+    let overflowError = Data([10, 20, 30, 40, 50])
+    let (overflowErrorURL, _) = StubRegistry.shared.register(plan: StubStreamPlan(
+        statusCode: 500,
+        headers: ["Transfer-Encoding": "chunked"],
+        chunkSize: 2,
+        fixedBody: overflowError
+    ))
+    defer { StubRegistry.shared.unregister(overflowErrorURL) }
+
+    let truncatedResponse = try await AIRemoteResponseReader.readResponse(
+        for: URLRequest(url: overflowErrorURL),
+        configuration: makeStubConfiguration,
+        maxSuccessBytes: 4,
+        maxErrorBytes: 3
+    )
+    #expect(!truncatedResponse.isSuccess)
+    #expect(truncatedResponse.data == Data([10, 20, 30]))
+    #expect(truncatedResponse.truncated)
 }
