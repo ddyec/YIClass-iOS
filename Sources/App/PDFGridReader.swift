@@ -40,7 +40,7 @@ enum PDFGridReader {
                 guard let value,
                       value.unicodeScalars.contains(where: { !whitespaceAndNewlines.contains($0) }) else { return }
                 let rawBounds: CGRect
-                if range.length == 1 {
+                if rotation == 0 && range.length == 1 {
                     let glyphBounds = page.characterBounds(at: range.location)
                     if !glyphBounds.isEmpty && !glyphBounds.isInfinite {
                         rawBounds = glyphBounds
