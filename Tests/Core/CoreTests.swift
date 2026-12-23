@@ -313,6 +313,62 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(try TimetableTransfer.decode(exported).table.courses == table.courses)
 }
 
+@Test func pdfTimetableImporterScalesAcross20PageSyntheticGridAndPreservesDeduplicationOrder() throws {
+    // 70 distinct scheduled course keys appearing 3 times each across 7 columns (210 anchors, ~22k+ chars)
+    // plus 10 unscheduled courses, matching the 20-page PDF import limit scale.
+    var columns = Array(repeating: "", count: 7)
+    var expectedOrder: [String] = []
+    var seenKeys: Set<String> = []
+    for occurrence in 0..<3 {
+        for index in 0..<70 {
+            let day = (index + occurrence * 2) % 7
+            let startPeriod = ((index + occurrence) % 5) * 2 + 1
+            let endPeriod = startPeriod + 1
+            let name = "合成课程\(index / 2)"
+            let location = index % 2 == 0 ? "致明楼_\(100 + index)" : "启真楼_\(200 + index)"
+            let teacher = occurrence == 1 ? "教师B\(index),教师A\(index)" : "教师A\(index),教师B\(index)"
+            let weekSpec = occurrence == 0 ? "1-16周" : (occurrence == 1 ? "1-15周(单)" : "2-16周(双)")
+            columns[day] += "\(name)(\(startPeriod)-\(endPeriod)节)\(weekSpec)/校区:宁张路校区/场地:\(location)/教师:\(teacher)/教学班:\(name)-\(String(format: "%04d", index))/考试方式:笔试/周学时:2/总学时:32/学分:2.0/课程总学时:32\n"
+        }
+    }
+    // Compute expected insertion order in column-major order (day 0..<7, then occurrence 0..<3, index 0..<70).
+    for day in 0..<7 {
+        for occurrence in 0..<3 {
+            for index in 0..<70 where (index + occurrence * 2) % 7 == day {
+                let name = "合成课程\(index / 2)"
+                let location = index % 2 == 0 ? "致明楼_\(100 + index)" : "启真楼_\(200 + index)"
+                let normalizedTeacher = "教师A\(index),教师B\(index)"
+                let key = "\(name)|\(location)|\(normalizedTeacher)"
+                if seenKeys.insert(key).inserted {
+                    expectedOrder.append(key)
+                }
+            }
+        }
+    }
+    let otherCourses = (0..<10).map { i in
+        "未排课程\(i)\n教师\(i)(共8周)/1 - 8周/智慧树课程;"
+    }.joined(separator: "   ")
+    let grid = PDFGridDocument(columns: columns, otherCourses: otherCourses)
+    #expect(grid.columns.reduce(0) { $0 + $1.count } > 20_000)
+
+    var parsed: Timetable?
+    let elapsed = try ContinuousClock().measure {
+        parsed = try PDFTimetableImporter.parse(grid, template: Timetable(showWeekend: false), profile: .standard)
+    }
+    let table = try #require(parsed)
+    let scheduled = table.courses.filter { !$0.schedules.isEmpty }
+    let unscheduled = table.courses.filter { $0.unscheduledWeeks != nil }
+    #expect(table.showWeekend)
+    #expect(scheduled.count == 70)
+    #expect(scheduled.map { "\($0.name)|\($0.location)|\($0.teacher)" } == expectedOrder)
+    #expect(scheduled.allSatisfy { $0.schedules.count == 3 })
+    #expect(scheduled.flatMap(\.schedules).count == 210)
+    #expect(unscheduled.count == 10)
+    #expect(unscheduled.map(\.name) == (0..<10).map { "未排课程\($0)" })
+    #expect(unscheduled.allSatisfy { $0.unscheduledWeeks == Array(1...8) })
+    #expect(elapsed < .seconds(5))
+}
+
 @Test func AIUnscheduledCoursesAndNewIDsSurvivePreview() throws {
     let json = #"{"message":"导入预览","questions":[],"plans":[{"title":"课表","explanation":"未排时间的课程单独保留","courses":[{"name":"军事理论","teacher":"测试教师","schedules":[],"unscheduledWeeks":[1,2,3]}]}]}"#
     let reply = try AssistantReply.parse(json, table: Timetable(), profile: .standard)
