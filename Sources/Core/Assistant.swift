@@ -29,15 +29,27 @@ public struct AssistantPlan: Codable, Sendable, Identifiable {
         if let moves = dateMoves, !moves.isEmpty {
             guard courses.isEmpty, (deletedCourseIDs ?? []).isEmpty else { throw AppFailure("日期调课不能同时覆盖课程列表或删除课程。") }
             result = try AssistantDateEdits.applying(moves, to: table)
+            try result.validate(profile: profile, enforceMetadataBounds: false)
         } else {
             let deleted = Set(deletedCourseIDs ?? [])
             let oldIDs = Set(table.courses.map(\.id)), newIDs = Set(courses.compactMap(\.id))
             guard deleted.isSubset(of: oldIDs), deleted.isDisjoint(with: newIDs) else { throw AppFailure("删除课程标识无效或与保留课程矛盾。") }
             let missing = table.courses.filter { !newIDs.contains($0.id) && !deleted.contains($0.id) }
             guard missing.isEmpty else { throw AppFailure("方案遗漏现有课程：" + missing.map(\.name).joined(separator: "、") + "。请保留原 UUID 和所有未改课程；明确删除需列入 deletedCourseIDs。") }
-            result = table; result.courses = courses.map { $0.materialize() }
+            let existingByID = Dictionary(table.courses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let proposedCourses = courses.map { $0.materialize() }
+            for course in proposedCourses {
+                if let existing = existingByID[course.id],
+                   existing.name == course.name,
+                   existing.location == course.location,
+                   existing.teacher == course.teacher {
+                    continue
+                }
+                try course.validateMetadataBounds()
+            }
+            result = table; result.courses = proposedCourses
+            try result.validate(profile: profile, enforceMetadataBounds: false)
         }
-        try result.validate(profile: profile)
         return result
     }
     public func appliedSummary(from table: Timetable, profile: TimeProfile) throws -> String {

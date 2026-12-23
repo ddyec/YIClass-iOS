@@ -34,7 +34,7 @@ enum SharedLibrary {
         guard FileManager.default.fileExists(atPath: file.path) else { return .failure(AppFailure("尚未同步课表，请打开应用并在设置中同步小组件。")) }
         do {
             let data = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: file))
-            try data.validate()
+            try data.validate(enforceMetadataBounds: false)
             return .success(data)
         } catch { return .failure(AppFailure("共享课表读取失败，请解锁并打开应用重新同步。")) }
     }

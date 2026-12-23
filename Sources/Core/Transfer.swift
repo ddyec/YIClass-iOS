@@ -77,7 +77,7 @@ public enum TimetableTransfer {
         return nil
     }
     public static func encode(table: Timetable, profile: TimeProfile) throws -> Data {
-        try table.validate(profile: profile)
+        try table.validate(profile: profile, enforceMetadataBounds: false)
         let formatter = ISO8601DateFormatter()
         let envelope = Envelope(version: "3.0", name: table.name,
             settings: Settings(startDate: formatter.string(from: table.startDate), totalWeeks: table.totalWeeks,
@@ -94,8 +94,9 @@ public enum TimetableTransfer {
         }
         var table = preview.table
         table.id = UUID()
+        try table.validate(profile: next.timeProfile, enforceMetadataBounds: true)
         next.timetables.append(table); next.selectedID = table.id
-        try next.validate() // Also checks existing tables if an imported profile is adopted.
+        try next.validate(enforceMetadataBounds: false) // Also checks existing tables if an imported profile is adopted.
         return next
     }
 }
