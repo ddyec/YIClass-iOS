@@ -66,7 +66,7 @@ struct AssistantView: View {
                                             in: RoundedRectangle(cornerRadius: 18))
                         }
                         if let pendingReply {
-                            questionChoices(pendingReply.reply)
+                            questionChoices(pendingReply)
                             ForEach(pendingReply.previews) { preview in
                                 VStack(alignment: .leading, spacing: 10) {
                                     Text(preview.plan.title).font(.headline)
@@ -110,7 +110,7 @@ struct AssistantView: View {
                         pendingImages: pendingImages,
                         photo: $photo,
                         draftSync: composerSync,
-                        onSend: { send($0, images: pendingImages) },
+                        onSend: { send($0, images: pendingImages, fromUntrustedAttachment: !pendingImages.isEmpty) },
                         onImportFile: { importing = true },
                         onRemovePendingImages: { pendingImages = [] }
                     )
@@ -137,7 +137,7 @@ struct AssistantView: View {
                 if let pendingImport { directImport = pendingImport; self.pendingImport = nil }
                 if let submission = pendingSubmission {
                     pendingSubmission = nil
-                    send(submission.text, images: submission.images, importing: submission.importing, display: submission.display)
+                    send(submission.text, images: submission.images, importing: submission.importing, display: submission.display, fromUntrustedAttachment: submission.fromUntrustedAttachment)
                 }
             }) { sourceReviewView }
             .sheet(isPresented: Binding(get: { directImport != nil }, set: { if !$0 { directImport = nil } })) {
@@ -147,7 +147,7 @@ struct AssistantView: View {
                 if let submission = retrySubmission {
                     Button("重试") {
                         localError = nil
-                        send(submission.text, images: submission.images, importing: submission.importing, display: submission.display)
+                        send(submission.text, images: submission.images, importing: submission.importing, display: submission.display, fromUntrustedAttachment: submission.fromUntrustedAttachment)
                     }
                 }
                 Button("关闭", role: .cancel) { localError = nil }
@@ -157,8 +157,10 @@ struct AssistantView: View {
                 if let url = URL(string: endpoint) { model = AIChatRequest.resolvedModel(model, endpoint: url) }
                 #if DEBUG
                 if importMode, let encoded = ProcessInfo.processInfo.environment["YICLASS_UI_PDF"], let bytes = Data(base64Encoded: encoded) {
-                    do { let payload = try await ImportSource.read(bytes, type: .pdf); sourceText = payload.text; sourceGrid = payload.grid; sourceReview = true }
+                    do { let payload = try await ImportSource.read(bytes, type: .pdf); review(payload) }
                     catch { localError = error.localizedDescription }
+                } else if importMode, let text = ProcessInfo.processInfo.environment["YICLASS_UI_IMPORT_TEXT"] {
+                    review(ImportPayload(text: text))
                 }
                 #endif
             }
@@ -234,7 +236,7 @@ struct AssistantView: View {
     }
     private func review(_ payload: ImportPayload) {
         sourceText = payload.text; sourceGrid = payload.grid; sourceImages = payload.images
-        sourceChangesCurrent = !importMode || (payload.text.contains("通知") && (payload.text.contains("调整") || payload.text.contains("调课")))
+        sourceChangesCurrent = AssistantSafetyPolicy.shouldModifyCurrentTimetable(importMode: importMode, sourceText: payload.text)
         sourceReview = true
     }
     private var intro: some View {
@@ -256,8 +258,9 @@ struct AssistantView: View {
             }
         }
     }
-    private func questionChoices(_ reply: AssistantReply) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private func questionChoices(_ pending: PendingAssistantReply) -> some View {
+        let reply = pending.reply
+        return VStack(alignment: .leading, spacing: 14) {
             ForEach(reply.questions) { question in
                 Text(question.title).font(.headline)
                 ForEach(question.options, id: \.self) { option in
@@ -273,7 +276,7 @@ struct AssistantView: View {
             if !reply.questions.isEmpty {
                 Button("按所选继续生成") {
                     let answer = reply.questions.map { "\($0.title)：\(selections[$0.title] ?? "")" }.joined(separator: "\n")
-                    send(answer)
+                    send(answer, fromUntrustedAttachment: pending.fromUntrustedAttachment)
                 }.buttonStyle(.glassProminent)
                     .disabled(busy || reply.questions.contains { selections[$0.title] == nil })
             }
@@ -282,19 +285,20 @@ struct AssistantView: View {
     private func syncComposer(text: String? = nil, dismissKeyboard: Bool = false) {
         composerSync = ComposerDraftSync(text: text, dismissKeyboard: dismissKeyboard)
     }
-    private func send(_ text: String, images: [ChatImage] = [], importing: Bool? = nil, display: String? = nil) {
+    private func send(_ text: String, images: [ChatImage] = [], importing: Bool? = nil, display: String? = nil, fromUntrustedAttachment: Bool = false) {
         guard !busy else { return }
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 20_000 else { store.error = "请输入 1–20,000 字的说明。"; return }
         guard modelHistory.reduce(0, { $0 + $1.content.count }) + text.count <= 80_000 else {
             store.error = "这段对话过长，请开始新对话，并简要说明需求。"; return
         }
+        let deliveredImages = mode == .remote ? images : []
+        guard deliveredImages.reduce(0, { $0 + $1.data.count }) <= 25_000_000 else { localError = "图片过大，请减少图片后重试。"; return }
         if let importing, importing != planningImport {
             planningImport = importing; importTable = nil; modelHistory = []
         }
-        let deliveredImages = mode == .remote ? images : []
-        guard deliveredImages.reduce(0, { $0 + $1.data.count }) <= 25_000_000 else { localError = "图片过大，请减少图片后重试。"; return }
-        let submission = AssistantSubmission(text: text, images: images, importing: planningImport, display: display ?? text)
+        let submissionHasUntrustedAttachment = fromUntrustedAttachment || !images.isEmpty
+        let submission = AssistantSubmission(text: text, images: images, importing: planningImport, display: display ?? text, fromUntrustedAttachment: submissionHasUntrustedAttachment)
         retrySubmission = nil
         syncComposer(text: "", dismissKeyboard: true)
         pendingImages = []; busy = true; pendingReply = nil; selections = [:]
@@ -313,7 +317,8 @@ struct AssistantView: View {
                 guard token == requestID else { return }
                 try captured.check(current: planningImport ? (importTable ?? store.table) : store.table, profile: store.profile)
                 // Keep the full structured answer in model history, but display human-readable text only.
-                if result.applyDirectly == true && !planningImport, let preview = result.planPreviews.first {
+                if let preview = result.planPreviews.first,
+                   AssistantSafetyPolicy.canAutoApply(reply: result, plan: preview.plan, planningImport: planningImport, fromUntrustedAttachment: submissionHasUntrustedAttachment) {
                     let receipt = AssistantDateEdits.summary(before: captured.table, after: preview.proposedTable, moves: preview.plan.dateMoves ?? [])
                     var recorded = result
                     recorded.message = receipt
@@ -323,9 +328,14 @@ struct AssistantView: View {
                     messages.append(ChatMessage(role: "assistant", content: "已保存。\n" + receipt))
                     modelHistory.append(ChatMessage(role: "assistant", content: String(decoding: structured, as: UTF8.self)))
                 } else {
-                    let structured = try JSONEncoder().encode(result)
-                    pendingReply = PendingAssistantReply(reply: result, snapshot: captured)
-                    messages.append(ChatMessage(role: "assistant", content: result.message))
+                    var reviewReply = result
+                    if reviewReply.applyDirectly == true {
+                        reviewReply.applyDirectly = false
+                        reviewReply.message = AssistantSafetyPolicy.interceptedReviewMessage(originalMessage: result.message)
+                    }
+                    let structured = try JSONEncoder().encode(reviewReply)
+                    pendingReply = PendingAssistantReply(reply: reviewReply, snapshot: captured, fromUntrustedAttachment: submissionHasUntrustedAttachment)
+                    messages.append(ChatMessage(role: "assistant", content: reviewReply.message))
                     modelHistory.append(ChatMessage(role: "assistant", content: String(decoding: structured, as: UTF8.self)))
                 }
             } catch is CancellationError { }
@@ -405,20 +415,23 @@ struct AssistantView: View {
     private func reset() {
         persistConversation(); invalidatePlans(); messages = []; modelHistory = []; syncComposer(text: "", dismissKeyboard: true); importTable = nil
         cancelImport(); photo = nil
-        conversationID = UUID(); lastSavedSnapshot = nil; inFlightSnapshot = nil; planningImport = importMode; pendingImages = []; retrySubmission = nil
+        conversationID = UUID(); lastSavedSnapshot = nil; inFlightSnapshot = nil; planningImport = importMode; sourceChangesCurrent = !importMode; pendingImages = []; retrySubmission = nil
         sourceImages = []; sourceText = ""; sourceGrid = nil
     }
     private var sourceReviewView: some View {
-        NavigationStack {
+        let modifyingCurrent = !importMode && sourceChangesCurrent
+        return NavigationStack {
             Form {
-                Picker("用途", selection: $sourceChangesCurrent) {
-                    Text("修改当前课表").tag(true)
-                    Text("导入新课表").tag(false)
-                }.pickerStyle(.segmented)
+                if !importMode {
+                    Picker("用途", selection: $sourceChangesCurrent) {
+                        Text("修改当前课表").tag(true)
+                        Text("导入新课表").tag(false)
+                    }.pickerStyle(.segmented)
+                }
                 if let image = sourceImages.first {
                     Section("原图") { AttachmentThumbnailView(image: image, maxHeight: 220).frame(maxWidth: .infinity) }
                 }
-                if !sourceChangesCurrent, let sourceGrid, sourceText == sourceGrid.source {
+                if !modifyingCurrent, let sourceGrid, sourceText == sourceGrid.source {
                     Section {
                         Button("直接预览结构化课表") {
                             do {
@@ -444,13 +457,11 @@ struct AssistantView: View {
                     }
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { sourceFocused = false; sourceReview = false } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(sourceChangesCurrent ? "调整课表" : "识别并生成") {
-                            let purpose = sourceChangesCurrent
-                                ? "请按附件中的通知或课程资料修改当前课表。明确的调课直接返回可应用的完整结果，保留其他日期课程。只有无法确定的关键目标才给选项询问。"
-                                : "请将附件中的完整课表整理成新课表的导入方案。"
-                            let instruction = purpose + "优先阅读原图，文字仅作辅助；不要遗漏课程、教师、地点和周次。缺少地点可留空，不要修改统一课节时间。\n资料：\n" + sourceText
-                            pendingSubmission = AssistantSubmission(text: instruction, images: sourceImages, importing: !sourceChangesCurrent,
-                                display: sourceChangesCurrent ? "请按这份资料调整当前课表。" : "请识别这份资料，导入为新课表。")
+                        Button(modifyingCurrent ? "调整课表" : "识别并生成") {
+                            let instruction = AssistantSafetyPolicy.sourceReviewPrompt(sourceText: sourceText, modifyingCurrent: modifyingCurrent)
+                            pendingSubmission = AssistantSubmission(text: instruction, images: sourceImages, importing: !modifyingCurrent,
+                                display: modifyingCurrent ? "请按这份资料调整当前课表。" : "请识别这份资料，导入为新课表。",
+                                fromUntrustedAttachment: true)
                             sourceFocused = false; sourceReview = false
                         }.disabled((sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sourceImages.isEmpty) || sourceText.count > 18_000)
                     }
@@ -552,11 +563,13 @@ private struct AssistantSubmission {
     let images: [ChatImage]
     let importing: Bool
     let display: String
+    let fromUntrustedAttachment: Bool
 }
 
 private struct PendingAssistantReply {
     let reply: AssistantReply
     let snapshot: PlanSnapshot
+    let fromUntrustedAttachment: Bool
     var previews: [AssistantPlanPreview] { reply.planPreviews }
 }
 
