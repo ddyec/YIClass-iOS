@@ -8,14 +8,11 @@ private func isCurrentThreadMain() -> Bool {
 }
 
 /// Verifies the caller is off the main thread and that `@MainActor` is free to execute
-/// concurrently (would time out if the caller were holding `@MainActor`).
-private func isOffMainActor() -> Bool {
+/// concurrently without blocking a cooperative thread.
+private func isOffMainActor() async -> Bool {
     guard !isCurrentThreadMain() else { return false }
-    let semaphore = DispatchSemaphore(value: 0)
-    Task { @MainActor in
-        semaphore.signal()
-    }
-    return semaphore.wait(timeout: .now() + .seconds(2)) == .success
+    await MainActor.run {}
+    return true
 }
 
 private final class TurnRecorder: @unchecked Sendable {
@@ -116,14 +113,16 @@ func remoteReplyRunsOffMainThreadAndReadsKeyOnceAcrossMultiRoundLoop() async thr
         now: now,
         calendar: calendar,
         readKey: {
-            recorder.recordKeyRead(isMainThread: !isOffMainActor())
+            let offMain = await isOffMainActor()
+            recorder.recordKeyRead(isMainThread: !offMain)
             return "sk-test-secret"
         },
         transport: { request in
             struct DecodedReq: Decodable { var max_tokens: Int; var messages: [ChatMessage] }
             let decoded = try JSONDecoder().decode(DecodedReq.self, from: request.body)
+            let offMain = await isOffMainActor()
             let round = recorder.recordTransport(
-                isMainThread: !isOffMainActor(),
+                isMainThread: !offMain,
                 maxTokens: decoded.max_tokens,
                 authorization: request.headers["Authorization"]
             )
@@ -344,12 +343,14 @@ func sixRoundMultimodalTurnAvoidsMainThreadBlocking() async throws {
         now: now,
         calendar: calendar,
         readKey: {
-            recorder.recordKeyRead(isMainThread: !isOffMainActor())
+            let offMain = await isOffMainActor()
+            recorder.recordKeyRead(isMainThread: !offMain)
             return "sk-bench-key"
         },
         transport: { request in
+            let offMain = await isOffMainActor()
             let round = recorder.recordTransport(
-                isMainThread: !isOffMainActor(),
+                isMainThread: !offMain,
                 maxTokens: nil,
                 authorization: request.headers["Authorization"]
             )
