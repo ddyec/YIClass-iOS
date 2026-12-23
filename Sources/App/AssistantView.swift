@@ -30,8 +30,7 @@ struct AssistantView: View {
     @State private var composerSync: ComposerDraftSync?
     @State private var messages: [ChatMessage] = []
     @State private var modelHistory: [ChatMessage] = []
-    @State private var reply: AssistantReply?
-    @State private var snapshot: PlanSnapshot?
+    @State private var pendingReply: PendingAssistantReply?
     @State private var selections: [String: String] = [:]
     @State private var busy = false
     @State private var requestTask: Task<Void, Never>?
@@ -64,17 +63,16 @@ struct AssistantView: View {
                                 .background(message.role == "user" ? Color.indigo.opacity(0.1) : Color(.secondarySystemGroupedBackground),
                                             in: RoundedRectangle(cornerRadius: 18))
                         }
-                        if let reply {
-                            questionChoices(reply)
-                            ForEach(reply.plans) { plan in
+                        if let pendingReply {
+                            questionChoices(pendingReply.reply)
+                            ForEach(pendingReply.previews) { preview in
                                 VStack(alignment: .leading, spacing: 10) {
-                                    Text(plan.title).font(.headline)
-                                    Text(plan.explanation).font(.subheadline).foregroundStyle(.secondary)
-                                    let courses = (try? plan.proposedTable(from: snapshot?.table ?? store.table, profile: snapshot?.profile ?? store.profile).courses) ?? []
-                                    Text("\(Set(courses.map(\.name)).count) 门课程 · \(ScheduleEngine.conflictCount(courses: courses)) 组冲突")
+                                    Text(preview.plan.title).font(.headline)
+                                    Text(preview.plan.explanation).font(.subheadline).foregroundStyle(.secondary)
+                                    Text("\(preview.uniqueCourseCount) 门课程 · \(preview.conflictCount) 组冲突")
                                         .font(.caption).foregroundStyle(.secondary)
                                     Button("查看变更并选择") {
-                                        if let snapshot { selectedPlan = PlanSelection(plan: plan, snapshot: snapshot) }
+                                        selectedPlan = PlanSelection(preview: preview, snapshot: pendingReply.snapshot)
                                     }.buttonStyle(.glassProminent)
                                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
                                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
@@ -124,9 +122,9 @@ struct AssistantView: View {
                     }
                 }
             }
-            .sheet(item: $selectedPlan) { PlanReviewView(plan: $0.plan, snapshot: $0.snapshot, importing: planningImport) {
+            .sheet(item: $selectedPlan) { PlanReviewView(preview: $0.preview, snapshot: $0.snapshot, importing: planningImport) {
                 let imported = planningImport
-                reply = nil; snapshot = nil; selectedPlan = nil
+                pendingReply = nil; selectedPlan = nil
                 messages.append(ChatMessage(role: "assistant", content: imported ? "课表已导入，可在课表页切换查看。" : "方案已应用。"))
                 persistConversation()
             } }
@@ -297,35 +295,37 @@ struct AssistantView: View {
         let submission = AssistantSubmission(text: text, images: images, importing: planningImport, display: display ?? text)
         retrySubmission = nil
         syncComposer(text: "", dismissKeyboard: true)
-        pendingImages = []; busy = true; reply = nil; selections = [:]
+        pendingImages = []; busy = true; pendingReply = nil; selections = [:]
         messages.append(ChatMessage(role: "user", content: submission.display, images: images))
         modelHistory.append(ChatMessage(role: "user", content: text, images: deliveredImages))
         persistConversation()
         if planningImport && importTable == nil { importTable = store.table.emptyCopy(name: "导入课表") }
         let captured = PlanSnapshot(table: planningImport ? importTable! : store.table, profile: store.profile)
-        snapshot = captured
         let history = modelHistory
         let token = UUID(); requestID = token
         requestTask = Task {
             do {
-                var result = try await AIService.reply(mode: mode, messages: history, table: captured.table,
+                let result = try await AIService.reply(mode: mode, messages: history, table: captured.table,
                     profile: captured.profile, endpoint: endpoint, model: model)
                 try Task.checkCancellation()
                 guard token == requestID else { return }
                 try captured.check(current: planningImport ? (importTable ?? store.table) : store.table, profile: store.profile)
                 // Keep the full structured answer in model history, but display human-readable text only.
-                if result.applyDirectly == true && !planningImport, let plan = result.plans.first {
-                    let receipt = try plan.appliedSummary(from: captured.table, profile: captured.profile)
-                    try store.apply(plan, snapshot: captured)
-                    result.message = receipt
-                    reply = nil; snapshot = nil
+                if result.applyDirectly == true && !planningImport, let preview = result.planPreviews.first {
+                    let receipt = AssistantDateEdits.summary(before: captured.table, after: preview.proposedTable, moves: preview.plan.dateMoves ?? [])
+                    var recorded = result
+                    recorded.message = receipt
+                    let structured = try JSONEncoder().encode(recorded)
+                    try store.apply(preview.plan, snapshot: captured)
+                    pendingReply = nil
                     messages.append(ChatMessage(role: "assistant", content: "已保存。\n" + receipt))
+                    modelHistory.append(ChatMessage(role: "assistant", content: String(decoding: structured, as: UTF8.self)))
                 } else {
-                    reply = result
+                    let structured = try JSONEncoder().encode(result)
+                    pendingReply = PendingAssistantReply(reply: result, snapshot: captured)
                     messages.append(ChatMessage(role: "assistant", content: result.message))
+                    modelHistory.append(ChatMessage(role: "assistant", content: String(decoding: structured, as: UTF8.self)))
                 }
-                let structured = try JSONEncoder().encode(result)
-                modelHistory.append(ChatMessage(role: "assistant", content: String(decoding: structured, as: UTF8.self)))
             } catch is CancellationError { }
             catch {
                 if token == requestID {
@@ -350,7 +350,7 @@ struct AssistantView: View {
         }
         busy = false
     }
-    private func invalidatePlans() { cancel(); reply = nil; snapshot = nil; selectedPlan = nil; selections = [:] }
+    private func invalidatePlans() { cancel(); pendingReply = nil; selectedPlan = nil; selections = [:] }
     private func persistConversation() {
         guard !messages.isEmpty else { return }
         store.perform {
@@ -515,36 +515,40 @@ private struct AssistantSubmission {
     let display: String
 }
 
+private struct PendingAssistantReply {
+    let reply: AssistantReply
+    let snapshot: PlanSnapshot
+    var previews: [AssistantPlanPreview] { reply.planPreviews }
+}
+
 private struct PlanSelection: Identifiable {
-    let id = UUID(); let plan: AssistantPlan; let snapshot: PlanSnapshot
+    let id = UUID(); let preview: AssistantPlanPreview; let snapshot: PlanSnapshot
 }
 
 struct PlanReviewView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    let plan: AssistantPlan
+    let preview: AssistantPlanPreview
     let snapshot: PlanSnapshot
     var importing = false
     let onApply: () -> Void
     @State private var issue: String?
     @State private var removedConfirmation = false
     @State private var semesterStart = Date()
-    private let proposed: [Course]
     private let removed: [Course]
     private let existingByID: [UUID: Course]
-    private let conflicts: Int
+    private var plan: AssistantPlan { preview.plan }
+    private var proposed: [Course] { preview.proposedTable.courses }
+    private var conflicts: Int { preview.conflictCount }
 
-    init(plan: AssistantPlan, snapshot: PlanSnapshot, importing: Bool = false, onApply: @escaping () -> Void) {
-        self.plan = plan
+    init(preview: AssistantPlanPreview, snapshot: PlanSnapshot, importing: Bool = false, onApply: @escaping () -> Void) {
+        self.preview = preview
         self.snapshot = snapshot
         self.importing = importing
         self.onApply = onApply
-        let proposed = (try? plan.proposedTable(from: snapshot.table, profile: snapshot.profile).courses) ?? []
-        let proposedIDs = Set(proposed.map(\.id))
-        self.proposed = proposed
+        let proposedIDs = Set(preview.proposedTable.courses.map(\.id))
         self.removed = snapshot.table.courses.filter { !proposedIDs.contains($0.id) }
         self.existingByID = Dictionary(snapshot.table.courses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        self.conflicts = ScheduleEngine.conflictCount(courses: proposed)
     }
 
     var body: some View {
@@ -603,7 +607,7 @@ struct PlanReviewView: View {
         do {
             if importing {
                 guard store.profile == snapshot.profile else { throw AppFailure("课节时间已变化，请重新识别。") }
-                var table = try plan.proposedTable(from: snapshot.table, profile: store.profile)
+                var table = preview.proposedTable
                 table.startDate = semesterStart
                 if table.courses.flatMap(\.schedules).contains(where: { $0.weekday >= 6 }) { table.showWeekend = true }
                 try store.importTable(ImportPreview(table: table, suggestedProfile: nil), adoptTimes: false)

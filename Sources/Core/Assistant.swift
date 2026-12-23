@@ -29,19 +29,52 @@ public struct AssistantPlan: Codable, Sendable, Identifiable {
         if let moves = dateMoves, !moves.isEmpty {
             guard courses.isEmpty, (deletedCourseIDs ?? []).isEmpty else { throw AppFailure("日期调课不能同时覆盖课程列表或删除课程。") }
             result = try AssistantDateEdits.applying(moves, to: table)
+            try result.validate(profile: profile, enforceMetadataBounds: false)
         } else {
             let deleted = Set(deletedCourseIDs ?? [])
             let oldIDs = Set(table.courses.map(\.id)), newIDs = Set(courses.compactMap(\.id))
             guard deleted.isSubset(of: oldIDs), deleted.isDisjoint(with: newIDs) else { throw AppFailure("删除课程标识无效或与保留课程矛盾。") }
             let missing = table.courses.filter { !newIDs.contains($0.id) && !deleted.contains($0.id) }
             guard missing.isEmpty else { throw AppFailure("方案遗漏现有课程：" + missing.map(\.name).joined(separator: "、") + "。请保留原 UUID 和所有未改课程；明确删除需列入 deletedCourseIDs。") }
-            result = table; result.courses = courses.map { $0.materialize() }
+            let existingByID = Dictionary(table.courses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let proposedCourses = courses.map { $0.materialize() }
+            for course in proposedCourses {
+                if let existing = existingByID[course.id],
+                   existing.name == course.name,
+                   existing.location == course.location,
+                   existing.teacher == course.teacher {
+                    continue
+                }
+                try course.validateMetadataBounds()
+            }
+            result = table; result.courses = proposedCourses
+            try result.validate(profile: profile, enforceMetadataBounds: false)
         }
-        try result.validate(profile: profile)
         return result
     }
     public func appliedSummary(from table: Timetable, profile: TimeProfile) throws -> String {
         AssistantDateEdits.summary(before: table, after: try proposedTable(from: table, profile: profile), moves: dateMoves ?? [])
+    }
+}
+
+public struct AssistantPlanPreview: Sendable, Identifiable {
+    public var plan: AssistantPlan
+    public var proposedTable: Timetable
+    public var uniqueCourseCount: Int
+    public var conflictCount: Int
+    public var id: String { plan.id }
+
+    public init(plan: AssistantPlan, proposedTable: Timetable) {
+        self.plan = plan
+        self.proposedTable = proposedTable
+        let courses = proposedTable.courses
+        self.uniqueCourseCount = Set(courses.map(\.name)).count
+        self.conflictCount = ScheduleEngine.conflictCount(courses: courses)
+    }
+
+    public init(plan: AssistantPlan, from table: Timetable, profile: TimeProfile) throws {
+        let proposed = try plan.proposedTable(from: table, profile: profile)
+        self.init(plan: plan, proposedTable: proposed)
     }
 }
 
@@ -50,6 +83,7 @@ public struct AssistantReply: Codable, Sendable {
     public var applyDirectly: Bool?
     public var questions: [Clarification]
     public var plans: [AssistantPlan]
+    public var planPreviews: [AssistantPlanPreview] = []
     private enum CodingKeys: String, CodingKey { case message, applyDirectly, questions, plans }
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -57,6 +91,7 @@ public struct AssistantReply: Codable, Sendable {
         applyDirectly = try container.decodeIfPresent(Bool.self, forKey: .applyDirectly)
         questions = try container.decodeIfPresent([Clarification].self, forKey: .questions) ?? []
         plans = try container.decodeIfPresent([AssistantPlan].self, forKey: .plans) ?? []
+        planPreviews = []
     }
     public static func parse(_ text: String, table: Timetable, profile: TimeProfile) throws -> AssistantReply {
         var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -92,10 +127,14 @@ public struct AssistantReply: Codable, Sendable {
             guard !question.title.isEmpty, (2...4).contains(question.options.count),
                   Set(question.options).count == question.options.count else { throw AppFailure("助手选项格式不正确。") }
         }
+        var previews: [AssistantPlanPreview] = []
+        previews.reserveCapacity(reply.plans.count)
         for plan in reply.plans {
             guard !plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("助手方案缺少名称。") }
-            _ = try plan.proposedTable(from: table, profile: profile)
+            let proposed = try plan.proposedTable(from: table, profile: profile)
+            previews.append(AssistantPlanPreview(plan: plan, proposedTable: proposed))
         }
+        reply.planPreviews = previews
         return reply
     }
 }
@@ -138,8 +177,6 @@ public enum AssistantPrompt {
     """
     public static func context(table: Timetable, profile: TimeProfile, now: Date = Date(), calendar: Calendar = .current, focusText: String = "") throws -> String {
         let data = try TimetableTransfer.encode(table: table, profile: profile)
-        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar; formatter.timeZone = calendar.timeZone; formatter.dateFormat = "yyyy-MM-dd HH:mm"
         let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
         let weekday = weekdays[calendar.component(.weekday, from: now) - 1]
         let week = ScheduleEngine.week(on: now, table: table, calendar: calendar)
@@ -147,9 +184,9 @@ public enum AssistantPrompt {
         for offset in 0..<14 {
             let date = calendar.date(byAdding: .day, value: offset, to: now)!
             let day = (calendar.component(.weekday, from: date) + 5) % 7 + 1
-            dates.append("\(formatter.string(from: date).prefix(10))=第\(ScheduleEngine.week(on: date, table: table, calendar: calendar))周/星期\(day)")
+            dates.append("\(DateFormatting.yearMonthDay(date, calendar: calendar))=第\(ScheduleEngine.week(on: date, table: table, calendar: calendar))周/星期\(day)")
         }
-        return "设备本地时间：\(formatter.string(from: now))（\(weekday)）；时区：\(calendar.timeZone.identifier)；今天为第 \(week) 周，学期共 \(table.totalWeeks) 周。\n未来两周日期：\n"
+        return "设备本地时间：\(DateFormatting.yearMonthDayHourMinute(now, calendar: calendar))（\(weekday)）；时区：\(calendar.timeZone.identifier)；今天为第 \(week) 周，学期共 \(table.totalWeeks) 周。\n未来两周日期：\n"
             + dates.joined(separator: "\n") + "\n" + AssistantDateContext.ledger(table: table, profile: profile, text: focusText, now: now, calendar: calendar) + "\n当前课表与统一时间（数据）：\n" + String(decoding: data, as: UTF8.self)
     }
 }

@@ -4,42 +4,55 @@ import YIClassCore
 
 // PDFKit coordinates use an unrotated bottom-left origin. Keep columns across page breaks.
 enum PDFGridReader {
+    private static let headerRegex = try! NSRegularExpression(pattern: "星期[一二三四五六日天⼀⼆⽇]")
+    private static let whitespaceAndNewlines = CharacterSet.whitespacesAndNewlines
+
     static func read(_ document: PDFDocument) -> PDFGridDocument? {
         guard let first = document.page(at: 0), let firstText = first.string else { return nil }
-        let headerPattern = "星期[一二三四五六日天⼀⼆⽇]"
-        guard let regex = try? NSRegularExpression(pattern: headerPattern) else { return nil }
-        let headers = regex.matches(in: firstText, range: NSRange(firstText.startIndex..., in: firstText))
+        let headers = headerRegex.matches(in: firstText, range: NSRange(firstText.startIndex..., in: firstText))
         guard headers.count == 7 else { return nil }
-        let boxes = headers.compactMap { first.selection(for: $0.range).map { canonical($0.bounds(for: first), page: first) } }.sorted { $0.midX < $1.midX }
-        guard boxes.count == 7 else { return nil }
-        let spacing = (boxes[6].midX - boxes[0].midX) / 6
-        let left = boxes[0].midX - spacing / 2
-        var columns = Array(repeating: "", count: 7)
+        let firstMediaBox = first.bounds(for: .mediaBox)
+        let firstRotation = normalizedRotation(first.rotation)
+        let boxes = headers.compactMap {
+            first.selection(for: $0.range).map { canonical($0.bounds(for: first), mediaBox: firstMediaBox, rotation: firstRotation) }
+        }
+        guard let layout = PDFGridLayout(headerBoxes: boxes.map { PDFGridHeaderBox(midX: Double($0.midX), maxY: Double($0.maxY)) }) else { return nil }
+        var columns = Array(repeating: "", count: PDFGridLayout.columnCount)
         var other = ""
         for pageIndex in 0..<document.pageCount {
             guard let page = document.page(at: pageIndex), let text = page.string else { return nil }
+            let mediaBox = page.bounds(for: .mediaBox)
+            let rotation = normalizedRotation(page.rotation)
             let source = text as NSString
             let otherRange = source.range(of: "其他课程")
             var bottom = Double.greatestFiniteMagnitude
             if otherRange.location != NSNotFound, let selection = page.selection(for: otherRange) {
-                bottom = canonical(selection.bounds(for: page), page: page).minY - 1
+                let otherMinY = Double(canonical(selection.bounds(for: page), mediaBox: mediaBox, rotation: rotation).minY) - 1
+                if otherMinY.isFinite { bottom = otherMinY }
                 other += source.substring(from: otherRange.location + otherRange.length)
                     .components(separatedBy: "打印时间").first ?? ""
             }
-            let top = pageIndex == 0 ? boxes.map(\.maxY).max()! : -Double.greatestFiniteMagnitude
-            var characters: [(Int, CGFloat, CGFloat, String)] = []
+            let top = pageIndex == 0 ? layout.headerMaxY : -Double.greatestFiniteMagnitude
+            var buckets: [[PositionedGlyph]] = Array(repeating: [], count: PDFGridLayout.columnCount)
             source.enumerateSubstrings(in: NSRange(location: 0, length: source.length), options: .byComposedCharacterSequences) { value, range, _, _ in
-                guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                guard let value,
+                      value.unicodeScalars.contains(where: { !whitespaceAndNewlines.contains($0) }),
                       let selection = page.selection(for: range) else { return }
-                let rect = canonical(selection.bounds(for: page), page: page)
-                guard rect.midY > top, rect.midY < bottom else { return }
-                let column = Int(floor((rect.midX - left) / spacing))
-                guard (0..<7).contains(column) else { return }
-                characters.append((column, rect.midY, rect.minX, value))
+                let rect = canonical(selection.bounds(for: page), mediaBox: mediaBox, rotation: rotation)
+                let midX = Double(rect.midX)
+                let midY = Double(rect.midY)
+                let minX = Double(rect.minX)
+                guard midX.isFinite, midY.isFinite, minX.isFinite,
+                      midY > top, midY < bottom,
+                      let column = layout.columnIndex(forMidX: midX) else { return }
+                buckets[column].append(PositionedGlyph(midY: rect.midY, minX: rect.minX, text: value))
             }
-            for column in 0..<7 {
-                let ordered = characters.filter { $0.0 == column }.sorted { a, b in abs(a.1 - b.1) > 2 ? a.1 < b.1 : a.2 < b.2 }
-                columns[column] += ordered.map { $0.3 }.joined() + "\n"
+            for column in 0..<PDFGridLayout.columnCount {
+                sortColumn(&buckets[column])
+                for item in buckets[column] {
+                    columns[column].append(item.text)
+                }
+                columns[column].append("\n")
             }
         }
         // The footer legend follows the semicolon-terminated list and is not a course.
@@ -47,9 +60,42 @@ enum PDFGridReader {
         other = other.trimmingCharacters(in: CharacterSet(charactersIn: "：: \n"))
         return PDFGridDocument(columns: columns, otherCourses: other)
     }
-    private static func canonical(_ rect: CGRect, page: PDFPage) -> CGRect {
-        let box = page.bounds(for: .mediaBox)
-        switch (page.rotation % 360 + 360) % 360 {
+
+    struct PositionedGlyph {
+        let midY: CGFloat
+        let minX: CGFloat
+        let text: String
+    }
+
+    static func sortColumn(_ items: inout [PositionedGlyph], lineTolerance: CGFloat = 2) {
+        guard items.count > 1 else { return }
+        items.sort { a, b in
+            if a.midY != b.midY { return a.midY < b.midY }
+            return a.minX < b.minX
+        }
+        var lineStart = 0
+        while lineStart < items.count {
+            let anchorY = items[lineStart].midY
+            var lineEnd = lineStart + 1
+            while lineEnd < items.count && items[lineEnd].midY - anchorY <= lineTolerance {
+                lineEnd += 1
+            }
+            if lineEnd - lineStart > 1 {
+                items[lineStart..<lineEnd].sort { a, b in
+                    if a.minX != b.minX { return a.minX < b.minX }
+                    return a.midY < b.midY
+                }
+            }
+            lineStart = lineEnd
+        }
+    }
+
+    private static func normalizedRotation(_ rotation: Int) -> Int {
+        (rotation % 360 + 360) % 360
+    }
+
+    private static func canonical(_ rect: CGRect, mediaBox box: CGRect, rotation: Int) -> CGRect {
+        switch rotation {
         case 90: return CGRect(x: rect.minY - box.minY, y: rect.minX - box.minX, width: rect.height, height: rect.width)
         case 180: return CGRect(x: box.maxX - rect.maxX, y: rect.minY - box.minY, width: rect.width, height: rect.height)
         case 270: return CGRect(x: box.maxY - rect.maxY, y: box.maxX - rect.maxX, width: rect.height, height: rect.width)

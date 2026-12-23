@@ -124,7 +124,6 @@ enum AIService {
             return AITransportResponse(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0, data: data)
         }
     }
-
 }
 
 enum ImageTextRecognition {
