@@ -235,6 +235,23 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(throws: AppFailure.self) {
         try overLimitTable.validate(profile: .standard)
     }
+    // Legacy local data paths pass enforceScheduleLimit: false so existing libraries can still load,
+    // export, update time profiles, and import new valid timetables without locking out users.
+    try overLimitTable.validate(profile: .standard, enforceScheduleLimit: false)
+    let legacyData = AppData(timetables: [overLimitTable], selectedID: overLimitTable.id)
+    #expect(throws: AppFailure.self) {
+        try legacyData.validate()
+    }
+    try legacyData.validate(enforceScheduleLimit: false)
+    _ = try TimetableTransfer.encode(table: overLimitTable, profile: .standard)
+    _ = try legacyData.replacingTimeProfile(.standard)
+    let validImport = ImportPreview(table: Timetable(name: "新课表", courses: [course()]))
+    let afterImport = try TimetableTransfer.applying(validImport, to: legacyData)
+    #expect(afterImport.timetables.count == 2)
+    let overLimitImport = ImportPreview(table: overLimitTable)
+    #expect(throws: AppFailure.self) {
+        _ = try TimetableTransfer.applying(overLimitImport, to: legacyData)
+    }
 
     let payloadCourses = overLimitCourses.map { course -> [String: Any] in
         [
@@ -256,23 +273,42 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     }
 }
 
-@Test func duplicateSchedulesAreRejectedInValidationAndNormalizedOnImport() throws {
+@Test func duplicateSchedulesRemainValidForLegacyAndDateEditsWhileImportDeduplicates() throws {
     let exactDuplicate = Course(name: "高数", schedules: [
         CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2]),
         CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])
     ])
-    #expect(throws: AppFailure.self) {
-        try exactDuplicate.validate(profile: .standard, totalWeeks: 20)
-    }
+    try exactDuplicate.validate(profile: .standard, totalWeeks: 20)
 
     let reorderedDuplicate = Course(name: "线代", schedules: [
         CourseSchedule(weekday: 2, periods: [1, 2], weekPattern: [1, 3]),
         CourseSchedule(weekday: 2, periods: [2, 1], weekPattern: [3, 1])
     ])
-    #expect(throws: AppFailure.self) {
-        try reorderedDuplicate.validate(profile: .standard, totalWeeks: 20)
-    }
+    try reorderedDuplicate.validate(profile: .standard, totalWeeks: 20)
 
+    // ScheduleEngine.conflictCount naturally deduplicates repeated schedules within a course.
+    let overlappingOther = Course(name: "物理", schedules: [
+        CourseSchedule(weekday: 1, periods: [1], weekPattern: [1])
+    ])
+    #expect(ScheduleEngine.conflictCount(courses: [exactDuplicate, overlappingOther]) == 1)
+
+    // AI date move with targetOriginal == "keep" can append a matching single-week schedule; it must validate cleanly.
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let start = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))! // Monday
+    let courseWithBothDays = Course(name: "高数", schedules: [
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1]),
+        CourseSchedule(weekday: 2, periods: [1, 2], weekPattern: [1])
+    ])
+    let table = Timetable(name: "调课测试", startDate: start, totalWeeks: 20, courses: [courseWithBothDays])
+    let move = try JSONDecoder().decode(
+        AssistantDateMove.self,
+        from: Data(#"{"from":"2026-09-07","to":"2026-09-08","targetOriginal":"keep"}"#.utf8)
+    )
+    let moved = try AssistantDateEdits.applying([move], to: table, calendar: calendar)
+    try moved.validate(profile: .standard)
+
+    // External JSON import still performs lossless deduplication.
     let json = #"{"name":"去重课表","settings":{"totalWeeks":20},"courses":[{"name":"高数","schedules":[{"weekday":1,"periods":[1,2],"weekPattern":[1,2]},{"weekday":1,"periods":[2,1],"weekPattern":[2,1]},{"weekday":3,"periods":[3,4],"weekPattern":[1,2]}]}]}"#
     let preview = try TimetableTransfer.decode(Data(json.utf8))
     #expect(preview.table.courses.count == 1)

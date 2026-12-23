@@ -143,8 +143,6 @@ public struct Course: Codable, Equatable, Identifiable, Sendable {
             guard !weeks.isEmpty, Set(weeks).count == weeks.count,
                   weeks.allSatisfy({ (1...totalWeeks).contains($0) }) else { throw AppFailure("未排课课程的周次无效。") }
         }
-        var seenSchedules: Set<CourseSchedule> = []
-        seenSchedules.reserveCapacity(schedules.count)
         for schedule in schedules {
             guard (1...7).contains(schedule.weekday), !schedule.periods.isEmpty, !schedule.weekPattern.isEmpty,
                   Set(schedule.periods).count == schedule.periods.count,
@@ -152,9 +150,6 @@ public struct Course: Codable, Equatable, Identifiable, Sendable {
                   schedule.periods.allSatisfy({ (1...profile.periods.count).contains($0) }),
                   schedule.weekPattern.allSatisfy({ (1...totalWeeks).contains($0) }) else {
                 throw AppFailure("“\(name)” 的星期、节次或周次超出设置范围，请先核对时间设置。")
-            }
-            guard seenSchedules.insert(schedule.canonicalized()).inserted else {
-                throw AppFailure("“\(name)” 包含重复的上课安排。")
             }
         }
     }
@@ -174,16 +169,18 @@ public struct Timetable: Codable, Equatable, Identifiable, Sendable {
         self.showWeekend = showWeekend; self.holidays = holidays; self.courses = courses
     }
     public static let maxTotalSchedules = 5_000
-    public func validate(profile: TimeProfile) throws {
+    public func validate(profile: TimeProfile, enforceScheduleLimit: Bool = true) throws {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               (1...60).contains(totalWeeks), courses.count <= 500,
               Set(courses.map(\.id)).count == courses.count else { throw AppFailure("课表名称、周数或课程数量无效。") }
         try profile.validate()
         var totalSchedules = 0
         for course in courses {
-            totalSchedules += course.schedules.count
-            guard totalSchedules <= Self.maxTotalSchedules else {
-                throw AppFailure("课表排课条目过多，最多支持 \(Self.maxTotalSchedules) 条上课安排。")
+            if enforceScheduleLimit {
+                totalSchedules += course.schedules.count
+                guard totalSchedules <= Self.maxTotalSchedules else {
+                    throw AppFailure("课表排课条目过多，最多支持 \(Self.maxTotalSchedules) 条上课安排。")
+                }
             }
             try course.validate(profile: profile, totalWeeks: totalWeeks)
         }
@@ -226,14 +223,14 @@ public struct AppData: Codable, Equatable, Sendable {
                 }
             }
         }
-        next.timeProfile = profile; try next.validate(); return next
+        next.timeProfile = profile; try next.validate(enforceScheduleLimit: false); return next
     }
-    public func validate() throws {
+    public func validate(enforceScheduleLimit: Bool = true) throws {
         guard schemaVersion == 1 else { throw AppFailure("数据版本不受支持，请更新应用。") }
         guard !timetables.isEmpty, timetables.contains(where: { $0.id == selectedID }),
               Set(timetables.map(\.id)).count == timetables.count else { throw AppFailure("课表索引无效。") }
         try timeProfile.validate()
-        for table in timetables { try table.validate(profile: timeProfile) }
+        for table in timetables { try table.validate(profile: timeProfile, enforceScheduleLimit: enforceScheduleLimit) }
     }
 }
 
