@@ -3,10 +3,14 @@ import Foundation
 import Testing
 @testable import YIClassCore
 
+private func isCurrentThreadMain() -> Bool {
+    Thread.isMainThread
+}
+
 /// Verifies the caller is off the main thread and that `@MainActor` is free to execute
 /// concurrently (would time out if the caller were holding `@MainActor`).
 private func isOffMainActor() -> Bool {
-    guard !Thread.isMainThread else { return false }
+    guard !isCurrentThreadMain() else { return false }
     let semaphore = DispatchSemaphore(value: 0)
     Task { @MainActor in
         semaphore.signal()
@@ -93,7 +97,7 @@ private func chatCompletionResponse(
 @Test @MainActor
 func remoteReplyRunsOffMainThreadAndReadsKeyOnceAcrossMultiRoundLoop() async throws {
     #if canImport(Darwin)
-    #expect(Thread.isMainThread)
+    #expect(isCurrentThreadMain())
     #endif
     let (table, profile, calendar, now) = makeSampleTable()
     let recorder = TurnRecorder()
@@ -180,12 +184,12 @@ func remoteReplyCancellationAbortsPromptly() async {
             now: now,
             calendar: calendar,
             readKey: {
-                recorder.recordKeyRead(isMainThread: Thread.isMainThread)
+                recorder.recordKeyRead(isMainThread: isCurrentThreadMain())
                 return "sk-cancel-test"
             },
             transport: { request in
                 _ = recorder.recordTransport(
-                    isMainThread: Thread.isMainThread,
+                    isMainThread: isCurrentThreadMain(),
                     maxTokens: nil,
                     authorization: request.headers["Authorization"]
                 )
@@ -231,7 +235,7 @@ func remoteTurnPreservesLimitsRetryAndErrorRedaction() async throws {
             struct DecodedReq: Decodable { var max_tokens: Int }
             let decoded = try JSONDecoder().decode(DecodedReq.self, from: request.body)
             let attempt = recorder.recordTransport(
-                isMainThread: Thread.isMainThread,
+                isMainThread: isCurrentThreadMain(),
                 maxTokens: decoded.max_tokens,
                 authorization: request.headers["Authorization"]
             )
@@ -294,7 +298,7 @@ func remoteTurnPreservesLimitsRetryAndErrorRedaction() async throws {
 @Test @MainActor
 func sixRoundMultimodalTurnAvoidsMainThreadBlocking() async throws {
     #if canImport(Darwin)
-    #expect(Thread.isMainThread)
+    #expect(isCurrentThreadMain())
     #endif
     let (table, profile, calendar, now) = makeSampleTable()
     // 10 MB attached image payload across a 6-round remote turn
@@ -383,12 +387,12 @@ func remoteReplyEnforcesSixRoundLimitAndSingleKeyRead() async throws {
             now: now,
             calendar: calendar,
             readKey: {
-                recorder.recordKeyRead(isMainThread: Thread.isMainThread)
+                recorder.recordKeyRead(isMainThread: isCurrentThreadMain())
                 return "sk-limit-key"
             },
             transport: { request in
                 _ = recorder.recordTransport(
-                    isMainThread: Thread.isMainThread,
+                    isMainThread: isCurrentThreadMain(),
                     maxTokens: nil,
                     authorization: request.headers["Authorization"]
                 )

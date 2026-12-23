@@ -11,8 +11,6 @@ enum AssistantMode: String, CaseIterable, Sendable { case onDevice = "设备端 
 actor APIKeyStore {
     static let shared = APIKeyStore()
 
-    private var cachedKey: String?
-
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.ddyec.YIClass.ai",
          kSecAttrAccount as String: "api-key"]
@@ -27,19 +25,14 @@ actor APIKeyStore {
     }
 
     private func readValue() throws -> String {
-        if let cachedKey { return cachedKey }
         var request = Self.query
         request[kSecReturnData as String] = true; request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound {
-            cachedKey = ""
-            return ""
-        }
+        if status == errSecItemNotFound { return "" }
         guard status == errSecSuccess, let data = result as? Data, let value = String(data: data, encoding: .utf8) else {
             throw AppFailure("无法读取钥匙串中的 API Key（\(status)）。")
         }
-        cachedKey = value
         return value
     }
 
@@ -47,7 +40,6 @@ actor APIKeyStore {
         if value.isEmpty {
             let status = SecItemDelete(Self.query as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else { throw AppFailure("删除 API Key 失败。") }
-            cachedKey = ""
             return
         }
         let attributes: [String: Any] = [kSecValueData as String: Data(value.utf8),
@@ -57,7 +49,6 @@ actor APIKeyStore {
             status = SecItemAdd(Self.query.merging(attributes) { _, new in new } as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw AppFailure("保存 API Key 失败（\(status)）。") }
-        cachedKey = value
     }
 }
 
