@@ -600,3 +600,58 @@ private final class LoopbackRedirectServer: @unchecked Sendable {
     #expect(truncatedResponse.data == Data([10, 20, 30]))
     #expect(truncatedResponse.truncated)
 }
+
+@Test func boundedSessionReusesSingleSessionAcrossRequestsAndAfterCapRejections() async throws {
+    let okBody = Data("ok-body".utf8)
+    let (okURL, _) = StubRegistry.shared.register(plan: StubStreamPlan(
+        statusCode: 200,
+        headers: ["Transfer-Encoding": "chunked"],
+        chunkSize: 3,
+        fixedBody: okBody
+    ))
+    defer { StubRegistry.shared.unregister(okURL) }
+
+    let (oversizedURL, _) = StubRegistry.shared.register(plan: StubStreamPlan(
+        statusCode: 200,
+        headers: ["Transfer-Encoding": "chunked"],
+        chunkSize: 4,
+        fixedBody: Data(repeating: 0x41, count: 16)
+    ))
+    defer { StubRegistry.shared.unregister(oversizedURL) }
+
+    let (errorURL, _) = StubRegistry.shared.register(plan: StubStreamPlan(
+        statusCode: 500,
+        headers: ["Transfer-Encoding": "chunked"],
+        chunkSize: 3,
+        fixedBody: Data("0123456789".utf8)
+    ))
+    defer { StubRegistry.shared.unregister(errorURL) }
+
+    let session = AIRemoteTransport.makeBoundedSession(configuration: makeStubConfiguration())
+    defer { session.invalidateAndCancel() }
+
+    let first = try await session.readResponse(for: URLRequest(url: okURL), maxSuccessBytes: 10, maxErrorBytes: 4)
+    #expect(first.isSuccess && first.data == okBody && !first.truncated)
+
+    do {
+        _ = try await session.readResponse(for: URLRequest(url: oversizedURL), maxSuccessBytes: 10, maxErrorBytes: 4)
+        Issue.record("Expected AppFailure for oversized response on reusable bounded session")
+    } catch let failure as AppFailure {
+        #expect(failure.message == AIRemoteResponseReader.oversizedResponseMessage)
+    }
+
+    let truncatedErr = try await session.readResponse(for: URLRequest(url: errorURL), maxSuccessBytes: 10, maxErrorBytes: 4)
+    #expect(!truncatedErr.isSuccess && truncatedErr.data == Data("0123".utf8) && truncatedErr.truncated)
+
+    // Session must remain usable after per-task oversize/truncation cancellation.
+    let afterErrors = try await session.readResponse(for: URLRequest(url: okURL), maxSuccessBytes: 10, maxErrorBytes: 4)
+    #expect(afterErrors.isSuccess && afterErrors.data == okBody && !afterErrors.truncated)
+
+    session.invalidateAndCancel()
+    do {
+        _ = try await session.readResponse(for: URLRequest(url: okURL), maxSuccessBytes: 10, maxErrorBytes: 4)
+        Issue.record("Expected CancellationError after invalidateAndCancel")
+    } catch is CancellationError {
+        // Expected
+    }
+}

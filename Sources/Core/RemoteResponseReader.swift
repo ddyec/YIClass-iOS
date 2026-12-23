@@ -17,6 +17,46 @@ public struct BoundedHTTPResponse: Sendable, Equatable {
     }
 }
 
+public final class AIRemoteBoundedSession: @unchecked Sendable {
+    private let delegate: BoundedSessionDelegate
+    private let session: URLSession
+
+    public init(configuration: URLSessionConfiguration = AIRemoteTransport.makeSessionConfiguration()) {
+        let delegate = BoundedSessionDelegate()
+        self.delegate = delegate
+        self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    public func readResponse(
+        for request: URLRequest,
+        maxSuccessBytes: Int = AIRemoteResponseReader.maxSuccessBytes,
+        maxErrorBytes: Int = AIRemoteResponseReader.maxErrorBytes
+    ) async throws -> BoundedHTTPResponse {
+        try Task.checkCancellation()
+        let entry = BoundedTaskEntry(
+            maxSuccessBytes: max(0, maxSuccessBytes),
+            maxErrorBytes: max(0, maxErrorBytes)
+        )
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(
+                    request: request,
+                    session: session,
+                    entry: entry,
+                    continuation: continuation
+                )
+            }
+        } onCancel: {
+            delegate.cancel(entry)
+        }
+    }
+
+    public func invalidateAndCancel() {
+        delegate.invalidateAll()
+        session.invalidateAndCancel()
+    }
+}
+
 public enum AIRemoteResponseReader {
     public static let maxSuccessBytes = 4_000_000
     public static let maxErrorBytes = 65_536
@@ -28,22 +68,13 @@ public enum AIRemoteResponseReader {
         maxSuccessBytes: Int = AIRemoteResponseReader.maxSuccessBytes,
         maxErrorBytes: Int = AIRemoteResponseReader.maxErrorBytes
     ) async throws -> BoundedHTTPResponse {
-        try Task.checkCancellation()
-        let delegate = BoundedStreamDelegate(
-            maxSuccessBytes: max(0, maxSuccessBytes),
-            maxErrorBytes: max(0, maxErrorBytes)
+        let boundedSession = AIRemoteBoundedSession(configuration: makeConfiguration())
+        defer { boundedSession.invalidateAndCancel() }
+        return try await boundedSession.readResponse(
+            for: request,
+            maxSuccessBytes: maxSuccessBytes,
+            maxErrorBytes: maxErrorBytes
         )
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                delegate.start(
-                    request: request,
-                    configuration: makeConfiguration(),
-                    continuation: continuation
-                )
-            }
-        } onCancel: {
-            delegate.cancel()
-        }
     }
 
     public static func formatServiceError(
@@ -64,66 +95,93 @@ public enum AIRemoteResponseReader {
     }
 }
 
-private final class BoundedStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private static let maxInitialReserveBytes = 262_144
+private final class BoundedTaskEntry: @unchecked Sendable {
+    let maxSuccessBytes: Int
+    let maxErrorBytes: Int
 
-    private let maxSuccessBytes: Int
-    private let maxErrorBytes: Int
-    private let lock = NSLock()
-
-    private var continuation: CheckedContinuation<BoundedHTTPResponse, any Error>?
-    private var statusCode: Int = 0
-    private var isSuccess: Bool = false
-    private var buffer = Data()
-    private var truncated = false
-    private var finished = false
-    private var activeTask: URLSessionDataTask?
-    private var activeSession: URLSession?
+    var continuation: CheckedContinuation<BoundedHTTPResponse, any Error>?
+    var task: URLSessionDataTask?
+    var taskIdentifier: Int?
+    var statusCode: Int = 0
+    var isSuccess: Bool = false
+    var buffer = Data()
+    var truncated = false
+    var finished = false
 
     init(maxSuccessBytes: Int, maxErrorBytes: Int) {
         self.maxSuccessBytes = maxSuccessBytes
         self.maxErrorBytes = maxErrorBytes
     }
+}
+
+private final class BoundedSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let maxInitialReserveBytes = 262_144
+
+    private let lock = NSLock()
+    private var entries: [Int: BoundedTaskEntry] = [:]
+    private var invalidated = false
 
     func start(
         request: URLRequest,
-        configuration: URLSessionConfiguration,
+        session: URLSession,
+        entry: BoundedTaskEntry,
         continuation: CheckedContinuation<BoundedHTTPResponse, any Error>
     ) {
         lock.lock()
-        if finished {
+        if invalidated || entry.finished {
+            entry.finished = true
             lock.unlock()
             continuation.resume(throwing: CancellationError())
             return
         }
-        self.continuation = continuation
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         let task = session.dataTask(with: request)
-        self.activeSession = session
-        self.activeTask = task
+        entry.continuation = continuation
+        entry.task = task
+        entry.taskIdentifier = task.taskIdentifier
+        entries[task.taskIdentifier] = entry
         lock.unlock()
         task.resume()
     }
 
-    func cancel() {
-        let (cont, task, session) = finishState()
+    func cancel(_ entry: BoundedTaskEntry) {
+        lock.lock()
+        let (cont, task) = finishEntryLocked(entry)
+        lock.unlock()
         task?.cancel()
-        session?.invalidateAndCancel()
         cont?.resume(throwing: CancellationError())
     }
 
-    private func finishState() -> (CheckedContinuation<BoundedHTTPResponse, any Error>?, URLSessionDataTask?, URLSession?) {
+    func invalidateAll() {
         lock.lock()
-        defer { lock.unlock() }
-        if finished { return (nil, nil, nil) }
-        finished = true
-        let cont = continuation
-        continuation = nil
-        let task = activeTask
-        activeTask = nil
-        let session = activeSession
-        activeSession = nil
-        return (cont, task, session)
+        invalidated = true
+        let pending = Array(entries.values)
+        entries.removeAll()
+        var completions: [(CheckedContinuation<BoundedHTTPResponse, any Error>?, URLSessionDataTask?)] = []
+        completions.reserveCapacity(pending.count)
+        for entry in pending {
+            completions.append(finishEntryLocked(entry))
+        }
+        lock.unlock()
+
+        for (cont, task) in completions {
+            task?.cancel()
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    private func finishEntryLocked(
+        _ entry: BoundedTaskEntry
+    ) -> (CheckedContinuation<BoundedHTTPResponse, any Error>?, URLSessionDataTask?) {
+        if entry.finished { return (nil, nil) }
+        entry.finished = true
+        if let id = entry.taskIdentifier {
+            entries.removeValue(forKey: id)
+        }
+        let cont = entry.continuation
+        entry.continuation = nil
+        let task = entry.task
+        entry.task = nil
+        return (cont, task)
     }
 
     func urlSession(
@@ -142,10 +200,17 @@ private final class BoundedStreamDelegate: NSObject, URLSessionDataDelegate, @un
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        guard let http = response as? HTTPURLResponse else {
-            let (cont, _, activeSession) = finishState()
+        lock.lock()
+        guard let entry = entries[dataTask.taskIdentifier], !entry.finished else {
+            lock.unlock()
             completionHandler(.cancel)
-            activeSession?.invalidateAndCancel()
+            return
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            let (cont, _) = finishEntryLocked(entry)
+            lock.unlock()
+            completionHandler(.cancel)
             cont?.resume(returning: BoundedHTTPResponse(statusCode: 0, data: Data(), truncated: false))
             return
         }
@@ -154,25 +219,19 @@ private final class BoundedStreamDelegate: NSObject, URLSessionDataDelegate, @un
         if success,
            http.expectedContentLength != NSURLSessionTransferSizeUnknown,
            http.expectedContentLength >= 0,
-           http.expectedContentLength > Int64(maxSuccessBytes) {
-            let (cont, _, activeSession) = finishState()
+           http.expectedContentLength > Int64(entry.maxSuccessBytes) {
+            let (cont, _) = finishEntryLocked(entry)
+            lock.unlock()
             completionHandler(.cancel)
-            activeSession?.invalidateAndCancel()
             cont?.resume(throwing: AppFailure(AIRemoteResponseReader.oversizedResponseMessage))
             return
         }
 
-        lock.lock()
-        if finished {
-            lock.unlock()
-            completionHandler(.cancel)
-            return
-        }
-        statusCode = http.statusCode
-        isSuccess = success
-        let limit = success ? maxSuccessBytes : maxErrorBytes
+        entry.statusCode = http.statusCode
+        entry.isSuccess = success
+        let limit = success ? entry.maxSuccessBytes : entry.maxErrorBytes
         if http.expectedContentLength > 0 && http.expectedContentLength <= Int64(limit) {
-            buffer.reserveCapacity(min(Int(http.expectedContentLength), Self.maxInitialReserveBytes))
+            entry.buffer.reserveCapacity(min(Int(http.expectedContentLength), Self.maxInitialReserveBytes))
         }
         lock.unlock()
         completionHandler(.allow)
@@ -180,67 +239,50 @@ private final class BoundedStreamDelegate: NSObject, URLSessionDataDelegate, @un
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
-        if finished {
+        guard let entry = entries[dataTask.taskIdentifier], !entry.finished else {
             lock.unlock()
             return
         }
-        if isSuccess {
-            if data.count > maxSuccessBytes - buffer.count {
-                finished = true
-                let cont = continuation
-                continuation = nil
-                let activeSession = activeSession
-                self.activeSession = nil
-                self.activeTask = nil
+
+        if entry.isSuccess {
+            if data.count > entry.maxSuccessBytes - entry.buffer.count {
+                let (cont, _) = finishEntryLocked(entry)
                 lock.unlock()
                 dataTask.cancel()
-                activeSession?.invalidateAndCancel()
                 cont?.resume(throwing: AppFailure(AIRemoteResponseReader.oversizedResponseMessage))
                 return
             }
-            buffer.append(data)
+            entry.buffer.append(data)
             lock.unlock()
         } else {
-            let remaining = maxErrorBytes - buffer.count
+            let remaining = entry.maxErrorBytes - entry.buffer.count
             if data.count > remaining {
                 if remaining > 0 {
-                    buffer.append(data.prefix(remaining))
+                    entry.buffer.append(data.prefix(remaining))
                 }
-                truncated = true
-                finished = true
-                let result = BoundedHTTPResponse(statusCode: statusCode, data: buffer, truncated: true)
-                let cont = continuation
-                continuation = nil
-                let activeSession = activeSession
-                self.activeSession = nil
-                self.activeTask = nil
+                entry.truncated = true
+                let result = BoundedHTTPResponse(statusCode: entry.statusCode, data: entry.buffer, truncated: true)
+                let (cont, _) = finishEntryLocked(entry)
                 lock.unlock()
                 dataTask.cancel()
-                activeSession?.invalidateAndCancel()
                 cont?.resume(returning: result)
                 return
             }
-            buffer.append(data)
+            entry.buffer.append(data)
             lock.unlock()
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         lock.lock()
-        if finished {
+        guard let entry = entries[task.taskIdentifier], !entry.finished else {
             lock.unlock()
             return
         }
-        finished = true
-        let cont = continuation
-        continuation = nil
-        let activeSession = activeSession
-        self.activeSession = nil
-        self.activeTask = nil
-        let result = BoundedHTTPResponse(statusCode: statusCode, data: buffer, truncated: truncated)
+        let result = BoundedHTTPResponse(statusCode: entry.statusCode, data: entry.buffer, truncated: entry.truncated)
+        let (cont, _) = finishEntryLocked(entry)
         lock.unlock()
 
-        activeSession?.finishTasksAndInvalidate()
         if let error {
             cont?.resume(throwing: error)
         } else {

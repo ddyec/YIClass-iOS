@@ -72,6 +72,8 @@ enum AIService {
             try Task.checkCancellation()
             return try AssistantReply.parse(response.content, table: table, profile: profile)
         case .remote:
+            let session = AIRemoteTransport.makeBoundedSession()
+            defer { session.invalidateAndCancel() }
             return try await AssistantTurnRunner.runRemoteReply(
                 messages: messages,
                 table: table,
@@ -80,50 +82,39 @@ enum AIService {
                 model: model,
                 readKey: { try await APIKeyStore.read() },
                 sendTurn: { turns, key, tools, requireTool in
-                    try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: key, tools: tools, requireTool: requireTool)
+                    try await remoteTurn(
+                        messages: turns,
+                        endpoint: endpoint,
+                        model: model,
+                        key: key,
+                        tools: tools,
+                        requireTool: requireTool,
+                        boundedSession: session
+                    )
                 }
             )
         }
     }
     static func test(endpoint: String, model: String, key: String) async throws -> String {
+        let session = AIRemoteTransport.makeBoundedSession()
+        defer { session.invalidateAndCancel() }
         let result = try await remoteTurn(messages: [ChatMessage(role: "user", content: "请只回复 OK")],
-                                      endpoint: endpoint, model: model, key: key, testing: true)
+                                      endpoint: endpoint, model: model, key: key, testing: true, boundedSession: session)
         guard !result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("接口返回空内容。") }
         return "连接成功 · \(model)"
     }
     private static func remoteTurn(messages: [ChatMessage], endpoint: String, model: String, key: String,
-                               testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false) async throws -> ChatMessage {
-        try await AssistantTurnRunner.remoteTurn(
+                               testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false,
+                               boundedSession: AIRemoteBoundedSession) async throws -> ChatMessage {
+        try await AIRemoteTransport.remoteTurn(
             messages: messages,
             endpoint: endpoint,
             model: model,
             key: key,
             testing: testing,
             tools: tools,
-            requireTool: requireTool
-        ) { transportRequest in
-            var request = URLRequest(url: transportRequest.url)
-            request.httpMethod = "POST"
-            request.timeoutInterval = transportRequest.timeoutInterval
-            for (header, value) in transportRequest.headers {
-                request.setValue(value, forHTTPHeaderField: header)
-            }
-            request.httpBody = transportRequest.body
-            let httpResponse = try await fetchBoundedResponse(for: request)
-            return AITransportResponse(statusCode: httpResponse.statusCode, data: httpResponse.data)
-        }
-    }
-
-    private static func fetchBoundedResponse(for request: URLRequest) async throws -> BoundedHTTPResponse {
-        try await AIRemoteResponseReader.readResponse(
-            for: request,
-            configuration: {
-                let config = URLSessionConfiguration.ephemeral
-                config.timeoutIntervalForResource = 190
-                return config
-            },
-            maxSuccessBytes: AIRemoteResponseReader.maxSuccessBytes,
-            maxErrorBytes: AIRemoteResponseReader.maxErrorBytes
+            requireTool: requireTool,
+            boundedSession: boundedSession
         )
     }
 }
