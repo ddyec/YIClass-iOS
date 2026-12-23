@@ -399,10 +399,16 @@ struct AssistantView: View {
                             } else {
                                 Text("直接预览结构化课表")
                             }
-                        }.disabled(parsingDirectPreview || sourceText.count > ImportSource.maxTextCharacters)
+                        }.disabled(parsingDirectPreview || sourceText.count > PDFTimetableImporter.maxSourceCharacters)
                     } footer: { Text("已识别星期列；可直接预览，或交给 AI 整理。") }
                 }
-                if sourceText.count > ImportSource.maxTextCharacters { Text("内容超过 18,000 字，请分批导入，避免漏课。").font(.footnote).foregroundStyle(.orange) }
+                if sourceText.count > ImportSource.maxTextCharacters {
+                    Text(
+                        !sourceChangesCurrent && sourceGrid != nil && sourceText == sourceGrid?.source
+                            ? "内容超过 18,000 字，超出 AI 识别上限；可直接预览结构化课表，或分批交给 AI。"
+                            : "内容超过 18,000 字，请分批导入，避免漏课。"
+                    ).font(.footnote).foregroundStyle(.orange)
+                }
                 Section("识别内容 · 可修正") { TextEditor(text: $sourceText).focused($sourceFocused).frame(height: 260) }
                 Section { Text(mode == .remote ? (sourceImages.isEmpty ? "文字将发送到已配置的 AI 接口。" : "原图与文字将发送到已配置的 AI 接口。") : "设备端使用本机识别的文字。")
                     .font(.footnote).foregroundStyle(.secondary) }
@@ -436,7 +442,7 @@ struct AssistantView: View {
         }
     }
     private func parseDirectPreview(_ grid: PDFGridDocument) {
-        guard !parsingDirectPreview, sourceText.count <= ImportSource.maxTextCharacters else { return }
+        guard !parsingDirectPreview, sourceText.count <= PDFTimetableImporter.maxSourceCharacters else { return }
         directPreviewTask?.cancel()
         parsingDirectPreview = true
         let template = store.table

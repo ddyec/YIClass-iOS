@@ -7,7 +7,7 @@ import YIClassCore
 struct ImportPayload: Sendable { let text: String; var grid: PDFGridDocument? = nil; var images: [ChatImage] = [] }
 
 enum ImportSource {
-    static let maxTextCharacters = PDFTimetableImporter.maxSourceCharacters
+    static let maxTextCharacters = 18_000
     private static let maxConcurrentPDFOCR = 3
 
     static func read(_ data: Data, type: UTType?) async throws -> ImportPayload {
@@ -15,8 +15,7 @@ enum ImportSource {
         if type?.conforms(to: .pdf) == true {
             try Task.checkCancellation()
             guard let document = PDFDocument(data: data), document.pageCount <= 20 else { throw AppFailure("请选择 20 页以内的 PDF。") }
-            if let grid = try PDFGridReader.read(document, maxCharacters: maxTextCharacters) {
-                guard grid.source.count <= maxTextCharacters else { throw AppFailure("课表内容较长，请按页或分批导入，避免截断漏课。") }
+            if let grid = try PDFGridReader.read(document, maxCharacters: PDFTimetableImporter.maxSourceCharacters) {
                 return ImportPayload(text: grid.source, grid: grid)
             }
             text = try await ImportConcurrency.extractPDFPages(

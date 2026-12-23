@@ -10,7 +10,7 @@ public struct PDFGridDocument: Codable, Sendable {
 }
 
 public enum PDFTimetableImporter {
-    public static let maxSourceCharacters = 18_000
+    public static let maxSourceCharacters = 200_000
     private static func matches(_ pattern: String, _ text: String) -> [NSTextCheckingResult] {
         (try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]))?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? []
     }

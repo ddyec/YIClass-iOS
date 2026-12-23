@@ -834,6 +834,24 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(coveredCount >= 20)
 }
 
+@Test func pdfTimetableAcceptsLargeMultiPageGridExceedingAIPromptLimit() throws {
+    var columns = Array(repeating: "", count: 7)
+    for day in 0..<7 {
+        var entries: [String] = []
+        for idx in 1...55 {
+            let courseName = "多页结构化测试课程\(day + 1)_\(idx)"
+            entries.append("\(courseName)(1-2节)1-16周/场地:致明楼_第\(idx)阶梯教室/教师:张老师/教学班:\(courseName)-00\(idx)")
+        }
+        columns[day] = entries.joined(separator: "\n")
+    }
+    let document = PDFGridDocument(columns: columns, otherCourses: "")
+    #expect(document.source.count > 18_000)
+    #expect(document.source.count <= PDFTimetableImporter.maxSourceCharacters)
+
+    let table = try PDFTimetableImporter.parse(document, template: Timetable(), profile: .standard)
+    #expect(table.courses.count == 7 * 55)
+}
+
 @Test func pdfTimetableRejectsOversizedGridDocumentsBeforeParsing() {
     let validColumn = "高等数学(1-2节)1-16周/场地:致明楼_501/教师:张老师/教学班:高等数学-0001"
     var oversizedColumns = Array(repeating: "", count: 7)
