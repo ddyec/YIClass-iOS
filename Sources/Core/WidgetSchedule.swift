@@ -7,7 +7,7 @@ public struct ScheduledLesson: Identifiable, Equatable, Sendable {
     public var id: String { "\(course.id)-\(start.timeIntervalSince1970)" }
 }
 
-public struct WidgetDaySchedule: Sendable {
+public struct WidgetDaySchedule: Equatable, Sendable {
     public let day: Date
     public let lessons: [ScheduledLesson]
     public let isTomorrow: Bool
@@ -34,6 +34,29 @@ public enum WidgetSchedule {
         let day = displayDay(profile: data.timeProfile, at: date, calendar: calendar)
         let selected = lessons(data: data, from: day, days: 1, calendar: calendar).filter { $0.end > date }
         return WidgetDaySchedule(day: day, lessons: selected, isTomorrow: !calendar.isDate(day, inSameDayAs: date))
+    }
+    public static func daySchedules(data: AppData, for dates: [Date], calendar: Calendar = .current) -> [WidgetDaySchedule] {
+        daySchedules(data: data, for: dates, calendar: calendar, blocksForWeek: ScheduleEngine.blocks)
+    }
+    internal static func daySchedules(data: AppData, for dates: [Date], calendar: Calendar = .current,
+                                      blocksForWeek: (Timetable, Int, Calendar) -> [CourseBlock]) -> [WidgetDaySchedule] {
+        var cachedLessons: [Date: [ScheduledLesson]] = [:]
+        var result: [WidgetDaySchedule] = []
+        result.reserveCapacity(dates.count)
+        for date in dates {
+            let day = displayDay(profile: data.timeProfile, at: date, calendar: calendar)
+            let dayLessons: [ScheduledLesson]
+            if let cached = cachedLessons[day] {
+                dayLessons = cached
+            } else {
+                let loaded = lessons(data: data, from: day, days: 1, calendar: calendar, blocksForWeek: blocksForWeek)
+                cachedLessons[day] = loaded
+                dayLessons = loaded
+            }
+            let selected = dayLessons.filter { $0.end > date }
+            result.append(WidgetDaySchedule(day: day, lessons: selected, isTomorrow: !calendar.isDate(day, inSameDayAs: date)))
+        }
+        return result
     }
     public static func displayTimelineDates(data: AppData, from now: Date, until horizon: Date,
                                              calendar: Calendar = .current) -> [Date] {
@@ -69,7 +92,14 @@ public enum WidgetSchedule {
         return dates.sorted()
     }
     public static func lessons(data: AppData, from now: Date, days: Int = 14, calendar: Calendar = .current) -> [ScheduledLesson] {
-        lessons(data: data, from: now, days: days, calendar: calendar, blocksForWeek: ScheduleEngine.blocks)
+        guard days > 0, let table = data.timetables.first(where: { $0.id == data.selectedID }),
+              !table.courses.isEmpty else { return [] }
+        let semesterMonday = ScheduleEngine.monday(of: table.startDate, calendar: calendar)
+        let holidayDays = ScheduleEngine.holidayDays(for: table, calendar: calendar)
+        return lessons(data: data, from: now, days: days, calendar: calendar) { table, week, calendar in
+            ScheduleEngine.blocks(table: table, week: week, semesterMonday: semesterMonday,
+                                  holidayDays: holidayDays, calendar: calendar)
+        }
     }
     internal static func lessons(data: AppData, from now: Date, days: Int = 14, calendar: Calendar = .current,
                                  blocksForWeek: (Timetable, Int, Calendar) -> [CourseBlock]) -> [ScheduledLesson] {

@@ -7,9 +7,6 @@ import UniformTypeIdentifiers
 import YIClassCore
 
 enum ImageAttachment {
-    private static let maxBytes = 20_000_000
-    private static let maxPixelDimension = 16_384
-    private static let maxPixelCount = 64_000_000
     private static let sensitiveMetadataKeys: [String] = [
         kCGImagePropertyGPSDictionary as String,
         kCGImagePropertyExifDictionary as String,
@@ -30,51 +27,51 @@ enum ImageAttachment {
 
     static func read(_ data: Data) async throws -> ChatImage {
         try await Task.detached(priority: .userInitiated) {
-            guard data.count <= maxBytes,
+            guard !data.isEmpty,
+                  data.count <= ImageAttachmentBounds.maxByteCount,
                   let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  let identifier = CGImageSourceGetType(source),
-                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
-                  let pixelWidth = (properties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue,
-                  let pixelHeight = (properties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue,
-                  pixelWidth > 0, pixelHeight > 0 else {
+                  let identifier = CGImageSourceGetType(source) else {
                 throw AppFailure("无法读取图片，请选择 20 MB 以下的图片。")
             }
-            guard pixelWidth <= maxPixelDimension,
-                  pixelHeight <= maxPixelDimension,
-                  pixelWidth * pixelHeight <= maxPixelCount else {
-                throw AppFailure("图片尺寸过大，请选择较小分辨率的图片。")
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
+            let declaredWidth = pixelDimension(from: properties?[kCGImagePropertyPixelWidth as String])
+            let declaredHeight = pixelDimension(from: properties?[kCGImagePropertyPixelHeight as String])
+            let validation = ImageAttachmentBounds.validateDimensions(width: declaredWidth, height: declaredHeight)
+            guard let conversionMaxPixelSize = ImageAttachmentBounds.conversionMaxPixelSize(for: validation) else {
+                throw AppFailure("图片尺寸过大，请缩小后重试。")
             }
             let type = UTType(identifier as String)
-            let orientation = imageOrientation(from: properties)
+            let orientation = imageOrientation(from: properties ?? [:])
             let passThroughFormats: [(UTType, String)] = [
                 (.jpeg, "image/jpeg"),
                 (.png, "image/png"),
                 (.gif, "image/gif"),
                 (.webP, "image/webp")
             ]
-            // Pass through clean, upright supported images verbatim to avoid unnecessary lossy re-encoding
-            // or format conversion (preserving full original fidelity for AI recognition).
-            if orientation == 1,
-               !hasSensitiveMetadata(in: properties),
+            // Pass through clean, upright supported images with validated dimensions verbatim
+            // to avoid unnecessary lossy re-encoding or format conversion.
+            if case .valid = validation,
+               orientation == 1,
+               !hasSensitiveMetadata(in: properties ?? [:]),
                let mime = passThroughFormats.first(where: { type?.conforms(to: $0.0) == true })?.1 {
                 return ChatImage(data: data, mimeType: mime)
             }
             guard let image = decodeOrientedImage(
                 from: source,
-                pixelWidth: pixelWidth,
-                pixelHeight: pixelHeight,
+                validation: validation,
+                maxPixelSize: conversionMaxPixelSize,
                 orientation: orientation
             ) else {
                 throw AppFailure("图片格式无法转换，请使用 JPEG 或 PNG。")
             }
             // Re-encode without EXIF, GPS, TIFF, IPTC, or camera maker metadata
-            // while keeping full pixel resolution and baked-in visual orientation.
+            // while keeping validated pixel resolution and baked-in visual orientation.
             if type?.conforms(to: .jpeg) == true {
                 var producedOutput = false
                 for quality in [CGFloat(0.92), CGFloat(0.85)] {
                     if let encoded = encodeStripped(image, as: .jpeg, quality: quality) {
                         producedOutput = true
-                        if encoded.count <= maxBytes {
+                        if encoded.count <= ImageAttachmentBounds.maxByteCount {
                             return ChatImage(data: encoded, mimeType: "image/jpeg")
                         }
                     }
@@ -84,11 +81,20 @@ enum ImageAttachment {
             guard let encoded = encodeStripped(image, as: .png) else {
                 throw AppFailure("图片格式无法转换，请使用 JPEG 或 PNG。")
             }
-            guard encoded.count <= maxBytes else {
+            guard encoded.count <= ImageAttachmentBounds.maxByteCount else {
                 throw AppFailure("转换后的图片超过 20 MB，请使用 JPEG 或 PNG。")
             }
             return ChatImage(data: encoded, mimeType: "image/png")
         }.value
+    }
+
+    private static func pixelDimension(from value: Any?) -> Int? {
+        guard let number = value as? NSNumber else { return nil }
+        let doubleValue = number.doubleValue
+        guard doubleValue.isFinite else { return Int.max }
+        if doubleValue <= 0 { return 0 }
+        if doubleValue >= Double(Int.max) { return Int.max }
+        return Int(doubleValue.rounded(.up))
     }
 
     private static func imageOrientation(from properties: [String: Any]) -> UInt32 {
@@ -108,14 +114,13 @@ enum ImageAttachment {
 
     private static func decodeOrientedImage(
         from source: CGImageSource,
-        pixelWidth: Int,
-        pixelHeight: Int,
+        validation: ImageAttachmentBounds.DimensionValidation,
+        maxPixelSize: Int,
         orientation: UInt32
     ) -> CGImage? {
-        if orientation == 1 {
+        if case .valid = validation, orientation == 1 {
             return CGImageSourceCreateImageAtIndex(source, 0, nil)
         }
-        let maxPixelSize = max(pixelWidth, pixelHeight)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
