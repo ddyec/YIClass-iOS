@@ -239,6 +239,94 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(throws: AppFailure.self) { _ = try TimetableTransfer.decode(Data(repeating: 32, count: 10_000_001)) }
 }
 
+@Test func metadataStringLengthBoundsAcceptBoundaryValuesAndRejectOverLimit() throws {
+    let maxTableName = String(repeating: "课", count: Timetable.maxNameLength)
+    let maxCourseName = String(repeating: "数", count: Course.maxNameLength)
+    let maxLocation = String(repeating: "教", count: Course.maxLocationLength)
+    let maxTeacher = String(repeating: "师", count: Course.maxTeacherLength)
+    let schedule = [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])]
+
+    // Boundary lengths and empty optional metadata are valid.
+    let boundaryCourse = Course(name: maxCourseName, location: maxLocation, teacher: maxTeacher, schedules: schedule)
+    let emptyOptionalCourse = Course(name: "线性代数", location: "", teacher: "", schedules: schedule)
+    let boundaryTable = Timetable(name: maxTableName, courses: [boundaryCourse, emptyOptionalCourse])
+    try boundaryTable.validate(profile: .standard)
+
+    // Round-trip through TimetableTransfer encode/decode succeeds for valid boundary lengths.
+    let encoded = try TimetableTransfer.encode(table: boundaryTable, profile: .standard)
+    let decoded = try TimetableTransfer.decode(encoded)
+    #expect(decoded.table.name == maxTableName)
+    #expect(decoded.table.courses.count == 2)
+    #expect(decoded.table.courses[0].location == maxLocation)
+    #expect(decoded.table.courses[0].teacher == maxTeacher)
+    #expect(decoded.table.courses[1].location.isEmpty)
+    #expect(decoded.table.courses[1].teacher.isEmpty)
+
+    // Over-limit values fail direct validation.
+    let overTableName = String(repeating: "课", count: Timetable.maxNameLength + 1)
+    let overCourseName = String(repeating: "数", count: Course.maxNameLength + 1)
+    let overLocation = String(repeating: "教", count: Course.maxLocationLength + 1)
+    let overTeacher = String(repeating: "师", count: Course.maxTeacherLength + 1)
+
+    #expect(throws: AppFailure.self) {
+        try Timetable(name: overTableName, courses: [emptyOptionalCourse]).validate(profile: .standard)
+    }
+    #expect(throws: AppFailure.self) {
+        try Course(name: overCourseName, schedules: schedule).validate(profile: .standard, totalWeeks: 20)
+    }
+    #expect(throws: AppFailure.self) {
+        try Course(name: "数学", location: overLocation, schedules: schedule).validate(profile: .standard, totalWeeks: 20)
+    }
+    #expect(throws: AppFailure.self) {
+        try Course(name: "数学", teacher: overTeacher, schedules: schedule).validate(profile: .standard, totalWeeks: 20)
+    }
+
+    // Over-limit values fail TimetableTransfer.decode.
+    let scheduleDict: [String: Any] = ["weekday": 1, "periods": [1, 2], "weekPattern": [1, 2]]
+    let transferCases: [(String, String, String, String)] = [
+        (overTableName, "数学", "", ""),
+        ("秋季学期", overCourseName, "", ""),
+        ("秋季学期", "数学", overLocation, ""),
+        ("秋季学期", "数学", "", overTeacher)
+    ]
+    for (tableName, courseName, location, teacher) in transferCases {
+        let courseDict: [String: Any] = [
+            "name": courseName,
+            "location": location,
+            "teacher": teacher,
+            "schedules": [scheduleDict]
+        ]
+        let payload: [String: Any] = ["name": tableName, "courses": [courseDict]]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        #expect(throws: AppFailure.self) { _ = try TimetableTransfer.decode(data) }
+    }
+
+    // Over-limit course metadata also fails AssistantReply.parse.
+    let baseTable = Timetable()
+    for (location, teacher) in [(overLocation, ""), ("", overTeacher)] {
+        let courseDict: [String: Any] = [
+            "name": "数学",
+            "location": location,
+            "teacher": teacher,
+            "schedules": [scheduleDict]
+        ]
+        let planDict: [String: Any] = [
+            "title": "方案",
+            "explanation": "测试超长字段",
+            "courses": [courseDict]
+        ]
+        let replyJSON: [String: Any] = [
+            "message": "已调整",
+            "applyDirectly": true,
+            "questions": [String](),
+            "plans": [planDict]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: replyJSON)
+        let text = String(decoding: data, as: UTF8.self)
+        #expect(throws: AppFailure.self) { _ = try AssistantReply.parse(text, table: baseTable, profile: .standard) }
+    }
+}
+
 @Test func tenDefaultPeriodsAndLinkedTimeEdits() throws {
     var profile = TimeProfile.standard
     #expect(profile.counts == [4,4,2])

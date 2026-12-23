@@ -116,6 +116,9 @@ public struct CourseSchedule: Codable, Equatable, Sendable {
 }
 
 public struct Course: Codable, Equatable, Identifiable, Sendable {
+    public static let maxNameLength = 120
+    public static let maxLocationLength = 200
+    public static let maxTeacherLength = 200
     public var id: UUID
     public var name: String
     public var location: String
@@ -134,8 +137,11 @@ public struct Course: Codable, Equatable, Identifiable, Sendable {
         return palette[Int(hash % UInt64(palette.count))]
     }
     public func validate(profile: TimeProfile, totalWeeks: Int) throws {
-        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, name.count <= 120,
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               (!schedules.isEmpty || unscheduledWeeks != nil), schedules.count <= 100 else { throw AppFailure("课程名称或排课信息无效。") }
+        guard name.count <= Self.maxNameLength else { throw AppFailure("课程名称不能超过 \(Self.maxNameLength) 个字符。") }
+        guard location.count <= Self.maxLocationLength else { throw AppFailure("课程地点不能超过 \(Self.maxLocationLength) 个字符。") }
+        guard teacher.count <= Self.maxTeacherLength else { throw AppFailure("教师姓名不能超过 \(Self.maxTeacherLength) 个字符。") }
         if let weeks = unscheduledWeeks {
             guard !weeks.isEmpty, Set(weeks).count == weeks.count,
                   weeks.allSatisfy({ (1...totalWeeks).contains($0) }) else { throw AppFailure("未排课课程的周次无效。") }
@@ -153,6 +159,7 @@ public struct Course: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct Timetable: Codable, Equatable, Identifiable, Sendable {
+    public static let maxNameLength = 120
     public var id: UUID
     public var name: String
     public var startDate: Date
@@ -169,6 +176,7 @@ public struct Timetable: Codable, Equatable, Identifiable, Sendable {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               (1...60).contains(totalWeeks), courses.count <= 500,
               Set(courses.map(\.id)).count == courses.count else { throw AppFailure("课表名称、周数或课程数量无效。") }
+        guard name.count <= Self.maxNameLength else { throw AppFailure("课表名称不能超过 \(Self.maxNameLength) 个字符。") }
         try profile.validate()
         for course in courses { try course.validate(profile: profile, totalWeeks: totalWeeks) }
     }
