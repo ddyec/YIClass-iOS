@@ -173,6 +173,7 @@ public struct Course: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct Timetable: Codable, Equatable, Identifiable, Sendable {
+    public static let maxHolidays = 420
     public static let maxNameLength = 120
     public static let maxNameUTF8Bytes = 480
     public var id: UUID
@@ -199,6 +200,9 @@ public struct Timetable: Codable, Equatable, Identifiable, Sendable {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               (1...60).contains(totalWeeks), courses.count <= 500,
               Set(courses.map(\.id)).count == courses.count else { throw AppFailure("课表名称、周数或课程数量无效。") }
+        guard holidays.count <= Self.maxHolidays else {
+            throw AppFailure("停课日期数量不能超过 \(Self.maxHolidays) 天。")
+        }
         try profile.validate()
         for course in courses { try course.validate(profile: profile, totalWeeks: totalWeeks, enforceMetadataBounds: enforceMetadataBounds) }
     }
