@@ -59,6 +59,109 @@ private final class AtomicCounter: @unchecked Sendable {
         let emptyThumb = await loader.thumbnail(for: Data(), maxPixelSize: targetPixels)
         precondition(emptyThumb == nil)
         print("PASS: thumbnails downsample off-main-thread to bounded dimensions, reuse cache, keep ChatImage.data intact, and reject corrupt data")
+
+        // Verify ImageAttachment.read pass-through formats, bounded HEIC/TIFF conversion, orientation transforms, oversized rejection, and corrupt payloads
+        func makeTestImage(width: Int, height: Int) -> CGImage {
+            let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(red: 0.85, green: 0.2, blue: 0.2, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: width / 2, height: height))
+            ctx.setFillColor(red: 0.1, green: 0.3, blue: 0.85, alpha: 1)
+            ctx.fill(CGRect(x: width / 2, y: 0, width: width - width / 2, height: height))
+            return ctx.makeImage()!
+        }
+        func encodeTestImage(_ image: CGImage, type: UTType, properties: [CFString: Any]? = nil) -> Data? {
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out, type.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(dest, image, properties as CFDictionary?)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return out as Data
+        }
+        func makeCraftedOversizedTIFF(width: UInt32, height: UInt32) -> Data {
+            var data = Data()
+            func appendU16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            func appendU32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            func appendEntry(tag: UInt16, type: UInt16, count: UInt32, value: UInt32) {
+                appendU16(tag); appendU16(type); appendU32(count); appendU32(value)
+            }
+            data.append(contentsOf: [0x49, 0x49]) // Little-endian TIFF
+            appendU16(42)
+            appendU32(8) // IFD offset
+            appendU16(9) // Entry count
+            appendEntry(tag: 256, type: 4, count: 1, value: width)  // ImageWidth
+            appendEntry(tag: 257, type: 4, count: 1, value: height) // ImageLength
+            appendEntry(tag: 258, type: 3, count: 1, value: 8)      // BitsPerSample
+            appendEntry(tag: 259, type: 3, count: 1, value: 1)      // Compression: none
+            appendEntry(tag: 262, type: 3, count: 1, value: 1)      // PhotometricInterpretation
+            appendEntry(tag: 273, type: 4, count: 1, value: 128)    // StripOffsets
+            appendEntry(tag: 277, type: 3, count: 1, value: 1)      // SamplesPerPixel
+            appendEntry(tag: 278, type: 4, count: 1, value: height) // RowsPerStrip
+            appendEntry(tag: 279, type: 4, count: 1, value: 16)     // StripByteCounts
+            appendU32(0) // Next IFD offset
+            while data.count < 128 { data.append(0) }
+            data.append(Data(repeating: 0, count: 16))
+            return data
+        }
+
+        // Pass-through JPEG, GIF, WebP
+        let smallImage = makeTestImage(width: 120, height: 80)
+        let jpegData = encodeTestImage(smallImage, type: .jpeg)!
+        let jpegAttachment = try await ImageAttachment.read(jpegData)
+        precondition(jpegAttachment.data == jpegData && jpegAttachment.mimeType == "image/jpeg")
+        let gifData = encodeTestImage(smallImage, type: .gif)!
+        let gifAttachment = try await ImageAttachment.read(gifData)
+        precondition(gifAttachment.data == gifData && gifAttachment.mimeType == "image/gif")
+        let webpData = Data(base64Encoded: "UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA")!
+        let webpAttachment = try await ImageAttachment.read(webpData)
+        precondition(webpAttachment.data == webpData && webpAttachment.mimeType == "image/webp")
+
+        // Valid TIFF and HEIC conversion preserves full resolution (>3000px tall screenshot not downscaled) and bakes EXIF orientation (6 -> rotated upright, no orientation tag)
+        let tallScreenshot = makeTestImage(width: 1290, height: 4000)
+        let orientedImage = makeTestImage(width: 400, height: 200)
+        for format in [UTType.tiff, UTType.heic] {
+            if let tallData = encodeTestImage(tallScreenshot, type: format) {
+                let converted = try await ImageAttachment.read(tallData)
+                precondition(converted.mimeType == "image/png")
+                let convertedSource = CGImageSourceCreateWithData(converted.data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)!
+                let props = CGImageSourceCopyPropertiesAtIndex(convertedSource, 0, nil) as! [CFString: Any]
+                let outW = (props[kCGImagePropertyPixelWidth] as! NSNumber).intValue
+                let outH = (props[kCGImagePropertyPixelHeight] as! NSNumber).intValue
+                precondition(outW == 1290 && outH == 4000, "Valid \(format.identifier) should preserve original resolution 1290x4000, got \(outW)x\(outH)")
+            } else {
+                precondition(format != .tiff, "TIFF encoding must be supported on macOS")
+            }
+            if let orientedData = encodeTestImage(orientedImage, type: format, properties: [kCGImagePropertyOrientation: 6]) {
+                let converted = try await ImageAttachment.read(orientedData)
+                precondition(converted.mimeType == "image/png")
+                let convertedSource = CGImageSourceCreateWithData(converted.data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)!
+                let props = CGImageSourceCopyPropertiesAtIndex(convertedSource, 0, nil) as! [CFString: Any]
+                let outW = (props[kCGImagePropertyPixelWidth] as! NSNumber).intValue
+                let outH = (props[kCGImagePropertyPixelHeight] as! NSNumber).intValue
+                precondition(outW == 200 && outH == 400, "EXIF orientation 6 should rotate 400x200 to 200x400, got \(outW)x\(outH)")
+                let outOrientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+                precondition(outOrientation == nil || outOrientation == 1, "Converted PNG must not retain EXIF orientation \(String(describing: outOrientation))")
+                let tiffProps = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+                let tiffOrientation = (tiffProps?[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue
+                precondition(tiffOrientation == nil || tiffOrientation == 1, "Converted PNG must not retain TIFF orientation \(String(describing: tiffOrientation))")
+            }
+        }
+
+        // Oversized crafted TIFF headers rejected before decoding
+        let bombDimensionTIFF = makeCraftedOversizedTIFF(width: 20_000, height: 20_000)
+        do { _ = try await ImageAttachment.read(bombDimensionTIFF); fatalError("Oversized dimension TIFF accepted") }
+        catch is AppFailure { }
+        let bombTotalPixelsTIFF = makeCraftedOversizedTIFF(width: 10_000, height: 10_000)
+        do { _ = try await ImageAttachment.read(bombTotalPixelsTIFF); fatalError("Oversized total-pixel TIFF accepted") }
+        catch is AppFailure { }
+
+        // Corrupt payloads rejected cleanly
+        let truncatedPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+        let truncatedTIFF = Data([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00])
+        for invalid in [Data(), corrupt, truncatedPNG, truncatedTIFF] {
+            do { _ = try await ImageAttachment.read(invalid); fatalError("Corrupt image payload accepted") }
+            catch is AppFailure { }
+        }
+        print("PASS: ImageAttachment.read preserves JPEG/PNG/GIF/WebP, preserves validated TIFF/HEIC resolution, applies EXIF orientation without double rotation, rejects oversized headers and corrupt payloads")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yi-store-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

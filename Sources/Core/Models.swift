@@ -93,12 +93,15 @@ public struct TimeProfile: Codable, Equatable, Sendable {
     }
 }
 
-public struct CourseSchedule: Codable, Equatable, Sendable {
+public struct CourseSchedule: Codable, Equatable, Hashable, Sendable {
     public var weekday: Int
     public var periods: [Int]
     public var weekPattern: [Int]
     public init(weekday: Int, periods: [Int], weekPattern: [Int]) {
         self.weekday = weekday; self.periods = periods; self.weekPattern = weekPattern
+    }
+    internal func canonicalized() -> CourseSchedule {
+        CourseSchedule(weekday: weekday, periods: periods.sorted(), weekPattern: weekPattern.sorted())
     }
     private enum CodingKeys: String, CodingKey { case weekday, day, periods, weekPattern }
     public init(from decoder: any Decoder) throws {
@@ -188,12 +191,13 @@ public struct Timetable: Codable, Equatable, Identifiable, Sendable {
         self.id = id; self.name = name; self.startDate = startDate; self.totalWeeks = totalWeeks
         self.showWeekend = showWeekend; self.holidays = holidays; self.courses = courses
     }
+    public static let maxTotalSchedules = 5_000
     public static func validateNameBounds(_ name: String) throws {
         guard name.utf8.count <= maxNameUTF8Bytes, name.count <= maxNameLength else {
             throw AppFailure("课表名称不能超过 \(maxNameLength) 个字符（\(maxNameUTF8Bytes) 字节）。")
         }
     }
-    public func validate(profile: TimeProfile, enforceMetadataBounds: Bool = true) throws {
+    public func validate(profile: TimeProfile, enforceMetadataBounds: Bool = true, enforceScheduleLimit: Bool = true) throws {
         if enforceMetadataBounds {
             try Self.validateNameBounds(name)
         }
@@ -204,7 +208,16 @@ public struct Timetable: Codable, Equatable, Identifiable, Sendable {
             throw AppFailure("停课日期数量不能超过 \(Self.maxHolidays) 天。")
         }
         try profile.validate()
-        for course in courses { try course.validate(profile: profile, totalWeeks: totalWeeks, enforceMetadataBounds: enforceMetadataBounds) }
+        var totalSchedules = 0
+        for course in courses {
+            if enforceScheduleLimit {
+                totalSchedules += course.schedules.count
+                guard totalSchedules <= Self.maxTotalSchedules else {
+                    throw AppFailure("课表排课条目过多，最多支持 \(Self.maxTotalSchedules) 条上课安排。")
+                }
+            }
+            try course.validate(profile: profile, totalWeeks: totalWeeks, enforceMetadataBounds: enforceMetadataBounds)
+        }
     }
     public func emptyCopy(name: String) -> Timetable {
         Timetable(name: name, startDate: startDate, totalWeeks: totalWeeks,
@@ -244,14 +257,16 @@ public struct AppData: Codable, Equatable, Sendable {
                 }
             }
         }
-        next.timeProfile = profile; try next.validate(enforceMetadataBounds: false); return next
+        next.timeProfile = profile; try next.validate(enforceMetadataBounds: false, enforceScheduleLimit: false); return next
     }
-    public func validate(enforceMetadataBounds: Bool = true) throws {
+    public func validate(enforceMetadataBounds: Bool = true, enforceScheduleLimit: Bool = true) throws {
         guard schemaVersion == 1 else { throw AppFailure("数据版本不受支持，请更新应用。") }
         guard !timetables.isEmpty, timetables.contains(where: { $0.id == selectedID }),
               Set(timetables.map(\.id)).count == timetables.count else { throw AppFailure("课表索引无效。") }
         try timeProfile.validate()
-        for table in timetables { try table.validate(profile: timeProfile, enforceMetadataBounds: enforceMetadataBounds) }
+        for table in timetables {
+            try table.validate(profile: timeProfile, enforceMetadataBounds: enforceMetadataBounds, enforceScheduleLimit: enforceScheduleLimit)
+        }
     }
 }
 

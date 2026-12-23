@@ -6,15 +6,26 @@ import ImageIO
 import CoreGraphics
 import YIClassCore
 
-enum AssistantMode: String, CaseIterable { case onDevice = "设备端 Apple Intelligence", remote = "自定义 AI 接口" }
+enum AssistantMode: String, CaseIterable, Sendable { case onDevice = "设备端 Apple Intelligence", remote = "自定义 AI 接口" }
 
-enum APIKeyStore {
+actor APIKeyStore {
+    static let shared = APIKeyStore()
+
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.ddyec.YIClass.ai",
          kSecAttrAccount as String: "api-key"]
     }
-    static func read() throws -> String {
-        var request = query
+
+    static func read() async throws -> String {
+        try await shared.readValue()
+    }
+
+    static func save(_ value: String) async throws {
+        try await shared.saveValue(value)
+    }
+
+    private func readValue() throws -> String {
+        var request = Self.query
         request[kSecReturnData as String] = true; request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
@@ -24,23 +35,24 @@ enum APIKeyStore {
         }
         return value
     }
-    static func save(_ value: String) throws {
+
+    private func saveValue(_ value: String) throws {
         if value.isEmpty {
-            let status = SecItemDelete(query as CFDictionary)
+            let status = SecItemDelete(Self.query as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else { throw AppFailure("删除 API Key 失败。") }
             return
         }
         let attributes: [String: Any] = [kSecValueData as String: Data(value.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        var status = SecItemUpdate(Self.query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
+            status = SecItemAdd(Self.query.merging(attributes) { _, new in new } as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw AppFailure("保存 API Key 失败（\(status)）。") }
     }
 }
 
-@MainActor enum AIService {
+enum AIService {
     static var availability: String {
         switch SystemLanguageModel.default.availability {
         case .available: return "设备端模型可用，课程与对话留在本机。"
@@ -50,56 +62,27 @@ enum APIKeyStore {
     }
     static func reply(mode: AssistantMode, messages: [ChatMessage], table: Timetable, profile: TimeProfile,
                       endpoint: String, model: String) async throws -> AssistantReply {
-        let context = try AssistantPrompt.context(table: table, profile: profile, focusText: messages.suffix(20).map(\.content).joined(separator: "\n"))
         switch mode {
         case .onDevice:
+            let context = try AssistantPrompt.context(table: table, profile: profile, focusText: messages.suffix(20).map(\.content).joined(separator: "\n"))
             guard case .available = SystemLanguageModel.default.availability else { throw AppFailure(availability) }
             let session = LanguageModelSession(instructions: AssistantPrompt.instructions)
             let conversation = messages.map { "\($0.role): \($0.content)" }.joined(separator: "\n")
             let response = try await session.respond(to: "对话：\n" + conversation + "\n以下为本次执行前的权威数据，优先于历史方案：\n" + context)
             try Task.checkCancellation()
-            return try await parseReply(response.content, table: table, profile: profile)
+            return try AssistantReply.parse(response.content, table: table, profile: profile)
         case .remote:
-            var turns = [ChatMessage(role: "system", content: AssistantPrompt.instructions + "\n" + context)] + messages
-            var queriedDates = Set<String>()
-            var repaired = false
-            let requireLookup = AssistantTools.needsLookup(messages.last(where: { $0.role == "user" })?.content ?? "")
-            for round in 0..<6 {
-                let turn = try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: APIKeyStore.read(), tools: AssistantTools.definitions, requireTool: round == 0 && requireLookup)
-                try Task.checkCancellation()
-                if let calls = turn.tool_calls, !calls.isEmpty {
-                    turns.append(turn)
-                    for call in calls {
-                        let content: String
-                        do {
-                            content = try AssistantTools.execute(call, table: table, profile: profile)
-                            if call.function.name == "get_schedule_dates",
-                               let args = try? JSONDecoder().decode([String: [String]].self, from: Data(call.function.arguments.utf8)) {
-                                queriedDates.formUnion(args["dates"] ?? [])
-                            }
-                        } catch {
-                            let data = try JSONEncoder().encode(["error": error.localizedDescription, "applied": "false"])
-                            content = String(decoding: data, as: UTF8.self)
-                        }
-                        turns.append(ChatMessage(role: "tool", content: content, toolCallID: call.id))
-                    }
-                    continue
+            return try await AssistantTurnRunner.runRemoteReply(
+                messages: messages,
+                table: table,
+                profile: profile,
+                endpoint: endpoint,
+                model: model,
+                readKey: { try await APIKeyStore.read() },
+                sendTurn: { turns, key, tools, requireTool in
+                    try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: key, tools: tools, requireTool: requireTool)
                 }
-                do {
-                    let reply = try await parseReply(turn.content, table: table, profile: profile)
-                    let requiredDates = Set(reply.plans.flatMap { $0.dateMoves ?? [] }.flatMap { [$0.from, $0.to] })
-                    guard requiredDates.isSubset(of: queriedDates) else { throw AppFailure("请先调用 get_schedule_dates 查询所有调课源日和目标日，再返回方案。") }
-                    return reply
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    guard !repaired else { throw error }
-                    repaired = true
-                    turns.append(turn)
-                    turns.append(ChatMessage(role: "user", content: "方案校验未通过，尚未保存任何修改：" + error.localizedDescription + " 请依据本次权威课表修正；整天调课使用 dateMoves，其他修改保留全部现有课程和 UUID。"))
-                }
-            }
-            throw AppFailure("本次查询次数已达上限，未应用任何修改。请缩小日期范围后重试。")
+            )
         }
     }
     static func test(endpoint: String, model: String, key: String) async throws -> String {
@@ -110,43 +93,25 @@ enum APIKeyStore {
     }
     private static func remoteTurn(messages: [ChatMessage], endpoint: String, model: String, key: String,
                                testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false) async throws -> ChatMessage {
-            let endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-            let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let components = URLComponents(string: endpoint), components.scheme == "https",
-                  components.host != nil, components.user == nil, components.password == nil,
-                  let url = components.url, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw AppFailure("请配置完整的 HTTPS Chat Completions 地址和模型名。")
+        try await AssistantTurnRunner.remoteTurn(
+            messages: messages,
+            endpoint: endpoint,
+            model: model,
+            key: key,
+            testing: testing,
+            tools: tools,
+            requireTool: requireTool
+        ) { transportRequest in
+            var request = URLRequest(url: transportRequest.url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = transportRequest.timeoutInterval
+            for (header, value) in transportRequest.headers {
+                request.setValue(value, forHTTPHeaderField: header)
             }
-            guard !key.isEmpty else { throw AppFailure("请先在设置中保存 API Key。") }
-            guard messages.flatMap(\.images).reduce(0, { $0 + $1.data.count }) <= 30_000_000 else {
-                throw AppFailure("本轮对话的原图合计过大，请开始新对话后重试。")
-            }
-            for attempt in 0..<2 {
-                try Task.checkCancellation()
-                let budget = testing ? 64 : (attempt == 0 ? 16_384 : 32_768)
-                let body = AIChatRequest(model: model, messages: messages, maxTokens: budget, endpoint: url, testing: testing, tools: tools, requireTool: requireTool)
-                var request = URLRequest(url: url)
-                request.httpMethod = "POST"; request.timeoutInterval = 180
-                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-                request.httpBody = try JSONEncoder().encode(body)
-                guard (request.httpBody?.count ?? 0) <= 45_000_000 else { throw AppFailure("图片与对话合计过大，请开始新对话或减少图片。") }
-                let httpResponse = try await fetchBoundedResponse(for: request)
-                guard httpResponse.isSuccess else {
-                    throw AIRemoteResponseReader.formatServiceError(
-                        statusCode: httpResponse.statusCode,
-                        data: httpResponse.data,
-                        apiKey: key,
-                        hasImages: messages.contains { !$0.images.isEmpty }
-                    )
-                }
-                do { return try AIChatResponse.turn(from: httpResponse.data) }
-                catch AITransportFailure.truncated {
-                    if attempt == 1 || testing { throw AppFailure("AI 回答仍达到输出上限，未应用任何更改。请减少本次修改范围后重试。") }
-                }
-            }
-            throw AppFailure("AI 未完成回答，请重试。")
+            request.httpBody = transportRequest.body
+            let httpResponse = try await fetchBoundedResponse(for: request)
+            return AITransportResponse(statusCode: httpResponse.statusCode, data: httpResponse.data)
+        }
     }
 
     private static func fetchBoundedResponse(for request: URLRequest) async throws -> BoundedHTTPResponse {
@@ -161,19 +126,6 @@ enum APIKeyStore {
             maxErrorBytes: AIRemoteResponseReader.maxErrorBytes
         )
     }
-
-    private static func parseReply(_ content: String, table: Timetable, profile: TimeProfile) async throws -> AssistantReply {
-        let task = Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
-            return try AssistantReply.parse(content, table: table, profile: profile)
-        }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
-    }
-
 }
 
 enum ImageTextRecognition {
