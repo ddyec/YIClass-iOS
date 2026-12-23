@@ -5,8 +5,9 @@ public enum AssistantDateContext {
                                calendar: Calendar = .current) -> String {
         var dates = Set<Date>()
         for offset in -1...7 { if let date = calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: now)) { dates.insert(date) } }
-        let startYear = calendar.component(.year, from: table.startDate)
-        let nowYear = calendar.component(.year, from: now)
+        let gregorian = DateFormatting.gregorianCalendar(from: calendar)
+        let startYear = gregorian.component(.year, from: table.startDate)
+        let nowYear = gregorian.component(.year, from: now)
         // Explicit dates may be earlier than today. Do not search only the next
         // two weeks when interpreting a historical make-up class notice.
         for match in text.matches(of: #/(?:(20\d{2})年)?(\d{1,2})月(\d{1,2})(?:日|号)?/#) {

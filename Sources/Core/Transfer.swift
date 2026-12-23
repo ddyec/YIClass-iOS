@@ -77,10 +77,31 @@ public enum TimetableTransfer {
                 ? "此文件未包含课节时间，将使用你在设置中保存的统一时间。旧版导出不包含自定义时间，无法从文件恢复。" : nil)
     }
     internal static func parseDate(_ value: String, calendar: Calendar = .current) -> Date? {
-        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value) { return date }
-        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(value) { return date }
+        if hasTimeZoneSuffix(value) {
+            let hasFractional = value.utf8.contains(0x2E) // '.'
+            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: hasFractional).parse(value) {
+                return date
+            }
+            return try? Date.ISO8601FormatStyle(includingFractionalSeconds: !hasFractional).parse(value)
+        }
         // Flutter DateTime.toIso8601String() can omit the time-zone suffix.
         return DateFormatting.parseLocalISO8601(value, calendar: calendar)
+    }
+    private static func hasTimeZoneSuffix(_ value: String) -> Bool {
+        let utf8 = value.utf8
+        guard let last = utf8.last else { return false }
+        if last == 0x5A || last == 0x7A { return true } // 'Z' or 'z'
+        var index = utf8.startIndex
+        var offset = 0
+        while index < utf8.endIndex {
+            if offset >= 11 {
+                let byte = utf8[index]
+                if byte == 0x2B || byte == 0x2D { return true } // '+' or '-'
+            }
+            utf8.formIndex(after: &index)
+            offset += 1
+        }
+        return false
     }
     public static func encode(table: Timetable, profile: TimeProfile) throws -> Data {
         try table.validate(profile: profile)

@@ -2,8 +2,18 @@ import Foundation
 
 /// Pure value-type, Sendable date formatting and parsing helpers without ICU DateFormatter allocations.
 public enum DateFormatting: Sendable {
+    public static func gregorianCalendar(from calendar: Calendar = .current) -> Calendar {
+        if calendar.identifier == .gregorian {
+            return calendar
+        }
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        return gregorian
+    }
+
     public static func yearMonthDay(_ date: Date, calendar: Calendar = .current) -> String {
-        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        let gregorian = gregorianCalendar(from: calendar)
+        let components = gregorian.dateComponents([.year, .month, .day], from: date)
         var buffer: [UInt8] = []
         buffer.reserveCapacity(10)
         appendFourDigits(components.year ?? 0, to: &buffer)
@@ -15,7 +25,8 @@ public enum DateFormatting: Sendable {
     }
 
     public static func hourMinute(_ date: Date, calendar: Calendar = .current) -> String {
-        let components = calendar.dateComponents([.hour, .minute], from: date)
+        let gregorian = gregorianCalendar(from: calendar)
+        let components = gregorian.dateComponents([.hour, .minute], from: date)
         var buffer: [UInt8] = []
         buffer.reserveCapacity(5)
         appendTwoDigits(components.hour ?? 0, to: &buffer)
@@ -29,7 +40,8 @@ public enum DateFormatting: Sendable {
     }
 
     public static func yearMonthDayHourMinute(_ date: Date, calendar: Calendar = .current) -> String {
-        let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let gregorian = gregorianCalendar(from: calendar)
+        let components = gregorian.dateComponents([.year, .month, .day, .hour, .minute], from: date)
         var buffer: [UInt8] = []
         buffer.reserveCapacity(16)
         appendFourDigits(components.year ?? 0, to: &buffer)
@@ -45,10 +57,11 @@ public enum DateFormatting: Sendable {
     }
 
     public static func date(year: Int, month: Int, day: Int, calendar: Calendar = .current) -> Date? {
-        guard year >= 1, (1...12).contains(month), (1...31).contains(day) else { return nil }
-        let components = DateComponents(calendar: calendar, timeZone: calendar.timeZone, year: year, month: month, day: day)
-        guard let result = calendar.date(from: components) else { return nil }
-        let roundTrip = calendar.dateComponents([.year, .month, .day], from: result)
+        guard year >= 1, (1...12).contains(month), (1...daysInGregorianMonth(year: year, month: month)).contains(day) else { return nil }
+        let gregorian = gregorianCalendar(from: calendar)
+        let components = DateComponents(calendar: gregorian, timeZone: gregorian.timeZone, year: year, month: month, day: day)
+        guard let result = gregorian.date(from: components) else { return nil }
+        let roundTrip = gregorian.dateComponents([.year, .month, .day], from: result)
         guard roundTrip.year == year, roundTrip.month == month, roundTrip.day == day else { return nil }
         return result
     }
@@ -63,11 +76,11 @@ public enum DateFormatting: Sendable {
         return date(year: year, month: month, day: day, calendar: calendar)
     }
 
-    /// Parses timezone-less Flutter ISO-8601 strings in the specified calendar's timezone:
-    /// `yyyy-MM-dd'T'HH:mm:ss.SSSSSS`, `yyyy-MM-dd'T'HH:mm:ss.SSS`, `yyyy-MM-dd'T'HH:mm:ss`, and `yyyy-MM-dd`.
+    /// Parses timezone-less Flutter ISO-8601 strings in the specified calendar's timezone (Gregorian):
+    /// `yyyy-MM-dd'T'HH:mm:ss` with optional 1–9 digit fractional seconds (`.S` through `.SSSSSSSSS`), and `yyyy-MM-dd`.
     public static func parseLocalISO8601(_ text: String, calendar: Calendar = .current) -> Date? {
         let count = text.utf8.count
-        guard count == 10 || count == 19 || count == 23 || count == 26 else { return nil }
+        guard count == 10 || count == 19 || (21...29).contains(count) else { return nil }
         let bytes = Array(text.utf8)
         guard bytes[4] == 0x2D, bytes[7] == 0x2D,
               let year = parseDigits(bytes, start: 0, count: 4),
@@ -80,23 +93,24 @@ public enum DateFormatting: Sendable {
               let hour = parseDigits(bytes, start: 11, count: 2),
               let minute = parseDigits(bytes, start: 14, count: 2),
               let second = parseDigits(bytes, start: 17, count: 2),
-              year >= 1, (1...12).contains(month), (1...31).contains(day),
+              year >= 1, (1...12).contains(month), (1...daysInGregorianMonth(year: year, month: month)).contains(day),
               (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second) else { return nil }
 
         let fractionalSeconds: Double
         if count == 19 {
             fractionalSeconds = 0
-        } else if count == 23 {
-            guard bytes[19] == 0x2E, let milliseconds = parseDigits(bytes, start: 20, count: 3) else { return nil }
-            fractionalSeconds = Double(milliseconds) / 1_000.0
         } else {
-            guard bytes[19] == 0x2E, let microseconds = parseDigits(bytes, start: 20, count: 6) else { return nil }
-            fractionalSeconds = Double(microseconds) / 1_000_000.0
+            let fracCount = count - 20
+            guard bytes[19] == 0x2E, let fraction = parseDigits(bytes, start: 20, count: fracCount) else { return nil }
+            fractionalSeconds = Double(fraction) / fractionalScale(digits: fracCount)
         }
 
+        // Calendar date and wall-clock bounds are validated above; avoid strict hour/minute
+        // round-trip rejection so exports landing in a local DST spring-forward gap still import.
+        let gregorian = gregorianCalendar(from: calendar)
         let components = DateComponents(
-            calendar: calendar,
-            timeZone: calendar.timeZone,
+            calendar: gregorian,
+            timeZone: gregorian.timeZone,
             year: year,
             month: month,
             day: day,
@@ -104,11 +118,34 @@ public enum DateFormatting: Sendable {
             minute: minute,
             second: second
         )
-        guard let base = calendar.date(from: components) else { return nil }
-        let roundTrip = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: base)
-        guard roundTrip.year == year, roundTrip.month == month, roundTrip.day == day,
-              roundTrip.hour == hour, roundTrip.minute == minute, roundTrip.second == second else { return nil }
+        guard let base = gregorian.date(from: components) else { return nil }
         return fractionalSeconds == 0 ? base : base.addingTimeInterval(fractionalSeconds)
+    }
+
+    private static func daysInGregorianMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2:
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            return isLeap ? 29 : 28
+        default: return 0
+        }
+    }
+
+    private static func fractionalScale(digits: Int) -> Double {
+        switch digits {
+        case 1: return 10.0
+        case 2: return 100.0
+        case 3: return 1_000.0
+        case 4: return 10_000.0
+        case 5: return 100_000.0
+        case 6: return 1_000_000.0
+        case 7: return 10_000_000.0
+        case 8: return 100_000_000.0
+        case 9: return 1_000_000_000.0
+        default: return 1.0
+        }
     }
 
     private static func parseDigits(_ bytes: [UInt8], start: Int, count: Int) -> Int? {

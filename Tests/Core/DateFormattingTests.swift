@@ -60,8 +60,9 @@ import Testing
     var shanghai = Calendar(identifier: .gregorian)
     shanghai.timeZone = TimeZone(identifier: "Asia/Shanghai")! // UTC+8
 
-    // 1. Internet ISO-8601 with fractional seconds (UTC & offset)
+    // 1. Internet ISO-8601 with fractional seconds (UTC 3-digit, Flutter UTC 6-digit, and offset)
     let utcFrac = try #require(TimetableTransfer.parseDate("2026-09-01T00:00:00.123Z", calendar: shanghai))
+    let utcMicro = try #require(TimetableTransfer.parseDate("2026-09-01T00:00:00.123456Z", calendar: shanghai))
     let offsetFrac = try #require(TimetableTransfer.parseDate("2026-09-01T08:00:00.123+08:00", calendar: shanghai))
     #expect(abs(utcFrac.timeIntervalSince(offsetFrac)) < 0.0001)
 
@@ -69,26 +70,44 @@ import Testing
     let utcWhole = try #require(TimetableTransfer.parseDate("2026-09-01T00:00:00Z", calendar: shanghai))
     let offsetWhole = try #require(TimetableTransfer.parseDate("2026-09-01T08:00:00+08:00", calendar: shanghai))
     #expect(utcWhole == offsetWhole)
+    #expect(abs(utcMicro.timeIntervalSince(utcWhole) - 0.123456) < 0.00001)
 
-    // 3. Flutter timezone-less microseconds (local timezone)
-    let localMicro = try #require(TimetableTransfer.parseDate("2026-09-01T08:00:00.123456", calendar: shanghai))
-    #expect(abs(localMicro.timeIntervalSince(utcWhole) - 0.123456) < 0.00001)
+    // 3. Flutter timezone-less variable-length fractional seconds (1–9 digits, local timezone)
+    let variableFractionalCases: [(String, Double)] = [
+        ("2026-09-01T08:00:00.5", 0.5),
+        ("2026-09-01T08:00:00.12", 0.12),
+        ("2026-09-01T08:00:00.123", 0.123),
+        ("2026-09-01T08:00:00.1234", 0.1234),
+        ("2026-09-01T08:00:00.12345", 0.12345),
+        ("2026-09-01T08:00:00.123456", 0.123456),
+        ("2026-09-01T08:00:00.123456789", 0.123456789)
+    ]
+    for (text, expectedFraction) in variableFractionalCases {
+        let parsed = try #require(TimetableTransfer.parseDate(text, calendar: shanghai))
+        #expect(abs(parsed.timeIntervalSince(utcWhole) - expectedFraction) < 0.000001)
+    }
 
-    // 4. Flutter timezone-less milliseconds (local timezone)
-    let localMilli = try #require(TimetableTransfer.parseDate("2026-09-01T08:00:00.123", calendar: shanghai))
-    #expect(abs(localMilli.timeIntervalSince(utcFrac)) < 0.0001)
-
-    // 5. Flutter timezone-less seconds (local timezone)
+    // 4. Flutter timezone-less seconds (local timezone)
     let localSec = try #require(TimetableTransfer.parseDate("2026-09-01T08:00:00", calendar: shanghai))
     #expect(localSec == utcWhole)
 
-    // 6. Flutter date-only (local timezone midnight)
+    // 5. Flutter date-only (local timezone midnight)
     let localDateOnly = try #require(TimetableTransfer.parseDate("2026-09-01", calendar: shanghai))
     let expectedMidnight = try #require(TimetableTransfer.parseDate("2026-08-31T16:00:00Z", calendar: shanghai))
     #expect(localDateOnly == expectedMidnight)
 
     // Invalid inputs
-    for bad in ["2026-02-30", "2026-02-30T10:00:00", "2026-09-01T25:00:00", "2026-09-01T08:00:00.12", "not-a-date"] {
+    for bad in [
+        "2026-02-30",
+        "2026-02-29",
+        "2026-02-30T10:00:00",
+        "2026-02-29T10:00:00",
+        "2026-09-01T25:00:00",
+        "2026-09-01T08:00:00.",
+        "2026-09-01T08:00:00.1234567890",
+        "2026-09-01T08:00:00.12a",
+        "not-a-date"
+    ] {
         #expect(TimetableTransfer.parseDate(bad, calendar: shanghai) == nil)
     }
 
@@ -147,6 +166,62 @@ import Testing
     #expect(ledger.contains("2027-01-05"))
     #expect(ledger.contains("数据结构"))
     #expect(!ledger.contains("2026-02-30"))
+}
+
+@Test func nonGregorianCalendarsNormalizeToGregorianWhilePreservingTimeZone() throws {
+    let cases: [(Calendar.Identifier, String)] = [
+        (.japanese, "Asia/Tokyo"),
+        (.buddhist, "Asia/Bangkok"),
+        (.republicOfChina, "Asia/Taipei")
+    ]
+    for (identifier, tzID) in cases {
+        var nonGregorian = Calendar(identifier: identifier)
+        nonGregorian.timeZone = TimeZone(identifier: tzID)!
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = TimeZone(identifier: tzID)!
+
+        let expectedDay = gregorian.date(from: DateComponents(year: 2026, month: 9, day: 29))!
+        let expectedTime = gregorian.date(from: DateComponents(year: 2026, month: 9, day: 29, hour: 8, minute: 30))!
+
+        #expect(DateFormatting.yearMonthDay(expectedDay, calendar: nonGregorian) == "2026-09-29")
+        #expect(DateFormatting.yearMonthDayHourMinute(expectedTime, calendar: nonGregorian) == "2026-09-29 08:30")
+        #expect(DateFormatting.date(year: 2026, month: 9, day: 29, calendar: nonGregorian) == expectedDay)
+        #expect(DateFormatting.parseYearMonthDay("2026-09-29", calendar: nonGregorian) == expectedDay)
+        #expect(try AssistantDateEdits.date("2026-09-29", calendar: nonGregorian) == expectedDay)
+        #expect(DateFormatting.parseLocalISO8601("2026-09-29T08:30:00", calendar: nonGregorian) == expectedTime)
+
+        let start = gregorian.date(from: DateComponents(year: 2026, month: 9, day: 1))!
+        let now = gregorian.date(from: DateComponents(year: 2026, month: 9, day: 10, hour: 9, minute: 0))!
+        let table = Timetable(name: "非公历测试", startDate: start, totalWeeks: 20, showWeekend: true, courses: [])
+        let ledger = AssistantDateContext.ledger(
+            table: table,
+            profile: .standard,
+            text: "2026年9月29日、10月20号、2026-11-03、1月5日调课",
+            now: now,
+            calendar: nonGregorian
+        )
+        #expect(ledger.contains("2026-09-29"))
+        #expect(ledger.contains("2026-10-20"))
+        #expect(ledger.contains("2026-11-03"))
+        #expect(ledger.contains("2027-01-05"))
+    }
+}
+
+@Test func parseLocalISO8601AcceptsDSTSpringForwardGapTimestamps() throws {
+    var losAngeles = Calendar(identifier: .gregorian)
+    losAngeles.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+    var havana = Calendar(identifier: .gregorian)
+    havana.timeZone = TimeZone(identifier: "America/Havana")!
+
+    // 2026-03-08 02:00 -> 03:00 PDT in America/Los_Angeles
+    let gapWhole = try #require(TimetableTransfer.parseDate("2026-03-08T02:30:00", calendar: losAngeles))
+    let gapFrac = try #require(TimetableTransfer.parseDate("2026-03-08T02:30:00.5", calendar: losAngeles))
+    #expect(DateFormatting.yearMonthDay(gapWhole, calendar: losAngeles) == "2026-03-08")
+    #expect(abs(gapFrac.timeIntervalSince(gapWhole) - 0.5) < 0.0001)
+
+    // 2026-03-08 00:00 -> 01:00 CDT in America/Havana
+    let midnightGap = try #require(TimetableTransfer.parseDate("2026-03-08T00:30:00.12", calendar: havana))
+    #expect(DateFormatting.yearMonthDay(midnightGap, calendar: havana) == "2026-03-08")
 }
 
 @Test func dateFormattingHelpersAndClockRangeFormat() {
