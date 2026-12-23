@@ -93,12 +93,15 @@ public struct TimeProfile: Codable, Equatable, Sendable {
     }
 }
 
-public struct CourseSchedule: Codable, Equatable, Sendable {
+public struct CourseSchedule: Codable, Equatable, Hashable, Sendable {
     public var weekday: Int
     public var periods: [Int]
     public var weekPattern: [Int]
     public init(weekday: Int, periods: [Int], weekPattern: [Int]) {
         self.weekday = weekday; self.periods = periods; self.weekPattern = weekPattern
+    }
+    internal func canonicalized() -> CourseSchedule {
+        CourseSchedule(weekday: weekday, periods: periods.sorted(), weekPattern: weekPattern.sorted())
     }
     private enum CodingKeys: String, CodingKey { case weekday, day, periods, weekPattern }
     public init(from decoder: any Decoder) throws {
@@ -140,6 +143,8 @@ public struct Course: Codable, Equatable, Identifiable, Sendable {
             guard !weeks.isEmpty, Set(weeks).count == weeks.count,
                   weeks.allSatisfy({ (1...totalWeeks).contains($0) }) else { throw AppFailure("未排课课程的周次无效。") }
         }
+        var seenSchedules: Set<CourseSchedule> = []
+        seenSchedules.reserveCapacity(schedules.count)
         for schedule in schedules {
             guard (1...7).contains(schedule.weekday), !schedule.periods.isEmpty, !schedule.weekPattern.isEmpty,
                   Set(schedule.periods).count == schedule.periods.count,
@@ -147,6 +152,9 @@ public struct Course: Codable, Equatable, Identifiable, Sendable {
                   schedule.periods.allSatisfy({ (1...profile.periods.count).contains($0) }),
                   schedule.weekPattern.allSatisfy({ (1...totalWeeks).contains($0) }) else {
                 throw AppFailure("“\(name)” 的星期、节次或周次超出设置范围，请先核对时间设置。")
+            }
+            guard seenSchedules.insert(schedule.canonicalized()).inserted else {
+                throw AppFailure("“\(name)” 包含重复的上课安排。")
             }
         }
     }
@@ -165,12 +173,20 @@ public struct Timetable: Codable, Equatable, Identifiable, Sendable {
         self.id = id; self.name = name; self.startDate = startDate; self.totalWeeks = totalWeeks
         self.showWeekend = showWeekend; self.holidays = holidays; self.courses = courses
     }
+    public static let maxTotalSchedules = 5_000
     public func validate(profile: TimeProfile) throws {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               (1...60).contains(totalWeeks), courses.count <= 500,
               Set(courses.map(\.id)).count == courses.count else { throw AppFailure("课表名称、周数或课程数量无效。") }
         try profile.validate()
-        for course in courses { try course.validate(profile: profile, totalWeeks: totalWeeks) }
+        var totalSchedules = 0
+        for course in courses {
+            totalSchedules += course.schedules.count
+            guard totalSchedules <= Self.maxTotalSchedules else {
+                throw AppFailure("课表排课条目过多，最多支持 \(Self.maxTotalSchedules) 条上课安排。")
+            }
+            try course.validate(profile: profile, totalWeeks: totalWeeks)
+        }
     }
     public func emptyCopy(name: String) -> Timetable {
         Timetable(name: name, startDate: startDate, totalWeeks: totalWeeks,

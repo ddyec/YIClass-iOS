@@ -182,6 +182,105 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(elapsed < .seconds(5))
 }
 
+@Test func conflictCountScalesFor500CoursesWith100SchedulesAndRejectsOverLimitImport() throws {
+    // 500 non-conflicting courses with 100 schedules each (50,000 total schedules).
+    // Each course claims 50 unique (weekday, period, week) slots within 1...7 x 1...64 x 1...64
+    // (25,000 distinct slots total), each represented twice to exercise both per-course merging
+    // and large slot-bucket indexing.
+    let courses: [Course] = (0..<500).map { i in
+        let schedules: [CourseSchedule] = (0..<100).map { j in
+            let slotIndex = i * 50 + (j % 50)
+            let weekday = (slotIndex % 7) + 1
+            let period = ((slotIndex / 7) % 64) + 1
+            let week = (slotIndex / (7 * 64)) + 1
+            return CourseSchedule(weekday: weekday, periods: [period], weekPattern: [week])
+        }
+        return Course(name: "课程\(i)", schedules: schedules)
+    }
+    var conflicts = -1
+    let elapsed = ContinuousClock().measure {
+        conflicts = ScheduleEngine.conflictCount(courses: courses)
+    }
+    #expect(conflicts == 0)
+    #expect(elapsed < .seconds(1))
+
+    // Dense conflict bucket (>16 courses on the same slot) plus mixed in-range/out-of-range overlap
+    // must count each conflicting pair exactly once.
+    let denseCourses: [Course] = (0..<40).map { i in
+        Course(name: "并发\(i)", schedules: [
+            CourseSchedule(weekday: 1, periods: [1, 2, 65], weekPattern: [1, 2, 65]),
+            CourseSchedule(weekday: 1, periods: [1, 65], weekPattern: [1, 65])
+        ])
+    }
+    #expect(ScheduleEngine.conflictCount(courses: denseCourses) == 40 * 39 / 2)
+
+    // Out-of-range weekday fallback also deduplicates and counts pairs once.
+    let weirdDayA = Course(name: "异常天A", schedules: [
+        CourseSchedule(weekday: 8, periods: [1], weekPattern: [1]),
+        CourseSchedule(weekday: 8, periods: [1], weekPattern: [1])
+    ])
+    let weirdDayB = Course(name: "异常天B", schedules: [
+        CourseSchedule(weekday: 8, periods: [1], weekPattern: [1])
+    ])
+    #expect(ScheduleEngine.conflictCount(courses: [weirdDayA, weirdDayB]) == 1)
+
+    // Over-limit timetable (>5,000 total schedules) is rejected by Timetable.validate and TimetableTransfer.decode.
+    let overLimitCourses: [Course] = (0..<51).map { i in
+        let schedules: [CourseSchedule] = (0..<100).map { j in
+            CourseSchedule(weekday: (j % 5) + 1, periods: [((j / 5) % 10) + 1], weekPattern: [(j / 50) + 1])
+        }
+        return Course(name: "超限\(i)", schedules: schedules)
+    }
+    let overLimitTable = Timetable(name: "超限课表", totalWeeks: 20, courses: overLimitCourses)
+    #expect(throws: AppFailure.self) {
+        try overLimitTable.validate(profile: .standard)
+    }
+
+    let payloadCourses = overLimitCourses.map { course -> [String: Any] in
+        [
+            "name": course.name,
+            "schedules": course.schedules.map {
+                ["weekday": $0.weekday, "periods": $0.periods, "weekPattern": $0.weekPattern]
+            }
+        ]
+    }
+    let payload: [String: Any] = [
+        "name": "超限导入",
+        "settings": ["totalWeeks": 20],
+        "courses": payloadCourses
+    ]
+    let jsonData = try JSONSerialization.data(withJSONObject: payload)
+    #expect(jsonData.count < 10_000_000)
+    #expect(throws: AppFailure.self) {
+        _ = try TimetableTransfer.decode(jsonData)
+    }
+}
+
+@Test func duplicateSchedulesAreRejectedInValidationAndNormalizedOnImport() throws {
+    let exactDuplicate = Course(name: "高数", schedules: [
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2]),
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])
+    ])
+    #expect(throws: AppFailure.self) {
+        try exactDuplicate.validate(profile: .standard, totalWeeks: 20)
+    }
+
+    let reorderedDuplicate = Course(name: "线代", schedules: [
+        CourseSchedule(weekday: 2, periods: [1, 2], weekPattern: [1, 3]),
+        CourseSchedule(weekday: 2, periods: [2, 1], weekPattern: [3, 1])
+    ])
+    #expect(throws: AppFailure.self) {
+        try reorderedDuplicate.validate(profile: .standard, totalWeeks: 20)
+    }
+
+    let json = #"{"name":"去重课表","settings":{"totalWeeks":20},"courses":[{"name":"高数","schedules":[{"weekday":1,"periods":[1,2],"weekPattern":[1,2]},{"weekday":1,"periods":[2,1],"weekPattern":[2,1]},{"weekday":3,"periods":[3,4],"weekPattern":[1,2]}]}]}"#
+    let preview = try TimetableTransfer.decode(Data(json.utf8))
+    #expect(preview.table.courses.count == 1)
+    #expect(preview.table.courses[0].schedules.count == 2)
+    #expect(preview.table.courses[0].schedules[0] == CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2]))
+    #expect(preview.table.courses[0].schedules[1] == CourseSchedule(weekday: 3, periods: [3, 4], weekPattern: [1, 2]))
+}
+
 @Test func holidaySuppressesOnlyThatDate() {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(secondsFromGMT: 0)!

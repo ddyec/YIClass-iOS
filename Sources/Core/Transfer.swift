@@ -49,11 +49,19 @@ public enum TimetableTransfer {
         let settings = envelope.settings
         if let value = settings?.startDate, parseDate(value) == nil { throw AppFailure("课表开学日期格式无效。") }
         if let values = settings?.holidays, values.contains(where: { parseDate($0) == nil }) { throw AppFailure("停课日期格式无效。") }
+        let rawScheduleCount = envelope.courses.reduce(0) { $0 + $1.schedules.count }
+        guard rawScheduleCount <= Timetable.maxTotalSchedules else {
+            throw AppFailure("课表排课条目过多，最多支持 \(Timetable.maxTotalSchedules) 条上课安排。")
+        }
         let table = Timetable(name: envelope.name,
             startDate: settings?.startDate.flatMap(parseDate) ?? Date(),
             totalWeeks: settings?.totalWeeks ?? 20, showWeekend: settings?.showWeekend ?? true,
             holidays: settings?.holidays?.compactMap(parseDate) ?? [],
-            courses: envelope.courses.map { $0.materialize() })
+            courses: envelope.courses.map { transfer in
+                var course = transfer.materialize()
+                course.schedules = deduplicatedSchedules(course.schedules)
+                return course
+            })
         let structuralProfile = TimeProfile(periods: (1...20).map {
             PeriodTime(period: $0, start: ($0 - 1) * 60, end: ($0 - 1) * 60 + 45)
         })
@@ -61,6 +69,18 @@ public enum TimetableTransfer {
         return ImportPreview(table: table, suggestedProfile: envelope.timeProfile,
             warning: envelope.timeProfile == nil
                 ? "此文件未包含课节时间，将使用你在设置中保存的统一时间。旧版导出不包含自定义时间，无法从文件恢复。" : nil)
+    }
+    private static func deduplicatedSchedules(_ schedules: [CourseSchedule]) -> [CourseSchedule] {
+        var seen: Set<CourseSchedule> = []
+        seen.reserveCapacity(schedules.count)
+        var result: [CourseSchedule] = []
+        result.reserveCapacity(schedules.count)
+        for schedule in schedules {
+            if seen.insert(schedule.canonicalized()).inserted {
+                result.append(schedule)
+            }
+        }
+        return result
     }
     private static func parseDate(_ value: String) -> Date? {
         let formatter = ISO8601DateFormatter()
