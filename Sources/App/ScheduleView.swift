@@ -295,11 +295,13 @@ struct WeekGrid: View {
                 let group = groups[index]
                 ForEach(Array(group.enumerated()), id: \.element.id) { lane, block in
                     let laneWidth = width / CGFloat(group.count)
+                    let tileWidth = max(1, laneWidth - 5)
+                    let tileHeight = max(0, yPosition(block.last, rowHeight: rowHeight) - yPosition(block.first, rowHeight: rowHeight) + rowHeight - 8)
                     Button { onSelect(block.course) } label: {
-                        CourseTile(block: block, conflict: group.count > 1)
+                        CourseTile(block: block, conflict: group.count > 1, width: tileWidth, height: tileHeight)
                     }
                     .buttonStyle(.plain)
-                    .frame(width: max(1, laneWidth - 5), height: yPosition(block.last, rowHeight: rowHeight) - yPosition(block.first, rowHeight: rowHeight) + rowHeight - 8)
+                    .frame(width: tileWidth, height: tileHeight)
                     .offset(x: CGFloat(lane) * laneWidth + 2, y: yPosition(block.first, rowHeight: rowHeight) + 4)
                     .accessibilityLabel("\(block.course.name)，\(weekdayNames[day - 1])，第 \(block.first) 到 \(block.last) 节，\(block.course.location)\(group.count > 1 ? "，有时间冲突" : "")")
                 }
@@ -310,41 +312,89 @@ struct WeekGrid: View {
     }
 }
 
+@MainActor
+private enum CourseTileMetrics {
+    private struct FontKey: Hashable {
+        let size: CGFloat
+        let weightRawValue: CGFloat
+    }
+
+    private struct TitleHeightKey: Hashable {
+        let text: String
+        let widthHalfPoints: Int
+        let titleSize: CGFloat
+    }
+
+    private static let maxEntries = 512
+    private static var fontCache: [FontKey: UIFont] = [:]
+    private static var titleHeightCache: [TitleHeightKey: CGFloat] = [:]
+
+    static func font(size: CGFloat, weight: UIFont.Weight = .regular) -> UIFont {
+        let key = FontKey(size: size, weightRawValue: weight.rawValue)
+        if let cached = fontCache[key] {
+            return cached
+        }
+        if fontCache.count >= maxEntries {
+            fontCache.removeAll(keepingCapacity: true)
+        }
+        let font = UIFont.systemFont(ofSize: size, weight: weight)
+        fontCache[key] = font
+        return font
+    }
+
+    static func titleHeight(for text: String, width: CGFloat, titleSize: CGFloat) -> CGFloat {
+        let safeWidth = width.isFinite ? max(1, width) : 1
+        let quantizedHalfPoints = max(2, Int((safeWidth * 2).rounded(.down)))
+        let key = TitleHeightKey(text: text, widthHalfPoints: quantizedHalfPoints, titleSize: titleSize)
+        if let cached = titleHeightCache[key] {
+            return cached
+        }
+        if titleHeightCache.count >= maxEntries {
+            titleHeightCache.removeAll(keepingCapacity: true)
+        }
+        let measuredWidth = CGFloat(quantizedHalfPoints) / 2
+        let height = ceil((text as NSString).boundingRect(
+            with: CGSize(width: measuredWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font(size: titleSize, weight: .semibold)],
+            context: nil
+        ).height)
+        titleHeightCache[key] = height
+        return height
+    }
+}
+
 private struct CourseTile: View {
     let block: CourseBlock
     let conflict: Bool
+    let width: CGFloat
+    let height: CGFloat
     @Environment(\.colorScheme) private var scheme
     @ScaledMetric(relativeTo: .caption) private var titleSize: CGFloat = 11
     @ScaledMetric(relativeTo: .caption2) private var locationSize: CGFloat = 10
-    private func textHeight(_ text: String, size: CGFloat, width: CGFloat, weight: UIFont.Weight = .regular) -> CGFloat {
-        ceil((text as NSString).boundingRect(
-            with: CGSize(width: max(1, width), height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: UIFont.systemFont(ofSize: size, weight: weight)], context: nil).height)
-    }
+
     var body: some View {
-        GeometryReader { geometry in
-            let contentHeight = max(0, geometry.size.height - 8 - (conflict ? 18 : 0))
-            let titleLineHeight = UIFont.systemFont(ofSize: titleSize, weight: .semibold).lineHeight
-            let measuredTitle = textHeight(block.course.name, size: titleSize, width: geometry.size.width - 8, weight: .semibold)
-            let neededTitleLines = max(1, Int(ceil(measuredTitle / titleLineHeight)))
-            let titleLines = min(neededTitleLines, max(1, Int(contentHeight / titleLineHeight)))
-            let titleHeight = min(contentHeight, CGFloat(titleLines) * titleLineHeight)
-            let locationBudget = max(0, contentHeight - titleHeight - 4)
-            let locationLines = Int(locationBudget / UIFont.systemFont(ofSize: locationSize).lineHeight)
-            VStack(alignment: .leading, spacing: 4) {
-                if conflict { Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange) }
-                Text(block.course.name).font(.system(size: titleSize, weight: .semibold))
-                    .foregroundStyle(Color.primary).lineLimit(titleLines)
-                    .fixedSize(horizontal: false, vertical: true).layoutPriority(2)
-                if !block.course.location.isEmpty && locationLines > 0 {
-                    Text(block.course.location).font(.system(size: locationSize)).foregroundStyle(Color.secondary)
-                        .lineLimit(locationLines).fixedSize(horizontal: false, vertical: true)
-                }
+        let contentHeight = max(0, height - 8 - (conflict ? 18 : 0))
+        let titleLineHeight = CourseTileMetrics.font(size: titleSize, weight: .semibold).lineHeight
+        let measuredTitle = CourseTileMetrics.titleHeight(for: block.course.name, width: width - 8, titleSize: titleSize)
+        let neededTitleLines = max(1, Int(ceil(measuredTitle / titleLineHeight)))
+        let titleLines = min(neededTitleLines, max(1, Int(contentHeight / titleLineHeight)))
+        let titleHeight = min(contentHeight, CGFloat(titleLines) * titleLineHeight)
+        let locationBudget = max(0, contentHeight - titleHeight - 4)
+        let locationLineHeight = CourseTileMetrics.font(size: locationSize).lineHeight
+        let locationLines = Int(locationBudget / locationLineHeight)
+        VStack(alignment: .leading, spacing: 4) {
+            if conflict { Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange) }
+            Text(block.course.name).font(.system(size: titleSize, weight: .semibold))
+                .foregroundStyle(Color.primary).lineLimit(titleLines)
+                .fixedSize(horizontal: false, vertical: true).layoutPriority(2)
+            if !block.course.location.isEmpty && locationLines > 0 {
+                Text(block.course.location).font(.system(size: locationSize)).foregroundStyle(Color.secondary)
+                    .lineLimit(locationLines).fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 4).padding(.vertical, 4)
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
         }
+        .padding(.horizontal, 4).padding(.vertical, 4)
+        .frame(width: width, height: height, alignment: .topLeading)
         .background(Color(argb: block.course.color).opacity(scheme == .dark ? 0.3 : 0.16), in: RoundedRectangle(cornerRadius: 9))
         .overlay(alignment: .top) { Capsule().fill(Color(argb: block.course.color)).frame(height: 3).padding(.horizontal, 6) }
         .clipShape(RoundedRectangle(cornerRadius: 9))

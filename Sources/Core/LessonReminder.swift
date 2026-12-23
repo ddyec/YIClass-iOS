@@ -99,8 +99,15 @@ public enum LessonReminderPlanner {
     public static let identifierPrefix = "yiclass.lesson."
     public static func reminders(data: AppData, now: Date = Date(), leadMinutes: Int = 10,
                                  limit: Int = 60, calendar: Calendar = .current) -> [LessonReminder] {
-        reminders(data: data, now: now, leadMinutes: leadMinutes, limit: limit, calendar: calendar,
-                  blocksForWeek: ScheduleEngine.blocks)
+        guard (0...60).contains(leadMinutes), limit > 0,
+              let table = data.timetables.first(where: { $0.id == data.selectedID }),
+              !table.courses.isEmpty else { return [] }
+        let semesterMonday = ScheduleEngine.monday(of: table.startDate, calendar: calendar)
+        let holidayDays = ScheduleEngine.holidayDays(for: table, calendar: calendar)
+        return reminders(data: data, now: now, leadMinutes: leadMinutes, limit: limit, calendar: calendar) { table, week, calendar in
+            ScheduleEngine.blocks(table: table, week: week, semesterMonday: semesterMonday,
+                                  holidayDays: holidayDays, calendar: calendar)
+        }
     }
     internal static func reminders(data: AppData, now: Date = Date(), leadMinutes: Int = 10,
                                    limit: Int = 60, calendar: Calendar = .current,
@@ -116,8 +123,6 @@ public enum LessonReminderPlanner {
         let periodByNumber = Dictionary(data.timeProfile.periods.map { ($0.period, $0) }, uniquingKeysWith: { first, _ in first })
         let leadInterval = Double(leadMinutes) * 60
         let titleSuffix = leadMinutes == 0 ? "开始上课" : "快上课了"
-        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar; formatter.timeZone = calendar.timeZone; formatter.dateFormat = "HH:mm"
         var weeklyBlocks: [Int: [Int: [CourseBlock]]] = [:]
         var seen = Set<String>()
         var reminders: [LessonReminder] = []
@@ -147,7 +152,7 @@ public enum LessonReminderPlanner {
                 guard fire > now else { continue }
                 let id = identifierPrefix + "\(table.id).\(lesson.course.id).\(Int(lesson.start.timeIntervalSince1970))"
                 guard seen.insert(id).inserted else { continue }
-                let clock = formatter.string(from: lesson.start) + "–" + formatter.string(from: lesson.end)
+                let clock = DateFormatting.clockRange(start: lesson.start, end: lesson.end, calendar: calendar)
                 let body = clock + (lesson.course.location.isEmpty ? "" : " · " + lesson.course.location)
                 reminders.append(LessonReminder(id: id, date: fire, title: lesson.course.name + titleSuffix,
                                                 body: body, tableID: table.id, courseID: lesson.course.id))

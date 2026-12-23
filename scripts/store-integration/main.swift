@@ -381,6 +381,53 @@ private final class AtomicCounter: @unchecked Sendable {
         precondition(!preservedDamaged.isEmpty, "Damaged library.json must be preserved before recovery")
         print("PASS: damaged library detection and async backup recovery restore data and preserve damaged file")
 
+        // Verify upgrade compatibility for legacy libraries with long metadata alongside strict edit boundaries
+        let legacyFile = directory.appendingPathComponent("legacy-library.json")
+        let legacyBackup = legacyFile.appendingPathExtension("backup")
+        let legacyWidgetFile = directory.appendingPathComponent("legacy-widget.json")
+        let legacyLongCourse = Course(
+            name: "联合授课",
+            location: String(repeating: "教", count: Course.maxLocationLength + 50),
+            teacher: String(repeating: "师", count: Course.maxTeacherLength + 50),
+            schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])]
+        )
+        let legacyLongTable = Timetable(name: String(repeating: "课", count: Timetable.maxNameLength + 30), courses: [legacyLongCourse])
+        let legacyAppData = AppData(timetables: [legacyLongTable], selectedID: legacyLongTable.id)
+        let legacyBytes = try JSONCoding.compactEncoder().encode(legacyAppData)
+        try legacyBytes.write(to: legacyFile)
+        try legacyBytes.write(to: legacyBackup)
+        try SharedLibrary.write(legacyAppData, to: legacyWidgetFile)
+        let legacyWidgetLoaded = try SharedLibrary.readResult(from: legacyWidgetFile).get()
+        precondition(legacyWidgetLoaded.timetables[0].courses[0].teacher.count == Course.maxTeacherLength + 50)
+        let legacyStore = AppStore(storageURL: legacyFile) { _ in }
+        await legacyStore.waitForInitialLoad()
+        precondition(!legacyStore.loadFailed && legacyStore.error == nil)
+        precondition(legacyStore.table.name == legacyLongTable.name)
+        let combiningOverByte = "a" + String(repeating: "\u{0301}", count: Course.maxLocationUTF8Bytes / 2)
+        do { try legacyStore.create(name: combiningOverByte); fatalError("Over-byte timetable name was accepted") }
+        catch is AppFailure { }
+        do {
+            try legacyStore.saveCourse(
+                Course(name: "测试", location: combiningOverByte, schedules: [CourseSchedule(weekday: 2, periods: [1], weekPattern: [1])]),
+                tableID: legacyStore.table.id
+            )
+            fatalError("Over-byte course location was accepted")
+        } catch is AppFailure { }
+        let validExtraCourse = Course(name: "线性代数", location: "教学楼 B201", teacher: "李老师",
+                                      schedules: [CourseSchedule(weekday: 3, periods: [3, 4], weekPattern: [1, 2])])
+        try legacyStore.saveCourse(validExtraCourse, tableID: legacyStore.table.id)
+        await legacyStore.waitForPendingWrites()
+        precondition(legacyStore.table.courses.count == 2)
+        try Data("{corrupt".utf8).write(to: legacyFile)
+        let legacyRecoverStore = AppStore(storageURL: legacyFile) { _ in }
+        await legacyRecoverStore.waitForInitialLoad()
+        precondition(legacyRecoverStore.loadFailed)
+        legacyRecoverStore.recoverBackup()
+        await legacyRecoverStore.waitForPendingWrites()
+        precondition(!legacyRecoverStore.loadFailed && legacyRecoverStore.error == nil)
+        precondition(legacyRecoverStore.table.name == legacyLongTable.name)
+        print("PASS: legacy libraries with long metadata load, recover backup, and sync widgets cleanly while new/edited inputs enforce character and UTF-8 byte bounds")
+
         // Verify write-amplification and eviction on a 30-revision, 20-conversation AppStore dataset
         let benchDir = directory.appendingPathComponent("bench", isDirectory: true)
         try FileManager.default.createDirectory(at: benchDir, withIntermediateDirectories: true)
