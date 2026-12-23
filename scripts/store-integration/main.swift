@@ -16,26 +16,105 @@ private final class AtomicCounter: @unchecked Sendable {
     func get() -> Int { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+private func makeTestImage(width: Int, height: Int, type: UTType, properties: [CFString: Any]?) -> Data? {
+    let bitmapInfo = type.conforms(to: .jpeg)
+        ? CGImageAlphaInfo.noneSkipLast.rawValue
+        : CGImageAlphaInfo.premultipliedLast.rawValue
+    guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo) else {
+        return nil
+    }
+    context.setFillColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    guard let cgImage = context.makeImage() else { return nil }
+    let output = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil) else {
+        return nil
+    }
+    CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary?)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return output as Data
+}
+
+private func verifyStrippedImage(_ data: Data, expectedWidth: Int, expectedHeight: Int) {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else {
+        fatalError("Failed to inspect sanitized image output")
+    }
+    precondition(properties[kCGImagePropertyGPSDictionary as String] == nil, "GPS metadata must be stripped")
+    precondition(properties[kCGImagePropertyExifDictionary as String] == nil, "EXIF metadata must be stripped")
+    precondition(properties[kCGImagePropertyTIFFDictionary as String] == nil, "TIFF metadata must be stripped")
+    precondition(properties[kCGImagePropertyIPTCDictionary as String] == nil, "IPTC metadata must be stripped")
+    precondition(properties[kCGImagePropertyMakerAppleDictionary as String] == nil, "MakerApple metadata must be stripped")
+    let orientation = (properties[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue
+    precondition(orientation == nil || orientation == 1, "Orientation should be baked into pixels, got \(String(describing: orientation))")
+    let width = (properties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue
+    let height = (properties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue
+    precondition(width == expectedWidth && height == expectedHeight, "Expected oriented dimensions \(expectedWidth)x\(expectedHeight), got \(String(describing: width))x\(String(describing: height))")
+}
+
 @main struct StoreCheck {
     @MainActor static func main() async throws {
         let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=")!
         let attachment = try await ImageAttachment.read(png)
-        precondition(attachment.data == png && attachment.mimeType == "image/png")
+        precondition(attachment.mimeType == "image/png")
+        verifyStrippedImage(attachment.data, expectedWidth: 1, expectedHeight: 1)
         precondition(ImageAttachment.plainText("[x=0.1 y=0.2 w=0.3 h=0.4] 关于调课的通知") == "关于调课的通知")
-        print("PASS: original PNG is preserved byte-for-byte and OCR coordinates stay out of display text")
+
+        let sensitiveMetadata: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyGPSDictionary: [
+                kCGImagePropertyGPSLatitude: 39.9042,
+                kCGImagePropertyGPSLatitudeRef: "N",
+                kCGImagePropertyGPSLongitude: 116.4074,
+                kCGImagePropertyGPSLongitudeRef: "E"
+            ],
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifDateTimeOriginal: "2026:09:01 08:30:00",
+                kCGImagePropertyExifUserComment: "Sensitive EXIF comment"
+            ],
+            kCGImagePropertyTIFFDictionary: [
+                kCGImagePropertyTIFFMake: "Apple",
+                kCGImagePropertyTIFFModel: "iPhone 17 Pro"
+            ],
+            kCGImagePropertyIPTCDictionary: [
+                kCGImagePropertyIPTCCaptionAbstract: "Private caption"
+            ]
+        ]
+        let jpegWithMetadata = makeTestImage(width: 40, height: 20, type: .jpeg, properties: sensitiveMetadata)!
+        let jpegInputProps = CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithData(jpegWithMetadata as CFData, nil)!, 0, nil) as? [String: Any]
+        precondition(jpegInputProps?[kCGImagePropertyGPSDictionary as String] != nil && jpegInputProps?[kCGImagePropertyExifDictionary as String] != nil, "Test JPEG must contain GPS and EXIF metadata before stripping")
+        let jpegAttachment = try await ImageAttachment.read(jpegWithMetadata)
+        precondition(jpegAttachment.mimeType == "image/jpeg")
+        verifyStrippedImage(jpegAttachment.data, expectedWidth: 20, expectedHeight: 40)
+
+        let heicWithMetadata = makeTestImage(width: 40, height: 20, type: .heic, properties: sensitiveMetadata)!
+        let heicInputProps = CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithData(heicWithMetadata as CFData, nil)!, 0, nil) as? [String: Any]
+        precondition(heicInputProps?[kCGImagePropertyGPSDictionary as String] != nil && heicInputProps?[kCGImagePropertyExifDictionary as String] != nil, "Test HEIC must contain GPS and EXIF metadata before stripping")
+        let heicAttachment = try await ImageAttachment.read(heicWithMetadata)
+        precondition(heicAttachment.mimeType == "image/png")
+        verifyStrippedImage(heicAttachment.data, expectedWidth: 20, expectedHeight: 40)
+
+        let pngWithMetadata = makeTestImage(width: 32, height: 16, type: .png, properties: [
+            kCGImagePropertyGPSDictionary: [
+                kCGImagePropertyGPSLatitude: 31.2304,
+                kCGImagePropertyGPSLatitudeRef: "N"
+            ],
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifUserComment: "Sensitive PNG EXIF"
+            ]
+        ])!
+        let strippedPNGAttachment = try await ImageAttachment.read(pngWithMetadata)
+        precondition(strippedPNGAttachment.mimeType == "image/png")
+        verifyStrippedImage(strippedPNGAttachment.data, expectedWidth: 32, expectedHeight: 16)
+        print("PASS: JPEG, HEIC, and PNG attachments strip GPS/EXIF/TIFF/IPTC metadata while preserving oriented pixel dimensions and OCR coordinates stay out of display text")
+
         let width = 1200, height = 900
-        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        context.setFillColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1)
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        let largeOutput = NSMutableData()
-        let destination = CGImageDestinationCreateWithData(largeOutput, UTType.png.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(destination, context.makeImage()!, nil)
-        precondition(CGImageDestinationFinalize(destination))
-        let largePNG = largeOutput as Data
-        let originalCopy = Data(largePNG)
+        let largePNG = makeTestImage(width: width, height: height, type: .png, properties: nil)!
         let largeAttachment = try await ImageAttachment.read(largePNG)
-        precondition(largeAttachment.data == originalCopy)
+        precondition(largeAttachment.mimeType == "image/png")
+        verifyStrippedImage(largeAttachment.data, expectedWidth: width, expectedHeight: height)
+        let attachmentCopy = Data(largeAttachment.data)
         let loader = ImageThumbnailLoader(totalCostLimit: 4 * 1024 * 1024, countLimit: 8)
         let targetPixels = ImageThumbnailLoader.maxPixelSize(forHeight: 160, displayScale: 2)
         precondition(targetPixels == 320)
@@ -44,7 +123,7 @@ private final class AtomicCounter: @unchecked Sendable {
         precondition(firstThumb != nil)
         precondition(max(firstThumb!.width, firstThumb!.height) <= targetPixels)
         precondition(firstThumb!.width < width && firstThumb!.height < height)
-        precondition(largeAttachment.data == originalCopy)
+        precondition(largeAttachment.data == attachmentCopy)
         let cachedThumb = loader.cachedThumbnail(for: largeAttachment.data, maxPixelSize: targetPixels)
         precondition(cachedThumb != nil && cachedThumb === firstThumb)
         let secondThumb = await loader.thumbnail(for: largeAttachment.data, maxPixelSize: targetPixels)

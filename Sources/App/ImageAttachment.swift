@@ -7,27 +7,84 @@ import UniformTypeIdentifiers
 import YIClassCore
 
 enum ImageAttachment {
+    private static let maxBytes = 20_000_000
+
     static func read(_ data: Data) async throws -> ChatImage {
         try await Task.detached(priority: .userInitiated) {
-            guard data.count <= 20_000_000, let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let identifier = CGImageSourceGetType(source) else { throw AppFailure("无法读取图片，请选择 20 MB 以下的图片。") }
-            let type = UTType(identifier as String)
-            let formats: [(UTType, String)] = [(.jpeg, "image/jpeg"), (.png, "image/png"), (.gif, "image/gif"), (.webP, "image/webp")]
-            if let mime = formats.first(where: { type?.conforms(to: $0.0) == true })?.1 {
-                return ChatImage(data: data, mimeType: mime)
+            guard data.count <= maxBytes,
+                  let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  let identifier = CGImageSourceGetType(source) else {
+                throw AppFailure("无法读取图片，请选择 20 MB 以下的图片。")
             }
-            // Convert unsupported formats such as HEIC to PNG at the same pixel resolution.
-            let output = NSMutableData()
-            guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-                  let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
+            let type = UTType(identifier as String)
+            guard let image = decodeOrientedImage(from: source) else {
                 throw AppFailure("图片格式无法转换，请使用 JPEG 或 PNG。")
             }
-            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
-            CGImageDestinationAddImage(destination, image, properties)
-            guard CGImageDestinationFinalize(destination), output.length <= 20_000_000 else { throw AppFailure("转换后的图片超过 20 MB，请使用 JPEG 或 PNG。") }
-            return ChatImage(data: output as Data, mimeType: "image/png")
+            // Re-encode every image without EXIF, GPS, TIFF, IPTC, or camera maker metadata
+            // while keeping full pixel resolution and baked-in visual orientation.
+            if type?.conforms(to: .jpeg) == true {
+                var producedOutput = false
+                for quality in [CGFloat(0.92), CGFloat(0.85)] {
+                    if let encoded = encodeStripped(image, as: .jpeg, quality: quality) {
+                        producedOutput = true
+                        if encoded.count <= maxBytes {
+                            return ChatImage(data: encoded, mimeType: "image/jpeg")
+                        }
+                    }
+                }
+                throw AppFailure(producedOutput ? "转换后的图片超过 20 MB，请使用 JPEG 或 PNG。" : "图片格式无法转换，请使用 JPEG 或 PNG。")
+            }
+            guard let encoded = encodeStripped(image, as: .png) else {
+                throw AppFailure("图片格式无法转换，请使用 JPEG 或 PNG。")
+            }
+            guard encoded.count <= maxBytes else {
+                throw AppFailure("转换后的图片超过 20 MB，请使用 JPEG 或 PNG。")
+            }
+            return ChatImage(data: encoded, mimeType: "image/png")
         }.value
     }
+
+    private static func decodeOrientedImage(from source: CGImageSource) -> CGImage? {
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
+        let tiff = properties?[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+        let orientation = (properties?[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value
+            ?? (tiff?[kCGImagePropertyTIFFOrientation as String] as? NSNumber)?.uint32Value
+            ?? 1
+        guard orientation != 1 else {
+            return image
+        }
+        let maxPixelSize = max(image.width, image.height)
+        guard maxPixelSize > 0 else {
+            return image
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) ?? image
+    }
+
+    private static func encodeStripped(_ image: CGImage, as type: UTType, quality: CGFloat? = nil) -> Data? {
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        var properties: [CFString: Any] = [:]
+        if let quality {
+            properties[kCGImageDestinationLossyCompressionQuality] = quality
+        }
+        CGImageDestinationAddImage(destination, image, properties.isEmpty ? nil : properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return output as Data
+    }
+
     static func plainText(_ text: String) -> String {
         text.replacingOccurrences(of: #"(?m)^\[x=[^\]]+\]\s*"#, with: "", options: .regularExpression)
     }
