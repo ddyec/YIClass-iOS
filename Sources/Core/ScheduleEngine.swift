@@ -91,7 +91,7 @@ public enum ScheduleEngine {
         }
         return groups
     }
-    private struct PreparedSchedule {
+    private struct PreparedSchedule: Hashable {
         let weekday: Int
         let periodMask: UInt64
         let weekMask: UInt64
@@ -119,6 +119,10 @@ public enum ScheduleEngine {
             return (bits, overflow)
         }
 
+        var hasOutOfRangeSlot: Bool {
+            !(1...7).contains(weekday) || overflowPeriods != nil || overflowWeeks != nil
+        }
+
         private static func overlaps(_ lhsMask: UInt64, _ lhsOverflow: Set<Int>?,
                                      _ rhsMask: UInt64, _ rhsOverflow: Set<Int>?) -> Bool {
             if (lhsMask & rhsMask) != 0 { return true }
@@ -134,24 +138,138 @@ public enum ScheduleEngine {
     }
 
     public static func conflictCount(courses: [Course]) -> Int {
-        guard courses.count > 1 else { return 0 }
-        let prepared: [[PreparedSchedule]] = courses.map { course in
-            course.schedules.compactMap { schedule in
-                guard !schedule.periods.isEmpty, !schedule.weekPattern.isEmpty else { return nil }
-                return PreparedSchedule(schedule)
+        let courseCount = courses.count
+        guard courseCount > 1 else { return 0 }
+
+        var courseWeekMasks = [UInt64](repeating: 0, count: 7 * 64)
+        var touchedSlots: [Int] = []
+        var slotBuckets: [Int: [Int]] = [:]
+        var overflowByWeekday: [Int: [(courseIndex: Int, schedules: [PreparedSchedule])]] = [:]
+
+        for (courseIndex, course) in courses.enumerated() {
+            guard !course.schedules.isEmpty else { continue }
+            var overflowSetByWeekday: [Int: Set<PreparedSchedule>] = [:]
+
+            for schedule in course.schedules {
+                guard !schedule.periods.isEmpty, !schedule.weekPattern.isEmpty else { continue }
+                let prepared = PreparedSchedule(schedule)
+                if (1...7).contains(prepared.weekday), prepared.periodMask != 0, prepared.weekMask != 0 {
+                    let dayOffset = (prepared.weekday - 1) * 64
+                    var periodBits = prepared.periodMask
+                    while periodBits != 0 {
+                        let periodBit = periodBits.trailingZeroBitCount
+                        periodBits &= periodBits &- 1
+                        let slot = dayOffset + periodBit
+                        if courseWeekMasks[slot] == 0 {
+                            touchedSlots.append(slot)
+                        }
+                        courseWeekMasks[slot] |= prepared.weekMask
+                    }
+                }
+                if prepared.hasOutOfRangeSlot {
+                    overflowSetByWeekday[prepared.weekday, default: []].insert(prepared)
+                }
+            }
+
+            for slot in touchedSlots {
+                var weekBits = courseWeekMasks[slot]
+                courseWeekMasks[slot] = 0
+                let slotPrefix = slot << 6
+                while weekBits != 0 {
+                    let weekBit = weekBits.trailingZeroBitCount
+                    weekBits &= weekBits &- 1
+                    slotBuckets[slotPrefix | weekBit, default: []].append(courseIndex)
+                }
+            }
+            touchedSlots.removeAll(keepingCapacity: true)
+
+            for (weekday, schedules) in overflowSetByWeekday {
+                overflowByWeekday[weekday, default: []].append((courseIndex, Array(schedules)))
             }
         }
-        var count = 0
-        for left in 0..<(prepared.count - 1) {
-            let leftSchedules = prepared[left]
-            guard !leftSchedules.isEmpty else { continue }
-            for right in (left + 1)..<prepared.count {
-                let rightSchedules = prepared[right]
-                guard !rightSchedules.isEmpty else { continue }
-                if leftSchedules.contains(where: { a in
-                    rightSchedules.contains { b in a.conflicts(with: b) }
-                }) { count += 1 }
+
+        let wordCount = (courseCount + 63) >> 6
+        var conflictBits: [UInt64] = []
+        var bucketMask: [UInt64] = []
+
+        func ensureConflictBits() {
+            if conflictBits.isEmpty {
+                conflictBits = [UInt64](repeating: 0, count: courseCount * wordCount)
             }
+        }
+
+        @inline(__always)
+        func markPair(_ left: Int, _ right: Int) {
+            conflictBits[left * wordCount + (right >> 6)] |= UInt64(1) << UInt64(right & 63)
+        }
+
+        @inline(__always)
+        func isMarked(_ left: Int, _ right: Int) -> Bool {
+            guard !conflictBits.isEmpty else { return false }
+            return (conflictBits[left * wordCount + (right >> 6)] & (UInt64(1) << UInt64(right & 63))) != 0
+        }
+
+        for bucket in slotBuckets.values where bucket.count > 1 {
+            ensureConflictBits()
+            if bucket.count == 2 {
+                markPair(bucket[0], bucket[1])
+            } else if bucket.count <= 16 {
+                for leftPos in 0..<(bucket.count - 1) {
+                    let left = bucket[leftPos]
+                    let rowBase = left * wordCount
+                    for rightPos in (leftPos + 1)..<bucket.count {
+                        let right = bucket[rightPos]
+                        conflictBits[rowBase + (right >> 6)] |= UInt64(1) << UInt64(right & 63)
+                    }
+                }
+            } else {
+                if bucketMask.isEmpty {
+                    bucketMask = [UInt64](repeating: 0, count: wordCount)
+                } else {
+                    for w in 0..<wordCount { bucketMask[w] = 0 }
+                }
+                for courseIndex in bucket {
+                    bucketMask[courseIndex >> 6] |= UInt64(1) << UInt64(courseIndex & 63)
+                }
+                for courseIndex in bucket {
+                    let rowBase = courseIndex * wordCount
+                    let startWord = courseIndex >> 6
+                    let bit = courseIndex & 63
+                    if bit < 63 {
+                        let upperMask = ~UInt64(0) << UInt64(bit + 1)
+                        conflictBits[rowBase + startWord] |= bucketMask[startWord] & upperMask
+                    }
+                    if startWord + 1 < wordCount {
+                        for w in (startWord + 1)..<wordCount {
+                            conflictBits[rowBase + w] |= bucketMask[w]
+                        }
+                    }
+                }
+            }
+        }
+
+        for entries in overflowByWeekday.values where entries.count > 1 {
+            for leftPos in 0..<(entries.count - 1) {
+                let leftEntry = entries[leftPos]
+                for rightPos in (leftPos + 1)..<entries.count {
+                    let rightEntry = entries[rightPos]
+                    let left = min(leftEntry.courseIndex, rightEntry.courseIndex)
+                    let right = max(leftEntry.courseIndex, rightEntry.courseIndex)
+                    if isMarked(left, right) { continue }
+                    if leftEntry.schedules.contains(where: { a in
+                        rightEntry.schedules.contains { b in a.conflicts(with: b) }
+                    }) {
+                        ensureConflictBits()
+                        markPair(left, right)
+                    }
+                }
+            }
+        }
+
+        guard !conflictBits.isEmpty else { return 0 }
+        var count = 0
+        for word in conflictBits {
+            count += word.nonzeroBitCount
         }
         return count
     }
