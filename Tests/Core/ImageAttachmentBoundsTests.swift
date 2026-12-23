@@ -1,0 +1,30 @@
+import Foundation
+import Testing
+@testable import YIClassCore
+
+@Test func validImageDimensionsAcceptNormalTallScreenshotsAndHighResPhotos() {
+    #expect(ImageAttachmentBounds.validateDimensions(width: 1, height: 1) == .valid(width: 1, height: 1))
+    #expect(ImageAttachmentBounds.validateDimensions(width: 1290, height: 12_000) == .valid(width: 1290, height: 12_000))
+    #expect(ImageAttachmentBounds.validateDimensions(width: 8064, height: 6048) == .valid(width: 8064, height: 6048))
+    #expect(ImageAttachmentBounds.validateDimensions(width: 8000, height: 8000) == .valid(width: 8000, height: 8000))
+    #expect(ImageAttachmentBounds.validateDimensions(width: 16_384, height: 3906) == .valid(width: 16_384, height: 3906))
+}
+
+@Test func oversizedImageDimensionsAreRejected() {
+    #expect(ImageAttachmentBounds.validateDimensions(width: 16_385, height: 100) == .exceedsLimit)
+    #expect(ImageAttachmentBounds.validateDimensions(width: 100, height: 16_385) == .exceedsLimit)
+    #expect(ImageAttachmentBounds.validateDimensions(width: 20_000, height: nil) == .exceedsLimit)
+    #expect(ImageAttachmentBounds.validateDimensions(width: nil, height: 20_000) == .exceedsLimit)
+    #expect(ImageAttachmentBounds.validateDimensions(width: 10_000, height: 10_000) == .exceedsLimit)
+    #expect(ImageAttachmentBounds.validateDimensions(width: 8001, height: 8000) == .exceedsLimit)
+    #expect(ImageAttachmentBounds.validateDimensions(width: Int.max, height: Int.max) == .exceedsLimit)
+}
+
+@Test func missingOrZeroImageDimensionsReportMissingOrZero() {
+    #expect(ImageAttachmentBounds.validateDimensions(width: nil, height: nil) == .missingOrZero)
+    #expect(ImageAttachmentBounds.validateDimensions(width: 400, height: nil) == .missingOrZero)
+    #expect(ImageAttachmentBounds.validateDimensions(width: nil, height: 300) == .missingOrZero)
+    #expect(ImageAttachmentBounds.validateDimensions(width: 0, height: 300) == .missingOrZero)
+    #expect(ImageAttachmentBounds.validateDimensions(width: 400, height: 0) == .missingOrZero)
+    #expect(ImageAttachmentBounds.validateDimensions(width: -10, height: 300) == .missingOrZero)
+}
