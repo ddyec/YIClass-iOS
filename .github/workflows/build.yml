@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: '26.0'
@@ -34,7 +34,7 @@ jobs:
       - name: Archive and package iPhone IPA
         run: bash scripts/package-build.sh device
       - name: Upload iPhone build
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: YIClass-iOS26-resign-ipa
           path: |
@@ -46,7 +46,7 @@ jobs:
       - name: Build and package simulator app
         run: bash scripts/package-build.sh simulator
       - name: Upload simulator build
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: YIClass-iOS26-simulator
           path: |
@@ -57,7 +57,7 @@ jobs:
           retention-days: 30
       - name: Upload build logs
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: YIClass-build-logs
           path: dist/*-build.log

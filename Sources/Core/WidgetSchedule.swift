@@ -92,7 +92,14 @@ public enum WidgetSchedule {
         return dates.sorted()
     }
     public static func lessons(data: AppData, from now: Date, days: Int = 14, calendar: Calendar = .current) -> [ScheduledLesson] {
-        lessons(data: data, from: now, days: days, calendar: calendar, blocksForWeek: ScheduleEngine.blocks)
+        guard days > 0, let table = data.timetables.first(where: { $0.id == data.selectedID }),
+              !table.courses.isEmpty else { return [] }
+        let semesterMonday = ScheduleEngine.monday(of: table.startDate, calendar: calendar)
+        let holidayDays = ScheduleEngine.holidayDays(for: table, calendar: calendar)
+        return lessons(data: data, from: now, days: days, calendar: calendar) { table, week, calendar in
+            ScheduleEngine.blocks(table: table, week: week, semesterMonday: semesterMonday,
+                                  holidayDays: holidayDays, calendar: calendar)
+        }
     }
     internal static func lessons(data: AppData, from now: Date, days: Int = 14, calendar: Calendar = .current,
                                  blocksForWeek: (Timetable, Int, Calendar) -> [CourseBlock]) -> [ScheduledLesson] {
