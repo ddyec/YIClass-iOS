@@ -45,6 +45,24 @@ public struct AssistantPlan: Codable, Sendable, Identifiable {
     }
 }
 
+public struct AssistantPlanPreview: Sendable, Identifiable {
+    public var plan: AssistantPlan
+    public var uniqueCourseCount: Int
+    public var conflictCount: Int
+    public var id: String { plan.id }
+
+    public init(plan: AssistantPlan, from table: Timetable, profile: TimeProfile) {
+        self.plan = plan
+        if let courses = try? plan.proposedTable(from: table, profile: profile).courses {
+            self.uniqueCourseCount = Set(courses.map(\.name)).count
+            self.conflictCount = ScheduleEngine.conflictCount(courses: courses)
+        } else {
+            self.uniqueCourseCount = 0
+            self.conflictCount = 0
+        }
+    }
+}
+
 public struct AssistantReply: Codable, Sendable {
     public var message: String
     public var applyDirectly: Bool?

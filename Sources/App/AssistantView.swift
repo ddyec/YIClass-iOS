@@ -31,6 +31,7 @@ struct AssistantView: View {
     @State private var messages: [ChatMessage] = []
     @State private var modelHistory: [ChatMessage] = []
     @State private var reply: AssistantReply?
+    @State private var planPreviews: [AssistantPlanPreview] = []
     @State private var snapshot: PlanSnapshot?
     @State private var selections: [String: String] = [:]
     @State private var busy = false
@@ -66,15 +67,14 @@ struct AssistantView: View {
                         }
                         if let reply {
                             questionChoices(reply)
-                            ForEach(reply.plans) { plan in
+                            ForEach(planPreviews) { preview in
                                 VStack(alignment: .leading, spacing: 10) {
-                                    Text(plan.title).font(.headline)
-                                    Text(plan.explanation).font(.subheadline).foregroundStyle(.secondary)
-                                    let courses = (try? plan.proposedTable(from: snapshot?.table ?? store.table, profile: snapshot?.profile ?? store.profile).courses) ?? []
-                                    Text("\(Set(courses.map(\.name)).count) 门课程 · \(ScheduleEngine.conflictCount(courses: courses)) 组冲突")
+                                    Text(preview.plan.title).font(.headline)
+                                    Text(preview.plan.explanation).font(.subheadline).foregroundStyle(.secondary)
+                                    Text("\(preview.uniqueCourseCount) 门课程 · \(preview.conflictCount) 组冲突")
                                         .font(.caption).foregroundStyle(.secondary)
                                     Button("查看变更并选择") {
-                                        if let snapshot { selectedPlan = PlanSelection(plan: plan, snapshot: snapshot) }
+                                        if let snapshot { selectedPlan = PlanSelection(plan: preview.plan, snapshot: snapshot) }
                                     }.buttonStyle(.glassProminent)
                                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
                                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
@@ -126,7 +126,7 @@ struct AssistantView: View {
             }
             .sheet(item: $selectedPlan) { PlanReviewView(plan: $0.plan, snapshot: $0.snapshot, importing: planningImport) {
                 let imported = planningImport
-                reply = nil; snapshot = nil; selectedPlan = nil
+                reply = nil; planPreviews = []; snapshot = nil; selectedPlan = nil
                 messages.append(ChatMessage(role: "assistant", content: imported ? "课表已导入，可在课表页切换查看。" : "方案已应用。"))
                 persistConversation()
             } }
@@ -297,7 +297,7 @@ struct AssistantView: View {
         let submission = AssistantSubmission(text: text, images: images, importing: planningImport, display: display ?? text)
         retrySubmission = nil
         syncComposer(text: "", dismissKeyboard: true)
-        pendingImages = []; busy = true; reply = nil; selections = [:]
+        pendingImages = []; busy = true; reply = nil; planPreviews = []; selections = [:]
         messages.append(ChatMessage(role: "user", content: submission.display, images: images))
         modelHistory.append(ChatMessage(role: "user", content: text, images: deliveredImages))
         persistConversation()
@@ -318,10 +318,11 @@ struct AssistantView: View {
                     let receipt = try plan.appliedSummary(from: captured.table, profile: captured.profile)
                     try store.apply(plan, snapshot: captured)
                     result.message = receipt
-                    reply = nil; snapshot = nil
+                    reply = nil; planPreviews = []; snapshot = nil
                     messages.append(ChatMessage(role: "assistant", content: "已保存。\n" + receipt))
                 } else {
                     reply = result
+                    planPreviews = result.plans.map { AssistantPlanPreview(plan: $0, from: captured.table, profile: captured.profile) }
                     messages.append(ChatMessage(role: "assistant", content: result.message))
                 }
                 let structured = try JSONEncoder().encode(result)
@@ -350,7 +351,7 @@ struct AssistantView: View {
         }
         busy = false
     }
-    private func invalidatePlans() { cancel(); reply = nil; snapshot = nil; selectedPlan = nil; selections = [:] }
+    private func invalidatePlans() { cancel(); reply = nil; planPreviews = []; snapshot = nil; selectedPlan = nil; selections = [:] }
     private func persistConversation() {
         guard !messages.isEmpty else { return }
         store.perform {
