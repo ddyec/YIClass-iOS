@@ -1,6 +1,6 @@
 import Foundation
 
-public struct PDFGridDocument: Codable, Sendable {
+public struct PDFGridDocument: Codable, Equatable, Sendable {
     public let columns: [String]
     public let otherCourses: String
     public init(columns: [String], otherCourses: String) { self.columns = columns; self.otherCourses = otherCourses }
@@ -49,24 +49,61 @@ public struct PDFGridLayout: Sendable, Equatable {
 }
 
 public enum PDFTimetableImporter {
-    private static func matches(_ pattern: String, _ text: String) -> [NSTextCheckingResult] {
-        (try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]))?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? []
+    private struct CourseKey: Hashable {
+        let name: String
+        let location: String
+        let teacher: String
+    }
+
+    private static let anchorRegex = try! NSRegularExpression(
+        pattern: #"\((\d+)(?:[-~—](\d+))?节\)(第?\d+(?:[-~—]\d+)?周(?:\([单双]\))?)"#,
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let periodMarkerRegex = try! NSRegularExpression(
+        pattern: #"\(\d+(?:[-~—]\d+)?节\)"#,
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let teachingFieldRegex = try! NSRegularExpression(
+        pattern: #"(?:^|/)教学班:([^/]+)"#,
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let locationFieldRegex = try! NSRegularExpression(
+        pattern: #"(?:^|/)场地:([^/]+)"#,
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let teacherFieldRegex = try! NSRegularExpression(
+        pattern: #"(?:^|/)教师:([^/]+)"#,
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let teachingSuffixRegex = try! NSRegularExpression(pattern: #"-\d+.*$"#)
+    private static let otherSeparatorRegex = try! NSRegularExpression(pattern: #"\s*([-/])\s*"#)
+    private static let unscheduledEntryRegex = try! NSRegularExpression(
+        pattern: #"^(.+?)\s+([^\s()]+)\(共\d+周\)/([\d\-]+)周/(.*)$"#,
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let weekNumberRegex = try! NSRegularExpression(
+        pattern: #"\d+"#,
+        options: [.dotMatchesLineSeparators]
+    )
+
+    private static func matches(_ regex: NSRegularExpression, _ text: String) -> [NSTextCheckingResult] {
+        regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
     }
     private static func capture(_ match: NSTextCheckingResult, _ group: Int, _ text: String) -> String {
         guard let range = Range(match.range(at: group), in: text) else { return "" }; return String(text[range])
     }
-    private static func field(_ label: String, in text: String) -> String {
-        guard let match = matches("(?:^|/)" + label + ":([^/]+)", text).first else { return "" }
+    private static func field(_ regex: NSRegularExpression, in text: String) -> String {
+        guard let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return "" }
         return capture(match, 1, text)
     }
     public static func parse(_ document: PDFGridDocument, template: Timetable, profile: TimeProfile) throws -> Timetable {
         guard document.columns.count == 7 else { throw AppFailure("无法确定 PDF 的星期列，请使用 AI 识别。") }
         var courses: [Course] = []
-        let pattern = #"\((\d+)(?:[-~—](\d+))?节\)(第?\d+(?:[-~—]\d+)?周(?:\([单双]\))?)"#
+        var courseIndices: [CourseKey: Int] = [:]
         for (day, raw) in document.columns.enumerated() {
             let text = raw.precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace }
-            let anchors = matches(pattern, text)
-            let allPeriodMarkers = matches(#"\(\d+(?:[-~—]\d+)?节\)"#, text)
+            let anchors = matches(anchorRegex, text)
+            let allPeriodMarkers = matches(periodMarkerRegex, text)
             guard anchors.count == allPeriodMarkers.count else { throw AppFailure("PDF 中有无法识别的周次，请使用 AI 补充核对。") }
             for (index, match) in anchors.enumerated() {
                 let first = Int(capture(match, 1, text)) ?? 0
@@ -77,26 +114,32 @@ public enum PDFTimetableImporter {
                 let start = match.range.location
                 let end = index + 1 < anchors.count ? anchors[index + 1].range.location : (text as NSString).length
                 let content = (text as NSString).substring(with: NSRange(location: start, length: end - start))
-                let teaching = field("教学班", in: content)
-                guard let suffix = teaching.range(of: #"-\d+.*$"#, options: .regularExpression) else {
+                let teaching = field(teachingFieldRegex, in: content)
+                guard let suffixMatch = teachingSuffixRegex.firstMatch(in: teaching, range: NSRange(teaching.startIndex..., in: teaching)),
+                      let suffix = Range(suffixMatch.range, in: teaching) else {
                     throw AppFailure("PDF 课程名称不完整，请使用 AI 识别。")
                 }
                 let name = String(teaching[..<suffix.lowerBound])
-                let location = field("场地", in: content)
-                let teacher = field("教师", in: content).split(separator: ",").map(String.init).sorted().joined(separator: ",")
+                let location = field(locationFieldRegex, in: content)
+                let teacher = field(teacherFieldRegex, in: content).split(separator: ",").map(String.init).sorted().joined(separator: ",")
                 let schedule = CourseSchedule(weekday: day + 1, periods: Array(first...last), weekPattern: weeks)
-                if let i = courses.firstIndex(where: { $0.name == name && $0.location == location && $0.teacher == teacher }) {
+                let key = CourseKey(name: name, location: location, teacher: teacher)
+                if let i = courseIndices[key] {
                     courses[i].schedules.append(schedule)
-                } else { courses.append(Course(name: name, location: location, teacher: teacher, color: Course.suggestedColor(for: name), schedules: [schedule])) }
+                } else {
+                    courseIndices[key] = courses.count
+                    courses.append(Course(name: name, location: location, teacher: teacher, color: Course.suggestedColor(for: name), schedules: [schedule]))
+                }
             }
         }
         guard !courses.isEmpty else { throw AppFailure("未找到可识别的 PDF 课程。") }
-        let other = document.otherCourses.precomposedStringWithCompatibilityMapping
-            .replacingOccurrences(of: #"\s*([-/])\s*"#, with: "$1", options: .regularExpression)
+        let precomposedOther = document.otherCourses.precomposedStringWithCompatibilityMapping
+        let other = otherSeparatorRegex
+            .stringByReplacingMatches(in: precomposedOther, range: NSRange(precomposedOther.startIndex..., in: precomposedOther), withTemplate: "$1")
             .replacingOccurrences(of: "\n", with: " ")
         let entries = other.split(separator: ";").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         for entry in entries {
-            guard let match = matches(#"^(.+?)\s+([^\s()]+)\(共\d+周\)/([\d\-]+)周/(.*)$"#, entry).first else {
+            guard let match = unscheduledEntryRegex.firstMatch(in: entry, range: NSRange(entry.startIndex..., in: entry)) else {
                 throw AppFailure("PDF 的未排课课程无法完整读取，请使用 AI 核对，避免漏课。")
             }
             courses.append(Course(name: capture(match, 1, entry).trimmingCharacters(in: .whitespaces), location: capture(match, 4, entry).trimmingCharacters(in: .whitespaces),
@@ -109,7 +152,7 @@ public enum PDFTimetableImporter {
         return result
     }
     public static func parseWeeks(_ text: String, totalWeeks: Int) throws -> [Int] {
-        let numbers = matches(#"\d+"#, text).compactMap { Int(capture($0, 0, text)) }
+        let numbers = matches(weekNumberRegex, text).compactMap { Int(capture($0, 0, text)) }
         guard let first = numbers.first, let last = numbers.last, first >= 1, last >= first, last <= totalWeeks else {
             throw AppFailure("课表周次超出当前学期，请核对学期总周数。")
         }
