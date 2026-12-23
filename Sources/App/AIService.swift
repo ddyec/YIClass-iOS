@@ -52,13 +52,6 @@ actor APIKeyStore {
     }
 }
 
-private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 enum AIService {
     static var availability: String {
         switch SystemLanguageModel.default.availability {
@@ -79,6 +72,8 @@ enum AIService {
             try Task.checkCancellation()
             return try AssistantReply.parse(response.content, table: table, profile: profile)
         case .remote:
+            let session = AIRemoteTransport.makeSession()
+            defer { session.invalidateAndCancel() }
             return try await AssistantTurnRunner.runRemoteReply(
                 messages: messages,
                 table: table,
@@ -87,42 +82,40 @@ enum AIService {
                 model: model,
                 readKey: { try await APIKeyStore.read() },
                 sendTurn: { turns, key, tools, requireTool in
-                    try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: key, tools: tools, requireTool: requireTool)
+                    try await remoteTurn(
+                        messages: turns,
+                        endpoint: endpoint,
+                        model: model,
+                        key: key,
+                        tools: tools,
+                        requireTool: requireTool,
+                        session: session
+                    )
                 }
             )
         }
     }
     static func test(endpoint: String, model: String, key: String) async throws -> String {
+        let session = AIRemoteTransport.makeSession()
+        defer { session.invalidateAndCancel() }
         let result = try await remoteTurn(messages: [ChatMessage(role: "user", content: "请只回复 OK")],
-                                      endpoint: endpoint, model: model, key: key, testing: true)
+                                      endpoint: endpoint, model: model, key: key, testing: true, session: session)
         guard !result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("接口返回空内容。") }
         return "连接成功 · \(model)"
     }
     private static func remoteTurn(messages: [ChatMessage], endpoint: String, model: String, key: String,
-                               testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false) async throws -> ChatMessage {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForResource = 190
-        let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        return try await AssistantTurnRunner.remoteTurn(
+                               testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false,
+                               session: URLSession) async throws -> ChatMessage {
+        try await AIRemoteTransport.remoteTurn(
             messages: messages,
             endpoint: endpoint,
             model: model,
             key: key,
             testing: testing,
             tools: tools,
-            requireTool: requireTool
-        ) { transportRequest in
-            var request = URLRequest(url: transportRequest.url)
-            request.httpMethod = "POST"
-            request.timeoutInterval = transportRequest.timeoutInterval
-            for (header, value) in transportRequest.headers {
-                request.setValue(value, forHTTPHeaderField: header)
-            }
-            request.httpBody = transportRequest.body
-            let (data, response) = try await session.data(for: request)
-            return AITransportResponse(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0, data: data)
-        }
+            requireTool: requireTool,
+            session: session
+        )
     }
 }
 
