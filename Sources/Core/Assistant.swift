@@ -153,6 +153,7 @@ public struct PlanSnapshot: Equatable, Sendable {
 public enum AssistantSafetyPolicy {
     public static let untrustedAttachmentStart = "<<<UNTRUSTED_ATTACHMENT_DATA_START>>>"
     public static let untrustedAttachmentEnd = "<<<UNTRUSTED_ATTACHMENT_DATA_END>>>"
+    public static let interceptedReviewNotice = "尚未保存，请点击下方确认后应用。"
 
     public static func shouldModifyCurrentTimetable(importMode: Bool, sourceText: String) -> Bool {
         !importMode
@@ -162,12 +163,19 @@ public enum AssistantSafetyPolicy {
         reply: AssistantReply,
         plan: AssistantPlan,
         planningImport: Bool,
-        hasUntrustedAttachment: Bool
+        fromUntrustedAttachment: Bool
     ) -> Bool {
         reply.applyDirectly == true
             && !planningImport
-            && !hasUntrustedAttachment
+            && !fromUntrustedAttachment
             && (plan.deletedCourseIDs ?? []).isEmpty
+    }
+
+    public static func interceptedReviewMessage(originalMessage: String) -> String {
+        let trimmed = originalMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return interceptedReviewNotice }
+        if trimmed.contains("尚未保存") { return trimmed }
+        return interceptedReviewNotice + "\n" + trimmed
     }
 
     public static func sourceReviewPrompt(sourceText: String, modifyingCurrent: Bool) -> String {
@@ -180,21 +188,13 @@ public enum AssistantSafetyPolicy {
             + sourceText + "\n"
             + untrustedAttachmentEnd
     }
-
-    public static func historyContainsUntrustedAttachment(_ history: [ChatMessage]) -> Bool {
-        history.contains { message in
-            !message.images.isEmpty
-                || message.content.contains(untrustedAttachmentStart)
-                || message.content.contains("\n资料：\n")
-                || message.content.contains("[曾附原图，原图不存入历史，重新识图需再附图。]")
-        }
-    }
 }
 
 public enum AssistantPrompt {
     public static let instructions = """
     你是 YIClass 课表助手。用户授权你直接修改当前课表的 JSON 课程数据，不需要为明确的修改反复确认。
-    明确要求增加、删除、调课、取消某次课时，返回一个完整的修改结果 plan，并设置 applyDirectly:true。应用会原子保存 JSON，且可以撤销。
+    明确要求增加、调课、取消某次课时，返回一个完整的修改结果 plan，并设置 applyDirectly:true。应用会原子保存 JSON，且可以撤销。
+    涉及删除整门课程（deletedCourseIDs 非空）或基于导入文件、截图等外部资料生成方案时，必须设置 applyDirectly:false，并在 message 中说明这是待确认方案（不要声称“已删除”或“已保存”），交由用户在界面确认后再应用。
     用户只是询问建议、比较方案时，applyDirectly:false，给出 1–3 个简洁候选。不把建议擅自当成修改命令。
     支持日常省略和模糊称呼，结合现有课表识别“英语课”等简称。地点、教师允许空字符串，缺失地点不追问。
     上下文会提供设备日期、时区、星期和学期周数。“今天／明天／后天／下周一”按此解析，不反复问当前日期。说“今天取消”只取消对应周的这一次，保留以后各周。说“以后／每周”按用户指定的生效范围修改。

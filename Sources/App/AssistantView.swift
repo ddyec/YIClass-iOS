@@ -12,12 +12,12 @@ struct AssistantView: View {
     @State private var pendingImages: [ChatImage] = []
     @State private var sourceChangesCurrent = true
     @State private var planningImport = false
-    @State private var hasUntrustedAttachment = false
-    @State private var previousUntrustedAttachment = false
     @State private var pendingSubmission: AssistantSubmission?
     @State private var retrySubmission: AssistantSubmission?
     @State private var historyShowing = false
     @State private var conversationID = UUID()
+    @State private var lastSavedSnapshot: ConversationSnapshotKey?
+    @State private var inFlightSnapshot: ConversationSnapshotKey?
     @State private var sourceGrid: PDFGridDocument?
     @State private var directImport: ImportPreview?
     @State private var pendingImport: ImportPreview?
@@ -66,7 +66,7 @@ struct AssistantView: View {
                                             in: RoundedRectangle(cornerRadius: 18))
                         }
                         if let pendingReply {
-                            questionChoices(pendingReply.reply)
+                            questionChoices(pendingReply)
                             ForEach(pendingReply.previews) { preview in
                                 VStack(alignment: .leading, spacing: 10) {
                                     Text(preview.plan.title).font(.headline)
@@ -258,8 +258,9 @@ struct AssistantView: View {
             }
         }
     }
-    private func questionChoices(_ reply: AssistantReply) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private func questionChoices(_ pending: PendingAssistantReply) -> some View {
+        let reply = pending.reply
+        return VStack(alignment: .leading, spacing: 14) {
             ForEach(reply.questions) { question in
                 Text(question.title).font(.headline)
                 ForEach(question.options, id: \.self) { option in
@@ -275,7 +276,7 @@ struct AssistantView: View {
             if !reply.questions.isEmpty {
                 Button("按所选继续生成") {
                     let answer = reply.questions.map { "\($0.title)：\(selections[$0.title] ?? "")" }.joined(separator: "\n")
-                    send(answer)
+                    send(answer, fromUntrustedAttachment: pending.fromUntrustedAttachment)
                 }.buttonStyle(.glassProminent)
                     .disabled(busy || reply.questions.contains { selections[$0.title] == nil })
             }
@@ -295,12 +296,8 @@ struct AssistantView: View {
         guard deliveredImages.reduce(0, { $0 + $1.data.count }) <= 25_000_000 else { localError = "图片过大，请减少图片后重试。"; return }
         if let importing, importing != planningImport {
             planningImport = importing; importTable = nil; modelHistory = []
-            hasUntrustedAttachment = false
         }
         let submissionHasUntrustedAttachment = fromUntrustedAttachment || !images.isEmpty
-        previousUntrustedAttachment = hasUntrustedAttachment
-        if submissionHasUntrustedAttachment { hasUntrustedAttachment = true }
-        let untrustedContext = hasUntrustedAttachment
         let submission = AssistantSubmission(text: text, images: images, importing: planningImport, display: display ?? text, fromUntrustedAttachment: submissionHasUntrustedAttachment)
         retrySubmission = nil
         syncComposer(text: "", dismissKeyboard: true)
@@ -321,7 +318,7 @@ struct AssistantView: View {
                 try captured.check(current: planningImport ? (importTable ?? store.table) : store.table, profile: store.profile)
                 // Keep the full structured answer in model history, but display human-readable text only.
                 if let preview = result.planPreviews.first,
-                   AssistantSafetyPolicy.canAutoApply(reply: result, plan: preview.plan, planningImport: planningImport, hasUntrustedAttachment: untrustedContext) {
+                   AssistantSafetyPolicy.canAutoApply(reply: result, plan: preview.plan, planningImport: planningImport, fromUntrustedAttachment: submissionHasUntrustedAttachment) {
                     let receipt = AssistantDateEdits.summary(before: captured.table, after: preview.proposedTable, moves: preview.plan.dateMoves ?? [])
                     var recorded = result
                     recorded.message = receipt
@@ -332,9 +329,12 @@ struct AssistantView: View {
                     modelHistory.append(ChatMessage(role: "assistant", content: String(decoding: structured, as: UTF8.self)))
                 } else {
                     var reviewReply = result
-                    if reviewReply.applyDirectly == true { reviewReply.applyDirectly = false }
+                    if reviewReply.applyDirectly == true {
+                        reviewReply.applyDirectly = false
+                        reviewReply.message = AssistantSafetyPolicy.interceptedReviewMessage(originalMessage: result.message)
+                    }
                     let structured = try JSONEncoder().encode(reviewReply)
-                    pendingReply = PendingAssistantReply(reply: reviewReply, snapshot: captured)
+                    pendingReply = PendingAssistantReply(reply: reviewReply, snapshot: captured, fromUntrustedAttachment: submissionHasUntrustedAttachment)
                     messages.append(ChatMessage(role: "assistant", content: reviewReply.message))
                     modelHistory.append(ChatMessage(role: "assistant", content: String(decoding: structured, as: UTF8.self)))
                 }
@@ -343,7 +343,6 @@ struct AssistantView: View {
                 if token == requestID {
                     localError = error.localizedDescription
                     retrySubmission = submission
-                    hasUntrustedAttachment = previousUntrustedAttachment
                     syncComposer(text: submission.display); pendingImages = images
                     modelHistory = Array(history.dropLast())
                     if messages.last?.role == "user" { messages.removeLast() }
@@ -356,7 +355,6 @@ struct AssistantView: View {
         requestID = UUID(); requestTask?.cancel(); requestTask = nil
         if busy, modelHistory.last?.role == "user" {
             let canceled = modelHistory.removeLast()
-            hasUntrustedAttachment = previousUntrustedAttachment
             if messages.last?.role == "user" {
                 syncComposer(text: messages.removeLast().content)
                 pendingImages = canceled.images
@@ -367,24 +365,57 @@ struct AssistantView: View {
     private func invalidatePlans() { cancel(); pendingReply = nil; selectedPlan = nil; selections = [:] }
     private func persistConversation() {
         guard !messages.isEmpty else { return }
-        store.perform {
-            try store.saveConversation(id: conversationID, messages: messages, modelHistory: modelHistory, importing: planningImport, importTable: importTable)
+        let snapshotKey = ConversationSnapshotKey(
+            id: conversationID,
+            messages: messages,
+            modelHistory: modelHistory,
+            importing: planningImport,
+            importTable: importTable
+        )
+        guard snapshotKey != lastSavedSnapshot && snapshotKey != inFlightSnapshot else { return }
+        inFlightSnapshot = snapshotKey
+        do {
+            let saveTask = try store.saveConversation(
+                id: conversationID,
+                messages: messages,
+                modelHistory: modelHistory,
+                importing: planningImport,
+                importTable: importTable
+            )
+            Task {
+                let succeeded = await saveTask.value
+                if inFlightSnapshot == snapshotKey {
+                    inFlightSnapshot = nil
+                }
+                if succeeded && conversationID == snapshotKey.id {
+                    lastSavedSnapshot = snapshotKey
+                }
+            }
+        } catch {
+            if inFlightSnapshot == snapshotKey {
+                inFlightSnapshot = nil
+            }
+            store.error = error.localizedDescription
         }
     }
     private func openConversation(_ conversation: ConversationRecord) {
         persistConversation(); invalidatePlans()
         conversationID = conversation.id; messages = conversation.messages; modelHistory = conversation.modelHistory
         planningImport = conversation.importing; importTable = conversation.importTable
-        hasUntrustedAttachment = AssistantSafetyPolicy.historyContainsUntrustedAttachment(conversation.modelHistory)
-        previousUntrustedAttachment = hasUntrustedAttachment
+        inFlightSnapshot = nil
+        lastSavedSnapshot = ConversationSnapshotKey(
+            id: conversation.id,
+            messages: conversation.messages,
+            modelHistory: conversation.modelHistory,
+            importing: conversation.importing,
+            importTable: conversation.importTable
+        )
         syncComposer(text: "", dismissKeyboard: true); pendingImages = []; retrySubmission = nil; historyShowing = false
     }
     private func reset() {
         persistConversation(); invalidatePlans(); messages = []; modelHistory = []; syncComposer(text: "", dismissKeyboard: true); importTable = nil
         cancelImport(); photo = nil
-        conversationID = UUID(); planningImport = importMode; sourceChangesCurrent = !importMode
-        hasUntrustedAttachment = false; previousUntrustedAttachment = false
-        pendingImages = []; retrySubmission = nil
+        conversationID = UUID(); lastSavedSnapshot = nil; inFlightSnapshot = nil; planningImport = importMode; sourceChangesCurrent = !importMode; pendingImages = []; retrySubmission = nil
         sourceImages = []; sourceText = ""; sourceGrid = nil
     }
     private var sourceReviewView: some View {
@@ -538,6 +569,7 @@ private struct AssistantSubmission {
 private struct PendingAssistantReply {
     let reply: AssistantReply
     let snapshot: PlanSnapshot
+    let fromUntrustedAttachment: Bool
     var previews: [AssistantPlanPreview] { reply.planPreviews }
 }
 

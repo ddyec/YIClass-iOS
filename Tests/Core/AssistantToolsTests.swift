@@ -261,9 +261,9 @@ private func gridTable() throws -> Timetable {
     )
     let additivePlan = try #require(additiveReply.plans.first)
 
-    #expect(AssistantSafetyPolicy.canAutoApply(reply: additiveReply, plan: additivePlan, planningImport: false, hasUntrustedAttachment: false))
-    #expect(!AssistantSafetyPolicy.canAutoApply(reply: additiveReply, plan: additivePlan, planningImport: false, hasUntrustedAttachment: true))
-    #expect(!AssistantSafetyPolicy.canAutoApply(reply: additiveReply, plan: additivePlan, planningImport: true, hasUntrustedAttachment: false))
+    #expect(AssistantSafetyPolicy.canAutoApply(reply: additiveReply, plan: additivePlan, planningImport: false, fromUntrustedAttachment: false))
+    #expect(!AssistantSafetyPolicy.canAutoApply(reply: additiveReply, plan: additivePlan, planningImport: false, fromUntrustedAttachment: true))
+    #expect(!AssistantSafetyPolicy.canAutoApply(reply: additiveReply, plan: additivePlan, planningImport: true, fromUntrustedAttachment: false))
 
     let deletionJSON: [String: Any] = [
         "message": "已删除课程",
@@ -282,8 +282,8 @@ private func gridTable() throws -> Timetable {
     )
     let deletionPlan = try #require(deletionReply.plans.first)
 
-    #expect(!AssistantSafetyPolicy.canAutoApply(reply: deletionReply, plan: deletionPlan, planningImport: false, hasUntrustedAttachment: false))
-    #expect(!AssistantSafetyPolicy.canAutoApply(reply: deletionReply, plan: deletionPlan, planningImport: false, hasUntrustedAttachment: true))
+    #expect(!AssistantSafetyPolicy.canAutoApply(reply: deletionReply, plan: deletionPlan, planningImport: false, fromUntrustedAttachment: false))
+    #expect(!AssistantSafetyPolicy.canAutoApply(reply: deletionReply, plan: deletionPlan, planningImport: false, fromUntrustedAttachment: true))
 
     let reviewOnlyJSON: [String: Any] = [
         "message": "请确认方案",
@@ -302,31 +302,21 @@ private func gridTable() throws -> Timetable {
         profile: .standard
     )
     let reviewOnlyPlan = try #require(reviewOnlyReply.plans.first)
-    #expect(!AssistantSafetyPolicy.canAutoApply(reply: reviewOnlyReply, plan: reviewOnlyPlan, planningImport: false, hasUntrustedAttachment: false))
+    #expect(!AssistantSafetyPolicy.canAutoApply(reply: reviewOnlyReply, plan: reviewOnlyPlan, planningImport: false, fromUntrustedAttachment: false))
 }
 
-@Test func historyDetectsUntrustedAttachmentContext() {
-    let cleanHistory = [
-        ChatMessage(role: "user", content: "帮我周三下午加一节自习"),
-        ChatMessage(role: "assistant", content: #"{"message":"已添加","applyDirectly":true,"questions":[],"plans":[]}"#)
-    ]
-    #expect(!AssistantSafetyPolicy.historyContainsUntrustedAttachment(cleanHistory))
+@Test func interceptedReviewMessageAndPromptInstructionsAlign() {
+    let rewritten = AssistantSafetyPolicy.interceptedReviewMessage(originalMessage: "已删除高等数学")
+    #expect(rewritten.hasPrefix(AssistantSafetyPolicy.interceptedReviewNotice))
+    #expect(rewritten.contains("尚未保存，请点击下方确认后应用"))
+    #expect(rewritten.contains("已删除高等数学"))
 
-    let delimitedHistory = [
-        ChatMessage(role: "user", content: AssistantSafetyPolicy.sourceReviewPrompt(sourceText: "调课通知", modifyingCurrent: true)),
-        ChatMessage(role: "user", content: "按方案一继续")
-    ]
-    #expect(AssistantSafetyPolicy.historyContainsUntrustedAttachment(delimitedHistory))
+    let alreadyNoticed = AssistantSafetyPolicy.interceptedReviewMessage(originalMessage: "尚未保存，请确认删除高等数学。")
+    #expect(alreadyNoticed == "尚未保存，请确认删除高等数学。")
+    #expect(AssistantSafetyPolicy.interceptedReviewMessage(originalMessage: "   ") == AssistantSafetyPolicy.interceptedReviewNotice)
 
-    let imageHistory = [
-        ChatMessage(role: "user", content: "看这张图", images: [ChatImage(data: Data([1, 2, 3]), mimeType: "image/png")])
-    ]
-    #expect(AssistantSafetyPolicy.historyContainsUntrustedAttachment(imageHistory))
-
-    let archivedImageHistory = [
-        ChatMessage(role: "user", content: "请识别\n[曾附原图，原图不存入历史，重新识图需再附图。]")
-    ]
-    #expect(AssistantSafetyPolicy.historyContainsUntrustedAttachment(archivedImageHistory))
+    #expect(AssistantPrompt.instructions.contains("deletedCourseIDs 非空"))
+    #expect(AssistantPrompt.instructions.contains("applyDirectly:false"))
 }
 
 @Test func assistantPlanPreviewMatchesDirectEvaluationAndPropagatesErrors() throws {
