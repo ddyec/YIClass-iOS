@@ -456,7 +456,7 @@ struct AssistantView: View {
                 }
                 if sourceText.count > ImportSource.maxTextCharacters {
                     Text(
-                        !sourceChangesCurrent && sourceGrid != nil && sourceText == sourceGrid?.source
+                        !modifyingCurrent && sourceGrid != nil && sourceText == sourceGrid?.source
                             ? "内容超过 18,000 字，超出 AI 识别上限；可直接预览结构化课表，或分批交给 AI。"
                             : "内容超过 18,000 字，请分批导入，避免漏课。"
                     ).font(.footnote).foregroundStyle(.orange)
