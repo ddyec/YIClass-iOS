@@ -679,7 +679,11 @@ struct AISettingsView: View {
     @State private var model = ""
     @State private var apiKey = ""
     @State private var availability = ""
+    @State private var loadingKey = true
+    @State private var keyLoadFailed = false
+    @State private var saving = false
     @State private var testing = false
+    @State private var isPresented = true
     @State private var testResult: String?
     @State private var testTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
@@ -701,6 +705,10 @@ struct AISettingsView: View {
                     TextField("Chat Completions HTTPS 地址", text: $endpoint).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     TextField("模型名称", text: $model).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("API Key", text: $apiKey).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    if keyLoadFailed && apiKey.isEmpty {
+                        Text("未能读取已保存的 API Key；留空保存将保留原密钥，输入新密钥则会覆盖。")
+                            .font(.footnote).foregroundStyle(.orange)
+                    }
                     Button {
                         testing = true; testResult = nil
                         let capturedEndpoint = endpoint, capturedModel = model, capturedKey = apiKey
@@ -711,9 +719,9 @@ struct AISettingsView: View {
                         }
                     } label: {
                         HStack { Text(testing ? "测试中…" : "测试 API"); if testing { ProgressView() } }
-                    }.disabled(testing || endpoint.isEmpty || model.isEmpty || apiKey.isEmpty)
+                    }.disabled(testing || loadingKey || saving || endpoint.isEmpty || model.isEmpty || apiKey.isEmpty)
                     if let testResult { Text(testResult).font(.footnote).textSelection(.enabled) }
-                }.disabled(testing)
+                }.disabled(testing || loadingKey || saving)
                 Section { Text("密钥存于本机钥匙串。对话与当前课表会发送至所选服务；测试仅发送连接检查。")
                     .font(.footnote).foregroundStyle(.secondary) }
             }
@@ -721,21 +729,58 @@ struct AISettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        do {
-                            try APIKeyStore.save(apiKey)
-                            savedMode = mode.rawValue; savedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                            savedModel = model.trimmingCharacters(in: .whitespacesAndNewlines); dismiss()
-                        } catch { store.error = error.localizedDescription }
-                    }.disabled(testing)
+                        guard !loadingKey, !saving else { return }
+                        saving = true
+                        let capturedKey = apiKey
+                        let shouldSaveKey = !keyLoadFailed || !capturedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        let capturedMode = mode.rawValue
+                        let capturedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let capturedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task {
+                            do {
+                                if shouldSaveKey {
+                                    try await APIKeyStore.save(capturedKey)
+                                    keyLoadFailed = false
+                                }
+                                savedMode = capturedMode
+                                savedEndpoint = capturedEndpoint
+                                savedModel = capturedModel
+                                saving = false
+                                if isPresented { dismiss() }
+                            } catch {
+                                saving = false
+                                store.error = error.localizedDescription
+                            }
+                        }
+                    }.disabled(testing || loadingKey || saving)
                 }
             }.onAppear {
+                isPresented = true
                 mode = AssistantMode(rawValue: savedMode) ?? .onDevice; endpoint = savedEndpoint
                 model = URL(string: savedEndpoint).map { AIChatRequest.resolvedModel(savedModel, endpoint: $0) } ?? savedModel
                 if mode == .onDevice { availability = AIService.availability }
-                do { apiKey = try APIKeyStore.read() } catch { store.error = error.localizedDescription }
+            }.task {
+                loadingKey = true
+                keyLoadFailed = false
+                do {
+                    let loaded = try await APIKeyStore.read()
+                    guard !Task.isCancelled else { return }
+                    apiKey = loaded
+                    loadingKey = false
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    keyLoadFailed = true
+                    loadingKey = false
+                    store.error = error.localizedDescription
+                }
             }.onChange(of: mode) { _, value in
                 testTask?.cancel(); testResult = nil
                 if value == .onDevice { availability = AIService.availability }
-            }.onDisappear { testTask?.cancel() }
+            }.onDisappear {
+                isPresented = false
+                testTask?.cancel()
+            }
     }
 }
