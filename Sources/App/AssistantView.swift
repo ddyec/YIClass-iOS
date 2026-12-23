@@ -12,6 +12,8 @@ struct AssistantView: View {
     @State private var pendingImages: [ChatImage] = []
     @State private var sourceChangesCurrent = true
     @State private var planningImport = false
+    @State private var hasUntrustedAttachment = false
+    @State private var previousUntrustedAttachment = false
     @State private var pendingSubmission: AssistantSubmission?
     @State private var retrySubmission: AssistantSubmission?
     @State private var historyShowing = false
@@ -110,7 +112,7 @@ struct AssistantView: View {
                         pendingImages: pendingImages,
                         photo: $photo,
                         draftSync: composerSync,
-                        onSend: { send($0, images: pendingImages) },
+                        onSend: { send($0, images: pendingImages, fromUntrustedAttachment: !pendingImages.isEmpty) },
                         onImportFile: { importing = true },
                         onRemovePendingImages: { pendingImages = [] }
                     )
@@ -137,7 +139,7 @@ struct AssistantView: View {
                 if let pendingImport { directImport = pendingImport; self.pendingImport = nil }
                 if let submission = pendingSubmission {
                     pendingSubmission = nil
-                    send(submission.text, images: submission.images, importing: submission.importing, display: submission.display)
+                    send(submission.text, images: submission.images, importing: submission.importing, display: submission.display, fromUntrustedAttachment: submission.fromUntrustedAttachment)
                 }
             }) { sourceReviewView }
             .sheet(isPresented: Binding(get: { directImport != nil }, set: { if !$0 { directImport = nil } })) {
@@ -147,7 +149,7 @@ struct AssistantView: View {
                 if let submission = retrySubmission {
                     Button("重试") {
                         localError = nil
-                        send(submission.text, images: submission.images, importing: submission.importing, display: submission.display)
+                        send(submission.text, images: submission.images, importing: submission.importing, display: submission.display, fromUntrustedAttachment: submission.fromUntrustedAttachment)
                     }
                 }
                 Button("关闭", role: .cancel) { localError = nil }
@@ -157,8 +159,10 @@ struct AssistantView: View {
                 if let url = URL(string: endpoint) { model = AIChatRequest.resolvedModel(model, endpoint: url) }
                 #if DEBUG
                 if importMode, let encoded = ProcessInfo.processInfo.environment["YICLASS_UI_PDF"], let bytes = Data(base64Encoded: encoded) {
-                    do { let payload = try await ImportSource.read(bytes, type: .pdf); sourceText = payload.text; sourceGrid = payload.grid; sourceReview = true }
+                    do { let payload = try await ImportSource.read(bytes, type: .pdf); review(payload) }
                     catch { localError = error.localizedDescription }
+                } else if importMode, let text = ProcessInfo.processInfo.environment["YICLASS_UI_IMPORT_TEXT"] {
+                    review(ImportPayload(text: text))
                 }
                 #endif
             }
@@ -234,7 +238,7 @@ struct AssistantView: View {
     }
     private func review(_ payload: ImportPayload) {
         sourceText = payload.text; sourceGrid = payload.grid; sourceImages = payload.images
-        sourceChangesCurrent = !importMode || (payload.text.contains("通知") && (payload.text.contains("调整") || payload.text.contains("调课")))
+        sourceChangesCurrent = AssistantSafetyPolicy.shouldModifyCurrentTimetable(importMode: importMode, sourceText: payload.text)
         sourceReview = true
     }
     private var intro: some View {
@@ -282,19 +286,24 @@ struct AssistantView: View {
     private func syncComposer(text: String? = nil, dismissKeyboard: Bool = false) {
         composerSync = ComposerDraftSync(text: text, dismissKeyboard: dismissKeyboard)
     }
-    private func send(_ text: String, images: [ChatImage] = [], importing: Bool? = nil, display: String? = nil) {
+    private func send(_ text: String, images: [ChatImage] = [], importing: Bool? = nil, display: String? = nil, fromUntrustedAttachment: Bool = false) {
         guard !busy else { return }
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 20_000 else { store.error = "请输入 1–20,000 字的说明。"; return }
         guard modelHistory.reduce(0, { $0 + $1.content.count }) + text.count <= 80_000 else {
             store.error = "这段对话过长，请开始新对话，并简要说明需求。"; return
         }
-        if let importing, importing != planningImport {
-            planningImport = importing; importTable = nil; modelHistory = []
-        }
         let deliveredImages = mode == .remote ? images : []
         guard deliveredImages.reduce(0, { $0 + $1.data.count }) <= 25_000_000 else { localError = "图片过大，请减少图片后重试。"; return }
-        let submission = AssistantSubmission(text: text, images: images, importing: planningImport, display: display ?? text)
+        if let importing, importing != planningImport {
+            planningImport = importing; importTable = nil; modelHistory = []
+            hasUntrustedAttachment = false
+        }
+        let submissionHasUntrustedAttachment = fromUntrustedAttachment || !images.isEmpty
+        previousUntrustedAttachment = hasUntrustedAttachment
+        if submissionHasUntrustedAttachment { hasUntrustedAttachment = true }
+        let untrustedContext = hasUntrustedAttachment
+        let submission = AssistantSubmission(text: text, images: images, importing: planningImport, display: display ?? text, fromUntrustedAttachment: submissionHasUntrustedAttachment)
         retrySubmission = nil
         syncComposer(text: "", dismissKeyboard: true)
         pendingImages = []; busy = true; reply = nil; selections = [:]
@@ -314,13 +323,15 @@ struct AssistantView: View {
                 guard token == requestID else { return }
                 try captured.check(current: planningImport ? (importTable ?? store.table) : store.table, profile: store.profile)
                 // Keep the full structured answer in model history, but display human-readable text only.
-                if result.applyDirectly == true && !planningImport, let plan = result.plans.first {
+                if let plan = result.plans.first,
+                   AssistantSafetyPolicy.canAutoApply(reply: result, plan: plan, planningImport: planningImport, hasUntrustedAttachment: untrustedContext) {
                     let receipt = try plan.appliedSummary(from: captured.table, profile: captured.profile)
                     try store.apply(plan, snapshot: captured)
                     result.message = receipt
                     reply = nil; snapshot = nil
                     messages.append(ChatMessage(role: "assistant", content: "已保存。\n" + receipt))
                 } else {
+                    if result.applyDirectly == true { result.applyDirectly = false }
                     reply = result
                     messages.append(ChatMessage(role: "assistant", content: result.message))
                 }
@@ -331,6 +342,7 @@ struct AssistantView: View {
                 if token == requestID {
                     localError = error.localizedDescription
                     retrySubmission = submission
+                    hasUntrustedAttachment = previousUntrustedAttachment
                     syncComposer(text: submission.display); pendingImages = images
                     modelHistory = Array(history.dropLast())
                     if messages.last?.role == "user" { messages.removeLast() }
@@ -343,6 +355,7 @@ struct AssistantView: View {
         requestID = UUID(); requestTask?.cancel(); requestTask = nil
         if busy, modelHistory.last?.role == "user" {
             let canceled = modelHistory.removeLast()
+            hasUntrustedAttachment = previousUntrustedAttachment
             if messages.last?.role == "user" {
                 syncComposer(text: messages.removeLast().content)
                 pendingImages = canceled.images
@@ -361,25 +374,32 @@ struct AssistantView: View {
         persistConversation(); invalidatePlans()
         conversationID = conversation.id; messages = conversation.messages; modelHistory = conversation.modelHistory
         planningImport = conversation.importing; importTable = conversation.importTable
+        hasUntrustedAttachment = AssistantSafetyPolicy.historyContainsUntrustedAttachment(conversation.modelHistory)
+        previousUntrustedAttachment = hasUntrustedAttachment
         syncComposer(text: "", dismissKeyboard: true); pendingImages = []; retrySubmission = nil; historyShowing = false
     }
     private func reset() {
         persistConversation(); invalidatePlans(); messages = []; modelHistory = []; syncComposer(text: "", dismissKeyboard: true); importTable = nil
         cancelImport(); photo = nil
-        conversationID = UUID(); planningImport = importMode; pendingImages = []; retrySubmission = nil
+        conversationID = UUID(); planningImport = importMode; sourceChangesCurrent = !importMode
+        hasUntrustedAttachment = false; previousUntrustedAttachment = false
+        pendingImages = []; retrySubmission = nil
         sourceImages = []; sourceText = ""; sourceGrid = nil
     }
     private var sourceReviewView: some View {
-        NavigationStack {
+        let modifyingCurrent = !importMode && sourceChangesCurrent
+        return NavigationStack {
             Form {
-                Picker("用途", selection: $sourceChangesCurrent) {
-                    Text("修改当前课表").tag(true)
-                    Text("导入新课表").tag(false)
-                }.pickerStyle(.segmented)
+                if !importMode {
+                    Picker("用途", selection: $sourceChangesCurrent) {
+                        Text("修改当前课表").tag(true)
+                        Text("导入新课表").tag(false)
+                    }.pickerStyle(.segmented)
+                }
                 if let image = sourceImages.first {
                     Section("原图") { AttachmentThumbnailView(image: image, maxHeight: 220).frame(maxWidth: .infinity) }
                 }
-                if !sourceChangesCurrent, let sourceGrid, sourceText == sourceGrid.source {
+                if !modifyingCurrent, let sourceGrid, sourceText == sourceGrid.source {
                     Section {
                         Button("直接预览结构化课表") {
                             do {
@@ -405,13 +425,11 @@ struct AssistantView: View {
                     }
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { sourceFocused = false; sourceReview = false } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(sourceChangesCurrent ? "调整课表" : "识别并生成") {
-                            let purpose = sourceChangesCurrent
-                                ? "请按附件中的通知或课程资料修改当前课表。明确的调课直接返回可应用的完整结果，保留其他日期课程。只有无法确定的关键目标才给选项询问。"
-                                : "请将附件中的完整课表整理成新课表的导入方案。"
-                            let instruction = purpose + "优先阅读原图，文字仅作辅助；不要遗漏课程、教师、地点和周次。缺少地点可留空，不要修改统一课节时间。\n资料：\n" + sourceText
-                            pendingSubmission = AssistantSubmission(text: instruction, images: sourceImages, importing: !sourceChangesCurrent,
-                                display: sourceChangesCurrent ? "请按这份资料调整当前课表。" : "请识别这份资料，导入为新课表。")
+                        Button(modifyingCurrent ? "调整课表" : "识别并生成") {
+                            let instruction = AssistantSafetyPolicy.sourceReviewPrompt(sourceText: sourceText, modifyingCurrent: modifyingCurrent)
+                            pendingSubmission = AssistantSubmission(text: instruction, images: sourceImages, importing: !modifyingCurrent,
+                                display: modifyingCurrent ? "请按这份资料调整当前课表。" : "请识别这份资料，导入为新课表。",
+                                fromUntrustedAttachment: true)
                             sourceFocused = false; sourceReview = false
                         }.disabled((sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sourceImages.isEmpty) || sourceText.count > 18_000)
                     }
@@ -513,6 +531,7 @@ private struct AssistantSubmission {
     let images: [ChatImage]
     let importing: Bool
     let display: String
+    let fromUntrustedAttachment: Bool
 }
 
 private struct PlanSelection: Identifiable {
