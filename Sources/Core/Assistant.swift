@@ -47,19 +47,22 @@ public struct AssistantPlan: Codable, Sendable, Identifiable {
 
 public struct AssistantPlanPreview: Sendable, Identifiable {
     public var plan: AssistantPlan
+    public var proposedTable: Timetable
     public var uniqueCourseCount: Int
     public var conflictCount: Int
     public var id: String { plan.id }
 
-    public init(plan: AssistantPlan, from table: Timetable, profile: TimeProfile) {
+    public init(plan: AssistantPlan, proposedTable: Timetable) {
         self.plan = plan
-        if let courses = try? plan.proposedTable(from: table, profile: profile).courses {
-            self.uniqueCourseCount = Set(courses.map(\.name)).count
-            self.conflictCount = ScheduleEngine.conflictCount(courses: courses)
-        } else {
-            self.uniqueCourseCount = 0
-            self.conflictCount = 0
-        }
+        self.proposedTable = proposedTable
+        let courses = proposedTable.courses
+        self.uniqueCourseCount = Set(courses.map(\.name)).count
+        self.conflictCount = ScheduleEngine.conflictCount(courses: courses)
+    }
+
+    public init(plan: AssistantPlan, from table: Timetable, profile: TimeProfile) throws {
+        let proposed = try plan.proposedTable(from: table, profile: profile)
+        self.init(plan: plan, proposedTable: proposed)
     }
 }
 
@@ -68,6 +71,7 @@ public struct AssistantReply: Codable, Sendable {
     public var applyDirectly: Bool?
     public var questions: [Clarification]
     public var plans: [AssistantPlan]
+    public var planPreviews: [AssistantPlanPreview] = []
     private enum CodingKeys: String, CodingKey { case message, applyDirectly, questions, plans }
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -75,6 +79,7 @@ public struct AssistantReply: Codable, Sendable {
         applyDirectly = try container.decodeIfPresent(Bool.self, forKey: .applyDirectly)
         questions = try container.decodeIfPresent([Clarification].self, forKey: .questions) ?? []
         plans = try container.decodeIfPresent([AssistantPlan].self, forKey: .plans) ?? []
+        planPreviews = []
     }
     public static func parse(_ text: String, table: Timetable, profile: TimeProfile) throws -> AssistantReply {
         var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -110,10 +115,14 @@ public struct AssistantReply: Codable, Sendable {
             guard !question.title.isEmpty, (2...4).contains(question.options.count),
                   Set(question.options).count == question.options.count else { throw AppFailure("助手选项格式不正确。") }
         }
+        var previews: [AssistantPlanPreview] = []
+        previews.reserveCapacity(reply.plans.count)
         for plan in reply.plans {
             guard !plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("助手方案缺少名称。") }
-            _ = try plan.proposedTable(from: table, profile: profile)
+            let proposed = try plan.proposedTable(from: table, profile: profile)
+            previews.append(AssistantPlanPreview(plan: plan, proposedTable: proposed))
         }
+        reply.planPreviews = previews
         return reply
     }
 }
