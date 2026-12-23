@@ -623,9 +623,12 @@ struct AISettingsView: View {
     @State private var model = ""
     @State private var apiKey = ""
     @State private var availability = ""
+    @State private var loadingKey = true
+    @State private var saving = false
     @State private var testing = false
     @State private var testResult: String?
     @State private var testTask: Task<Void, Never>?
+    @State private var saveTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         Form {
@@ -655,9 +658,9 @@ struct AISettingsView: View {
                         }
                     } label: {
                         HStack { Text(testing ? "测试中…" : "测试 API"); if testing { ProgressView() } }
-                    }.disabled(testing || endpoint.isEmpty || model.isEmpty || apiKey.isEmpty)
+                    }.disabled(testing || loadingKey || saving || endpoint.isEmpty || model.isEmpty || apiKey.isEmpty)
                     if let testResult { Text(testResult).font(.footnote).textSelection(.enabled) }
-                }.disabled(testing)
+                }.disabled(testing || loadingKey || saving)
                 Section { Text("密钥存于本机钥匙串。对话与当前课表会发送至所选服务；测试仅发送连接检查。")
                     .font(.footnote).foregroundStyle(.secondary) }
             }
@@ -665,21 +668,56 @@ struct AISettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        do {
-                            try APIKeyStore.save(apiKey)
-                            savedMode = mode.rawValue; savedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                            savedModel = model.trimmingCharacters(in: .whitespacesAndNewlines); dismiss()
-                        } catch { store.error = error.localizedDescription }
-                    }.disabled(testing)
+                        guard !loadingKey, !saving else { return }
+                        saving = true
+                        let capturedKey = apiKey
+                        let capturedMode = mode.rawValue
+                        let capturedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let capturedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                        saveTask = Task {
+                            do {
+                                try await APIKeyStore.save(capturedKey)
+                                guard !Task.isCancelled else {
+                                    saving = false
+                                    return
+                                }
+                                savedMode = capturedMode
+                                savedEndpoint = capturedEndpoint
+                                savedModel = capturedModel
+                                saving = false
+                                dismiss()
+                            } catch is CancellationError {
+                                saving = false
+                            } catch {
+                                saving = false
+                                if !Task.isCancelled { store.error = error.localizedDescription }
+                            }
+                        }
+                    }.disabled(testing || loadingKey || saving)
                 }
             }.onAppear {
                 mode = AssistantMode(rawValue: savedMode) ?? .onDevice; endpoint = savedEndpoint
                 model = URL(string: savedEndpoint).map { AIChatRequest.resolvedModel(savedModel, endpoint: $0) } ?? savedModel
                 if mode == .onDevice { availability = AIService.availability }
-                do { apiKey = try APIKeyStore.read() } catch { store.error = error.localizedDescription }
+            }.task {
+                loadingKey = true
+                defer { loadingKey = false }
+                do {
+                    let loaded = try await APIKeyStore.read()
+                    guard !Task.isCancelled else { return }
+                    apiKey = loaded
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    store.error = error.localizedDescription
+                }
             }.onChange(of: mode) { _, value in
                 testTask?.cancel(); testResult = nil
                 if value == .onDevice { availability = AIService.availability }
-            }.onDisappear { testTask?.cancel() }
+            }.onDisappear {
+                testTask?.cancel()
+                saveTask?.cancel()
+            }
     }
 }
