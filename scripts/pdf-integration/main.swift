@@ -1,3 +1,5 @@
+import CoreGraphics
+import CoreText
 import Foundation
 import PDFKit
 import YIClassCore
@@ -57,4 +59,78 @@ let manifest: [String: Any] = ["scheduledCourseNames": Set(scheduled.map(\.name)
                                "crossPage": true, "oddEven": true, "customTimesPreserved": true, "existingTablePreserved": true]
 let json = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted,.sortedKeys])
 print(String(decoding: json, as: UTF8.self))
+
+// Verify strict-weak-ordering line clustering in PDFGridReader.sortColumn
+do {
+    var jittered: [PDFGridReader.PositionedGlyph] = [
+        .init(midY: 25.2, minX: 30, text: ":"),
+        .init(midY: 11.8, minX: 20, text: "-"),
+        .init(midY: 10.0, minX: 10, text: "1"),
+        .init(midY: 24.0, minX: 10, text: "场"),
+        .init(midY: 10.5, minX: 30, text: "2"),
+        .init(midY: 24.6, minX: 20, text: "地"),
+        .init(midY: 11.2, minX: 40, text: "周"),
+        .init(midY: 25.9, minX: 40, text: "A"),
+        .init(midY: 25.5, minX: 50, text: "_"),
+        .init(midY: 24.2, minX: 60, text: "5"),
+        .init(midY: 25.8, minX: 70, text: "."),
+        .init(midY: 24.4, minX: 80, text: "1")
+    ]
+    PDFGridReader.sortColumn(&jittered)
+    precondition(jittered.map(\.text).joined() == "1-2周场地:A_5.1", "Unexpected jittered sort order: \(jittered.map(\.text).joined())")
+
+    var ramp = (0..<120).map { i in
+        PDFGridReader.PositionedGlyph(midY: CGFloat(i) * 0.5, minX: CGFloat(120 - i), text: "\(i)")
+    }
+    PDFGridReader.sortColumn(&ramp)
+    precondition(ramp.count == 120)
+}
+
+// Verify unrotated multi-punctuation PDF extraction and parsing (rotation == 0, larger font size)
+do {
+    let pdfData = NSMutableData()
+    var mediaBox = CGRect(x: 0, y: 0, width: 1600, height: 600)
+    guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
+          let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+        fatalError("Failed to create synthetic PDF context")
+    }
+    context.beginPDFPage(nil)
+    let headerFont = CTFontCreateWithName("PingFangSC-Regular" as CFString, 16, nil)
+    let bodyFont = CTFontCreateWithName("PingFangSC-Regular" as CFString, 14, nil)
+    func drawText(_ text: String, at point: CGPoint, font: CTFont) {
+        let attrs = [kCTFontAttributeName: font] as CFDictionary
+        guard let attrString = CFAttributedStringCreate(nil, text as CFString, attrs) else {
+            fatalError("Failed to create attributed string")
+        }
+        let line = CTLineCreateWithAttributedString(attrString)
+        context.textPosition = point
+        CTLineDraw(line, context)
+    }
+    let weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+    for (index, label) in weekdays.enumerated() {
+        drawText(label, at: CGPoint(x: 120 + index * 210, y: 540), font: headerFont)
+    }
+    drawText("高等数学(1-2节)", at: CGPoint(x: 50, y: 490), font: bodyFont)
+    drawText("1-16周/场地:A_5.1", at: CGPoint(x: 50, y: 468), font: bodyFont)
+    drawText("/教师:教师B,教师A", at: CGPoint(x: 50, y: 446), font: bodyFont)
+    drawText("/教学班:高等数学-0001", at: CGPoint(x: 50, y: 424), font: bodyFont)
+    context.endPDFPage()
+    context.closePDF()
+
+    guard let syntheticPDF = PDFDocument(data: pdfData as Data),
+          let syntheticGrid = PDFGridReader.read(syntheticPDF) else {
+        fatalError("Failed to read unrotated synthetic PDF")
+    }
+    let syntheticTable = try PDFTimetableImporter.parse(syntheticGrid, template: Timetable(), profile: .standard)
+    precondition(syntheticTable.courses.count == 1, "Expected 1 synthetic course, got \(syntheticTable.courses.count)")
+    let course = syntheticTable.courses[0]
+    precondition(course.name == "高等数学", "Unexpected course name: \(course.name)")
+    precondition(course.location == "A_5.1", "Unexpected location: \(course.location)")
+    precondition(course.teacher == "教师A,教师B", "Unexpected teacher: \(course.teacher)")
+    precondition(course.schedules.count == 1)
+    precondition(course.schedules[0].weekday == 1)
+    precondition(course.schedules[0].periods == [1, 2])
+    precondition(course.schedules[0].weekPattern == Array(1...16))
+}
+
 print("PASS: PDFKit extraction → column reconstruction → complete import preview → application → export/reload")
