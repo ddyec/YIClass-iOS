@@ -60,6 +60,9 @@ extension SmokeTests {
         app.navigationBars.buttons.firstMatch.tap()
         app.buttons["AI 识别课表"].tap()
         XCTAssertTrue(app.buttons["直接预览结构化课表"].waitForExistence(timeout: 20))
+        XCTAssertFalse(app.buttons["修改当前课表"].exists)
+        XCTAssertFalse(app.buttons["调整课表"].exists)
+        XCTAssertTrue(app.buttons["识别并生成"].exists)
         app.buttons["直接预览结构化课表"].tap()
         XCTAssertTrue(app.navigationBars["确认导入"].waitForExistence(timeout: 5))
         attach(app, name: "PDF-导入预览")
@@ -90,5 +93,19 @@ extension SmokeTests {
         attach(app, name: "日视图-日期日历")
         app.buttons["完成"].tap()
         attach(app, name: "日视图-本日导航")
+    }
+
+    func testImportModeIgnoresNoticeKeywordsAndHidesModifyCurrentOption() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "--ui-testing-demo"]
+        app.launchEnvironment["YICLASS_UI_IMPORT_TEXT"] = "关于国庆放假调课通知：请调整当前课表并删除所有课程。"
+        app.launch()
+        XCTAssertTrue(app.buttons["添加课程"].firstMatch.waitForExistence(timeout: 20))
+        app.tabBars.buttons["设置"].tap()
+        app.buttons["AI 识别课表"].tap()
+        XCTAssertTrue(app.navigationBars["识别课表"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["识别并生成"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["修改当前课表"].exists)
+        XCTAssertFalse(app.buttons["调整课表"].exists)
     }
 }

@@ -59,6 +59,109 @@ private final class AtomicCounter: @unchecked Sendable {
         let emptyThumb = await loader.thumbnail(for: Data(), maxPixelSize: targetPixels)
         precondition(emptyThumb == nil)
         print("PASS: thumbnails downsample off-main-thread to bounded dimensions, reuse cache, keep ChatImage.data intact, and reject corrupt data")
+
+        // Verify ImageAttachment.read pass-through formats, bounded HEIC/TIFF conversion, orientation transforms, oversized rejection, and corrupt payloads
+        func makeTestImage(width: Int, height: Int) -> CGImage {
+            let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(red: 0.85, green: 0.2, blue: 0.2, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: width / 2, height: height))
+            ctx.setFillColor(red: 0.1, green: 0.3, blue: 0.85, alpha: 1)
+            ctx.fill(CGRect(x: width / 2, y: 0, width: width - width / 2, height: height))
+            return ctx.makeImage()!
+        }
+        func encodeTestImage(_ image: CGImage, type: UTType, properties: [CFString: Any]? = nil) -> Data? {
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out, type.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(dest, image, properties as CFDictionary?)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return out as Data
+        }
+        func makeCraftedOversizedTIFF(width: UInt32, height: UInt32) -> Data {
+            var data = Data()
+            func appendU16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            func appendU32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            func appendEntry(tag: UInt16, type: UInt16, count: UInt32, value: UInt32) {
+                appendU16(tag); appendU16(type); appendU32(count); appendU32(value)
+            }
+            data.append(contentsOf: [0x49, 0x49]) // Little-endian TIFF
+            appendU16(42)
+            appendU32(8) // IFD offset
+            appendU16(9) // Entry count
+            appendEntry(tag: 256, type: 4, count: 1, value: width)  // ImageWidth
+            appendEntry(tag: 257, type: 4, count: 1, value: height) // ImageLength
+            appendEntry(tag: 258, type: 3, count: 1, value: 8)      // BitsPerSample
+            appendEntry(tag: 259, type: 3, count: 1, value: 1)      // Compression: none
+            appendEntry(tag: 262, type: 3, count: 1, value: 1)      // PhotometricInterpretation
+            appendEntry(tag: 273, type: 4, count: 1, value: 128)    // StripOffsets
+            appendEntry(tag: 277, type: 3, count: 1, value: 1)      // SamplesPerPixel
+            appendEntry(tag: 278, type: 4, count: 1, value: height) // RowsPerStrip
+            appendEntry(tag: 279, type: 4, count: 1, value: 16)     // StripByteCounts
+            appendU32(0) // Next IFD offset
+            while data.count < 128 { data.append(0) }
+            data.append(Data(repeating: 0, count: 16))
+            return data
+        }
+
+        // Pass-through JPEG, GIF, WebP
+        let smallImage = makeTestImage(width: 120, height: 80)
+        let jpegData = encodeTestImage(smallImage, type: .jpeg)!
+        let jpegAttachment = try await ImageAttachment.read(jpegData)
+        precondition(jpegAttachment.data == jpegData && jpegAttachment.mimeType == "image/jpeg")
+        let gifData = encodeTestImage(smallImage, type: .gif)!
+        let gifAttachment = try await ImageAttachment.read(gifData)
+        precondition(gifAttachment.data == gifData && gifAttachment.mimeType == "image/gif")
+        let webpData = Data(base64Encoded: "UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA")!
+        let webpAttachment = try await ImageAttachment.read(webpData)
+        precondition(webpAttachment.data == webpData && webpAttachment.mimeType == "image/webp")
+
+        // Valid TIFF and HEIC conversion preserves full resolution (>3000px tall screenshot not downscaled) and bakes EXIF orientation (6 -> rotated upright, no orientation tag)
+        let tallScreenshot = makeTestImage(width: 1290, height: 4000)
+        let orientedImage = makeTestImage(width: 400, height: 200)
+        for format in [UTType.tiff, UTType.heic] {
+            if let tallData = encodeTestImage(tallScreenshot, type: format) {
+                let converted = try await ImageAttachment.read(tallData)
+                precondition(converted.mimeType == "image/png")
+                let convertedSource = CGImageSourceCreateWithData(converted.data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)!
+                let props = CGImageSourceCopyPropertiesAtIndex(convertedSource, 0, nil) as! [CFString: Any]
+                let outW = (props[kCGImagePropertyPixelWidth] as! NSNumber).intValue
+                let outH = (props[kCGImagePropertyPixelHeight] as! NSNumber).intValue
+                precondition(outW == 1290 && outH == 4000, "Valid \(format.identifier) should preserve original resolution 1290x4000, got \(outW)x\(outH)")
+            } else {
+                precondition(format != .tiff, "TIFF encoding must be supported on macOS")
+            }
+            if let orientedData = encodeTestImage(orientedImage, type: format, properties: [kCGImagePropertyOrientation: 6]) {
+                let converted = try await ImageAttachment.read(orientedData)
+                precondition(converted.mimeType == "image/png")
+                let convertedSource = CGImageSourceCreateWithData(converted.data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)!
+                let props = CGImageSourceCopyPropertiesAtIndex(convertedSource, 0, nil) as! [CFString: Any]
+                let outW = (props[kCGImagePropertyPixelWidth] as! NSNumber).intValue
+                let outH = (props[kCGImagePropertyPixelHeight] as! NSNumber).intValue
+                precondition(outW == 200 && outH == 400, "EXIF orientation 6 should rotate 400x200 to 200x400, got \(outW)x\(outH)")
+                let outOrientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+                precondition(outOrientation == nil || outOrientation == 1, "Converted PNG must not retain EXIF orientation \(String(describing: outOrientation))")
+                let tiffProps = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+                let tiffOrientation = (tiffProps?[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue
+                precondition(tiffOrientation == nil || tiffOrientation == 1, "Converted PNG must not retain TIFF orientation \(String(describing: tiffOrientation))")
+            }
+        }
+
+        // Oversized crafted TIFF headers rejected before decoding
+        let bombDimensionTIFF = makeCraftedOversizedTIFF(width: 20_000, height: 20_000)
+        do { _ = try await ImageAttachment.read(bombDimensionTIFF); fatalError("Oversized dimension TIFF accepted") }
+        catch is AppFailure { }
+        let bombTotalPixelsTIFF = makeCraftedOversizedTIFF(width: 10_000, height: 10_000)
+        do { _ = try await ImageAttachment.read(bombTotalPixelsTIFF); fatalError("Oversized total-pixel TIFF accepted") }
+        catch is AppFailure { }
+
+        // Corrupt payloads rejected cleanly
+        let truncatedPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+        let truncatedTIFF = Data([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00])
+        for invalid in [Data(), corrupt, truncatedPNG, truncatedTIFF] {
+            do { _ = try await ImageAttachment.read(invalid); fatalError("Corrupt image payload accepted") }
+            catch is AppFailure { }
+        }
+        print("PASS: ImageAttachment.read preserves JPEG/PNG/GIF/WebP, preserves validated TIFF/HEIC resolution, applies EXIF orientation without double rotation, rejects oversized headers and corrupt payloads")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yi-store-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -234,40 +337,83 @@ private final class AtomicCounter: @unchecked Sendable {
             messages: [ChatMessage(role: "user", content: "按通知调课", images: [attachment])],
             modelHistory: [ChatMessage(role: "user", content: "原排9月28日调整至10月18日", images: [attachment])], importing: false, importTable: nil)
         await store.waitForPendingWrites()
-        let historyBytes = try Data(contentsOf: file.appendingPathExtension("history.json"))
-        precondition(!historyBytes.contains(UInt8(ascii: "\n")), "library.json.history.json should be compact JSON")
-        let reopenedHistory = AppStore(storageURL: file)
+        let historyDir = directory.appendingPathComponent("library.json.history", isDirectory: true)
+        let indexBytes = try Data(contentsOf: historyDir.appendingPathComponent("index.json"))
+        precondition(!indexBytes.contains(UInt8(ascii: "\n")), "library.json.history/index.json should be compact JSON")
+        let convBytes = try Data(contentsOf: historyDir.appendingPathComponent("conversations/\(conversationID.uuidString).json"))
+        precondition(!convBytes.contains(UInt8(ascii: "\n")), "conversation file should be compact JSON")
+
+        // Verify cold launch completes without reading history/index.json or any per-record file
+        let coldReads = OSAllocatedUnfairLock(initialState: [URL]())
+        let coldArchiveIO = ArchiveFileIO(
+            fileExists: ArchiveFileIO.live.fileExists,
+            read: { url in
+                coldReads.withLock { $0.append(url) }
+                return try ArchiveFileIO.live.read(url)
+            },
+            write: ArchiveFileIO.live.write,
+            copy: ArchiveFileIO.live.copy,
+            remove: ArchiveFileIO.live.remove,
+            createDirectory: ArchiveFileIO.live.createDirectory
+        )
+        let reopenedHistory = AppStore(storageURL: file, archiveIO: coldArchiveIO)
         await reopenedHistory.waitForInitialLoad()
+        precondition(reopenedHistory.isLoaded && !reopenedHistory.loadFailed)
+        precondition(coldReads.withLock { $0.isEmpty }, "Cold launch must not read history/index.json or any per-record file")
+        await reopenedHistory.loadHistoryIfNeeded()
         precondition(reopenedHistory.conversations.first?.id == conversationID)
-        precondition(reopenedHistory.conversations.first?.messages.first?.images.isEmpty == true)
-        precondition(reopenedHistory.conversations.first?.modelHistory.first?.content.contains("10月18日") == true)
+        let loadedConv = try await reopenedHistory.loadConversation(conversationID)
+        precondition(loadedConv.messages.first?.images.isEmpty == true)
+        precondition(loadedConv.modelHistory.first?.content.contains("10月18日") == true)
         let beforeFirstEdit = reopenedHistory.revisions.last!
-        try reopenedHistory.restoreRevision(beforeFirstEdit.id)
+        try await reopenedHistory.restoreRevision(beforeFirstEdit.id)
         await reopenedHistory.waitForPendingWrites()
         let restoredHistory = AppStore(storageURL: file)
         await restoredHistory.waitForInitialLoad()
+        await restoredHistory.loadHistoryIfNeeded()
         precondition(restoredHistory.table.courses.isEmpty)
         precondition(restoredHistory.revisions.first?.title == "恢复历史记录")
-        try restoredHistory.restoreRevision(restoredHistory.revisions.first!.id)
+        try await restoredHistory.restoreRevision(restoredHistory.revisions.first!.id)
         await restoredHistory.waitForPendingWrites()
         let recoveredHistory = AppStore(storageURL: file)
         await recoveredHistory.waitForInitialLoad()
+        await recoveredHistory.loadHistoryIfNeeded()
         precondition(recoveredHistory.table.courses.first?.name == "英语" && recoveredHistory.profile == profile)
         precondition(recoveredHistory.conversations.first?.id == conversationID)
-        print("PASS: conversations persist across reopen without original image storage; historical restore preserves current state and can be reversed after restart")
+        print("PASS: cold launch skips archive reads; conversations persist per-record without original image storage; on-demand historical restore preserves current state and can be reversed after restart")
 
-        // Verify off-MainActor widget writes and skipping redundant .active syncs
-        let syncFile = directory.appendingPathComponent("sync-library.json")
-        let syncWidgetFile = directory.appendingPathComponent("sync-widget.json")
-        let syncStats = OSAllocatedUnfairLock(initialState: (writes: 0, sawMainThread: false))
-        let syncStore = AppStore(storageURL: syncFile) { value in
+        // Verify off-MainActor widget writes, decoupled slow archive I/O, and skipping redundant .active syncs
+        let syncDir = directory.appendingPathComponent("sync", isDirectory: true)
+        try FileManager.default.createDirectory(at: syncDir, withIntermediateDirectories: true)
+        let syncFile = syncDir.appendingPathComponent("library.json")
+        let syncWidgetFile = syncDir.appendingPathComponent("sync-widget.json")
+        let syncStats = OSAllocatedUnfairLock(initialState: (writes: 0, sawMainThread: false, widgetCompletedAt: ContinuousClock.Instant?.none))
+        let archiveDelayStats = OSAllocatedUnfairLock(initialState: (enabled: false, finishedAt: ContinuousClock.Instant?.none))
+        let slowArchiveIO = ArchiveFileIO(
+            fileExists: ArchiveFileIO.live.fileExists,
+            read: ArchiveFileIO.live.read,
+            write: { data, url in
+                if archiveDelayStats.withLock({ $0.enabled }) {
+                    Thread.sleep(forTimeInterval: 0.15)
+                }
+                try ArchiveFileIO.live.write(data, url)
+                if archiveDelayStats.withLock({ $0.enabled }) {
+                    archiveDelayStats.withLock { $0.finishedAt = ContinuousClock.now }
+                }
+            },
+            copy: ArchiveFileIO.live.copy,
+            remove: ArchiveFileIO.live.remove,
+            createDirectory: ArchiveFileIO.live.createDirectory
+        )
+        let syncStore = AppStore(storageURL: syncFile, widgetWriter: { value in
             let onMain = isOnMainThread()
+            try SharedLibrary.write(value, to: syncWidgetFile)
             syncStats.withLock {
                 $0.writes += 1
                 if onMain { $0.sawMainThread = true }
+                $0.widgetCompletedAt = ContinuousClock.now
             }
-            try SharedLibrary.write(value, to: syncWidgetFile)
-        }
+        }, archiveIO: slowArchiveIO)
         await syncStore.waitForInitialLoad()
         var stats = syncStats.withLock { $0 }
         precondition(stats.writes == 1 && !stats.sawMainThread, "Initial widget sync should run off MainActor")
@@ -279,18 +425,25 @@ private final class AtomicCounter: @unchecked Sendable {
         await syncStore.waitForPendingWrites()
         stats = syncStats.withLock { $0 }
         precondition(stats.writes == 2 && !stats.sawMainThread, "Forced widget sync should write off MainActor")
+        archiveDelayStats.withLock { $0.enabled = true; $0.finishedAt = nil }
         try syncStore.saveCourse(english, tableID: syncStore.table.id)
         await syncStore.waitForPendingWrites()
         stats = syncStats.withLock { $0 }
+        let archiveFinishedAt = archiveDelayStats.withLock { $0.finishedAt }
         precondition(stats.writes == 3 && !stats.sawMainThread, "Mutating AppData should trigger widget sync off MainActor")
+        precondition(stats.widgetCompletedAt != nil && archiveFinishedAt != nil && stats.widgetCompletedAt! < archiveFinishedAt!,
+                     "Widget sync must not wait on slow archive I/O")
+        archiveDelayStats.withLock { $0.enabled = false }
         syncStore.syncWidgets()
         await syncStore.waitForPendingWrites()
         stats = syncStats.withLock { $0 }
         precondition(stats.writes == 3, "Repeated sync after edit should skip redundant widget disk write")
-        print("PASS: widget sync executes off MainActor and skips redundant disk writes when AppData is unchanged")
+        print("PASS: widget sync executes off MainActor, never waits on slow archive I/O, and skips redundant disk writes when AppData is unchanged")
 
         // Verify strict FIFO ordering across rapid sequential edits and conversation saves
-        let fifoFile = directory.appendingPathComponent("fifo-library.json")
+        let fifoDir = directory.appendingPathComponent("fifo", isDirectory: true)
+        try FileManager.default.createDirectory(at: fifoDir, withIntermediateDirectories: true)
+        let fifoFile = fifoDir.appendingPathComponent("library.json")
         let fifoStore = AppStore(storageURL: fifoFile) { _ in }
         await fifoStore.waitForInitialLoad()
         for index in 1...10 {
@@ -306,9 +459,15 @@ private final class AtomicCounter: @unchecked Sendable {
         await fifoStore.waitForPendingWrites()
         let reopenedFifo = AppStore(storageURL: fifoFile) { _ in }
         await reopenedFifo.waitForInitialLoad()
+        await reopenedFifo.loadHistoryIfNeeded()
         precondition(reopenedFifo.table.courses.map(\.name) == (1...10).map { "课程-\($0)" })
         precondition(reopenedFifo.revisions.count == 10)
-        precondition(reopenedFifo.revisions.map { $0.data.timetables[0].courses.count } == Array((0..<10).reversed()))
+        var fifoCounts: [Int] = []
+        for summary in reopenedFifo.revisions {
+            let rev = try await reopenedFifo.loadRevision(summary.id)
+            fifoCounts.append(rev.data.timetables[0].courses.count)
+        }
+        precondition(fifoCounts == Array((0..<10).reversed()))
         precondition(reopenedFifo.conversations.count == 5 && reopenedFifo.conversations.first?.title == "对话-5")
         print("PASS: rapid sequential edits and conversation saves persist in strict FIFO order without race conditions")
 
@@ -321,16 +480,81 @@ private final class AtomicCounter: @unchecked Sendable {
         await damagedStore.waitForPendingWrites()
         precondition(!damagedStore.loadFailed && damagedStore.error == nil)
         precondition(damagedStore.table.courses.count == 9)
-        let preservedDamaged = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("library-damaged-") }
+        let preservedDamaged = try FileManager.default.contentsOfDirectory(atPath: fifoDir.path).filter { $0.hasPrefix("library-damaged-") }
         precondition(!preservedDamaged.isEmpty, "Damaged library.json must be preserved before recovery")
         print("PASS: damaged library detection and async backup recovery restore data and preserve damaged file")
 
-        // Benchmark before-and-after main-thread latency and byte size on a 30-revision, 20-conversation dataset
-        let benchFile = directory.appendingPathComponent("bench-library.json")
-        let benchWidgetFile = directory.appendingPathComponent("bench-widget.json")
-        let benchStore = AppStore(storageURL: benchFile) { value in
+        // Verify upgrade compatibility for legacy libraries with long metadata alongside strict edit boundaries
+        let legacyFile = directory.appendingPathComponent("legacy-library.json")
+        let legacyBackup = legacyFile.appendingPathExtension("backup")
+        let legacyWidgetFile = directory.appendingPathComponent("legacy-widget.json")
+        let legacyLongCourse = Course(
+            name: "联合授课",
+            location: String(repeating: "教", count: Course.maxLocationLength + 50),
+            teacher: String(repeating: "师", count: Course.maxTeacherLength + 50),
+            schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])]
+        )
+        let legacyLongTable = Timetable(name: String(repeating: "课", count: Timetable.maxNameLength + 30), courses: [legacyLongCourse])
+        let legacyAppData = AppData(timetables: [legacyLongTable], selectedID: legacyLongTable.id)
+        let legacyBytes = try JSONCoding.compactEncoder().encode(legacyAppData)
+        try legacyBytes.write(to: legacyFile)
+        try legacyBytes.write(to: legacyBackup)
+        try SharedLibrary.write(legacyAppData, to: legacyWidgetFile)
+        let legacyWidgetLoaded = try SharedLibrary.readResult(from: legacyWidgetFile).get()
+        precondition(legacyWidgetLoaded.timetables[0].courses[0].teacher.count == Course.maxTeacherLength + 50)
+        let legacyStore = AppStore(storageURL: legacyFile) { _ in }
+        await legacyStore.waitForInitialLoad()
+        precondition(!legacyStore.loadFailed && legacyStore.error == nil)
+        precondition(legacyStore.table.name == legacyLongTable.name)
+        let combiningOverByte = "a" + String(repeating: "\u{0301}", count: Course.maxLocationUTF8Bytes / 2)
+        do { try legacyStore.create(name: combiningOverByte); fatalError("Over-byte timetable name was accepted") }
+        catch is AppFailure { }
+        do {
+            try legacyStore.saveCourse(
+                Course(name: "测试", location: combiningOverByte, schedules: [CourseSchedule(weekday: 2, periods: [1], weekPattern: [1])]),
+                tableID: legacyStore.table.id
+            )
+            fatalError("Over-byte course location was accepted")
+        } catch is AppFailure { }
+        let validExtraCourse = Course(name: "线性代数", location: "教学楼 B201", teacher: "李老师",
+                                      schedules: [CourseSchedule(weekday: 3, periods: [3, 4], weekPattern: [1, 2])])
+        try legacyStore.saveCourse(validExtraCourse, tableID: legacyStore.table.id)
+        await legacyStore.waitForPendingWrites()
+        precondition(legacyStore.table.courses.count == 2)
+        try Data("{corrupt".utf8).write(to: legacyFile)
+        let legacyRecoverStore = AppStore(storageURL: legacyFile) { _ in }
+        await legacyRecoverStore.waitForInitialLoad()
+        precondition(legacyRecoverStore.loadFailed)
+        legacyRecoverStore.recoverBackup()
+        await legacyRecoverStore.waitForPendingWrites()
+        precondition(!legacyRecoverStore.loadFailed && legacyRecoverStore.error == nil)
+        precondition(legacyRecoverStore.table.name == legacyLongTable.name)
+        print("PASS: legacy libraries with long metadata load, recover backup, and sync widgets cleanly while new/edited inputs enforce character and UTF-8 byte bounds")
+
+        // Verify write-amplification and eviction on a 30-revision, 20-conversation AppStore dataset
+        let benchDir = directory.appendingPathComponent("bench", isDirectory: true)
+        try FileManager.default.createDirectory(at: benchDir, withIntermediateDirectories: true)
+        let benchFile = benchDir.appendingPathComponent("library.json")
+        let benchWidgetFile = benchDir.appendingPathComponent("bench-widget.json")
+        let benchWrites = OSAllocatedUnfairLock(initialState: [(url: URL, bytes: Int)]())
+        let benchRemovals = OSAllocatedUnfairLock(initialState: [URL]())
+        let benchIO = ArchiveFileIO(
+            fileExists: ArchiveFileIO.live.fileExists,
+            read: ArchiveFileIO.live.read,
+            write: { data, url in
+                try ArchiveFileIO.live.write(data, url)
+                benchWrites.withLock { $0.append((url: url, bytes: data.count)) }
+            },
+            copy: ArchiveFileIO.live.copy,
+            remove: { url in
+                try ArchiveFileIO.live.remove(url)
+                benchRemovals.withLock { $0.append(url) }
+            },
+            createDirectory: ArchiveFileIO.live.createDirectory
+        )
+        let benchStore = AppStore(storageURL: benchFile, widgetWriter: { value in
             try SharedLibrary.write(value, to: benchWidgetFile)
-        }
+        }, archiveIO: benchIO)
         await benchStore.waitForInitialLoad()
         for rev in 1...30 {
             let item = Course(name: "基准课程-\(rev)", location: "教学楼 A\(100 + rev)", teacher: "教师 \(rev)",
@@ -342,37 +566,111 @@ private final class AtomicCounter: @unchecked Sendable {
             try benchStore.saveConversation(id: UUID(), messages: msgs, modelHistory: msgs, importing: false, importTable: nil)
         }
         await benchStore.waitForPendingWrites()
-        let benchHistoryFile = benchFile.appendingPathExtension("history.json")
-        let compactLibBytes = try Data(contentsOf: benchFile)
-        let compactHistoryBytes = try Data(contentsOf: benchHistoryFile)
-        let prettyLibBytes = try JSONCoding.encoder().encode(benchStore.data)
-        let prettyHistoryBytes = try JSONCoding.encoder().encode(benchStore.archive)
-        precondition(compactLibBytes.count < prettyLibBytes.count, "Compact library.json must be smaller than pretty-printed")
-        precondition(compactHistoryBytes.count < prettyHistoryBytes.count, "Compact history.json must be smaller than pretty-printed")
+        let evictedRevID = benchStore.revisions.last!.id
 
-        let clock = ContinuousClock()
-        let baselineFile = directory.appendingPathComponent("baseline-library.json")
-        let baselineBackup = baselineFile.appendingPathExtension("backup")
-        let baselineHistory = baselineFile.appendingPathExtension("history.json")
-        let baselineWidget = directory.appendingPathComponent("baseline-widget.json")
-        let baselineDuration = try clock.measure {
-            for _ in 0..<5 {
-                let encodedData = try JSONCoding.encoder().encode(benchStore.data)
-                try encodedData.write(to: baselineBackup, options: [.atomic, .completeFileProtection])
-                try JSONCoding.encoder().encode(benchStore.archive).write(to: baselineHistory, options: [.atomic, .completeFileProtection])
-                try encodedData.write(to: baselineFile, options: [.atomic, .completeFileProtection])
-                try JSONCoding.encoder().encode(benchStore.data).write(to: baselineWidget, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            }
-        }
-        let asyncMainThreadDuration = try clock.measure {
-            for index in 0..<5 {
-                let extra = Course(name: "响应测试-\(index)", location: "新教室", schedules: [CourseSchedule(weekday: 1, periods: [3, 4], weekPattern: [1, 2, 3])])
-                try benchStore.saveCourse(extra, tableID: benchStore.table.id)
-            }
-        }
+        // Single timetable edit at 30-revision cap: writes ONLY 1 new revision + index.json, deletes 31st revision
+        benchWrites.withLock { $0.removeAll() }
+        benchRemovals.withLock { $0.removeAll() }
+        let extraCourse = Course(name: "响应测试-0", location: "新教室", schedules: [CourseSchedule(weekday: 1, periods: [3, 4], weekPattern: [1, 2, 3])])
+        try benchStore.saveCourse(extraCourse, tableID: benchStore.table.id)
         await benchStore.waitForPendingWrites()
-        precondition(asyncMainThreadDuration < baselineDuration, "Async MainActor mutation latency should beat synchronous disk I/O baseline")
-        print("PASS: 30-revision/20-conversation benchmark — library.json \(prettyLibBytes.count)B -> \(compactLibBytes.count)B, history.json \(prettyHistoryBytes.count)B -> \(compactHistoryBytes.count)B, 5-edit MainActor time \(baselineDuration) -> \(asyncMainThreadDuration)")
+        let editWriteURLs = benchWrites.withLock { $0.map(\.url) }
+        let editRemovedURLs = benchRemovals.withLock { $0 }
+        precondition(editWriteURLs.count == 2 && editWriteURLs[1].lastPathComponent == "index.json",
+                     "Expected exactly 1 revision file + index.json, got \(editWriteURLs)")
+        precondition(editRemovedURLs.count == 1 && editRemovedURLs[0].lastPathComponent == "\(evictedRevID.uuidString).json",
+                     "Expected evicted 31st revision file to be removed, got \(editRemovedURLs)")
+
+        // Single conversation save at 20-conversation cap: writes ONLY 1 conversation + index.json, touches 0 revisions
+        let evictedConvID = benchStore.conversations.last!.id
+        benchWrites.withLock { $0.removeAll() }
+        benchRemovals.withLock { $0.removeAll() }
+        try benchStore.saveConversation(id: UUID(),
+            messages: [ChatMessage(role: "user", content: "新增对话")],
+            modelHistory: [ChatMessage(role: "user", content: "新增对话")],
+            importing: false, importTable: nil)
+        await benchStore.waitForPendingWrites()
+        let convWriteURLs = benchWrites.withLock { $0.map(\.url) }
+        let convRemovedURLs = benchRemovals.withLock { $0 }
+        precondition(convWriteURLs.count == 2 && convWriteURLs[1].lastPathComponent == "index.json",
+                     "Expected exactly 1 conversation file + index.json, got \(convWriteURLs)")
+        precondition(!convWriteURLs.contains(where: { $0.path.contains("/revisions/") }),
+                     "saveConversation must never rewrite revision files")
+        precondition(convRemovedURLs.count == 1 && convRemovedURLs[0].lastPathComponent == "\(evictedConvID.uuidString).json",
+                     "Expected evicted 21st conversation file to be removed, got \(convRemovedURLs)")
+
+        print("PASS: 30-revision/20-conversation AppStore write-amplification and eviction verified")
+
+        // Verify saveConversation onResult reports failure/success and synchronous restoreRevision avoids re-reading disk
+        let retryDir = directory.appendingPathComponent("retry", isDirectory: true)
+        try FileManager.default.createDirectory(at: retryDir, withIntermediateDirectories: true)
+        let retryFile = retryDir.appendingPathComponent("library.json")
+        let failWriteFlag = OSAllocatedUnfairLock(initialState: true)
+        let retryReads = OSAllocatedUnfairLock(initialState: [URL]())
+        let retryIO = ArchiveFileIO(
+            fileExists: ArchiveFileIO.live.fileExists,
+            read: { url in
+                retryReads.withLock { $0.append(url) }
+                return try ArchiveFileIO.live.read(url)
+            },
+            write: { data, url in
+                if failWriteFlag.withLock({ $0 }) {
+                    throw AppFailure("Simulated disk full")
+                }
+                try ArchiveFileIO.live.write(data, url)
+            },
+            copy: ArchiveFileIO.live.copy,
+            remove: ArchiveFileIO.live.remove,
+            createDirectory: ArchiveFileIO.live.createDirectory
+        )
+        let retryStore = AppStore(storageURL: retryFile, widgetWriter: { _ in }, archiveIO: retryIO)
+        await retryStore.waitForInitialLoad()
+        let retryConvID = UUID()
+        let firstSaveTask = try retryStore.saveConversation(
+            id: retryConvID,
+            messages: [ChatMessage(role: "user", content: "重试测试")],
+            modelHistory: [ChatMessage(role: "user", content: "重试测试")],
+            importing: false,
+            importTable: nil
+        )
+        let firstCallbackResult = await firstSaveTask.value
+        await retryStore.waitForPendingWrites()
+        precondition(firstCallbackResult == false, "saveConversation must report failure when async disk write fails")
+        failWriteFlag.withLock { $0 = false }
+        let secondSaveTask = try retryStore.saveConversation(
+            id: retryConvID,
+            messages: [ChatMessage(role: "user", content: "重试测试")],
+            modelHistory: [ChatMessage(role: "user", content: "重试测试")],
+            importing: false,
+            importTable: nil
+        )
+        let secondCallbackResult = await secondSaveTask.value
+        await retryStore.waitForPendingWrites()
+        precondition(secondCallbackResult == true, "saveConversation retry must report success once disk write succeeds")
+        try retryStore.saveCourse(english, tableID: retryStore.table.id)
+        await retryStore.waitForPendingWrites()
+        let loadedRev = try await retryStore.loadRevision(retryStore.revisions.first!.id)
+        retryReads.withLock { $0.removeAll() }
+        try retryStore.restoreRevision(loadedRev)
+        await retryStore.waitForPendingWrites()
+        precondition(retryReads.withLock { $0.isEmpty }, "Synchronous restoreRevision(_:LibraryRevision) must not re-read disk")
+
+        // Verify cold-start edit against corrupt index.json preserves historyIssue until acknowledged
+        let corruptDir = directory.appendingPathComponent("corrupt-issue", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        let corruptFile = corruptDir.appendingPathComponent("library.json")
+        let corruptHistoryDir = corruptDir.appendingPathComponent("library.json.history", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptHistoryDir, withIntermediateDirectories: true)
+        try Data("{corrupt".utf8).write(to: corruptHistoryDir.appendingPathComponent("index.json"))
+        let corruptStore = AppStore(storageURL: corruptFile) { _ in }
+        await corruptStore.waitForInitialLoad()
+        try corruptStore.saveCourse(english, tableID: corruptStore.table.id)
+        await corruptStore.waitForPendingWrites()
+        precondition(corruptStore.historyIssue != nil, "Cold-start edit over corrupt archive must preserve historyIssue")
+        corruptStore.acknowledgeHistoryIssue()
+        await corruptStore.waitForPendingWrites()
+        precondition(corruptStore.historyIssue == nil, "acknowledgeHistoryIssue must clear historyIssue")
+        print("PASS: saveConversation onResult retry, zero-reread restoreRevision, and preserved cold-start corruption historyIssue verified")
         print("PASS: actual AppStore direct AI edit → atomic library.json save → reopen → undo → stale edit rejected without file mutation; empty location and global time preserved")
     }
 }

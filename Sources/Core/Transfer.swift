@@ -42,18 +42,47 @@ public enum TimetableTransfer {
         var timeProfile: TimeProfile?
         var courses: [CourseTransfer]
     }
-    public static func decode(_ data: Data) throws -> ImportPreview {
+    public static func decode(_ data: Data, calendar: Calendar = .current) throws -> ImportPreview {
         guard data.count <= 10_000_000 else { throw AppFailure("文件过大，请选择 10 MB 以下的课表。") }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
         if let profile = envelope.timeProfile { try profile.validate() }
         let settings = envelope.settings
-        if let value = settings?.startDate, parseDate(value) == nil { throw AppFailure("课表开学日期格式无效。") }
-        if let values = settings?.holidays, values.contains(where: { parseDate($0) == nil }) { throw AppFailure("停课日期格式无效。") }
+        if let rawHolidays = settings?.holidays, rawHolidays.count > Timetable.maxHolidays {
+            throw AppFailure("停课日期数量不能超过 \(Timetable.maxHolidays) 天。")
+        }
+        let rawScheduleCount = envelope.courses.reduce(0) { $0 + $1.schedules.count }
+        guard rawScheduleCount <= Timetable.maxTotalSchedules else {
+            throw AppFailure("课表排课条目过多，最多支持 \(Timetable.maxTotalSchedules) 条上课安排。")
+        }
+        let startDate: Date
+        if let value = settings?.startDate {
+            guard let parsed = parseDate(value, calendar: calendar) else { throw AppFailure("课表开学日期格式无效。") }
+            startDate = parsed
+        } else {
+            startDate = Date()
+        }
+        var holidays: [Date] = []
+        if let rawHolidays = settings?.holidays, !rawHolidays.isEmpty {
+            holidays.reserveCapacity(rawHolidays.count)
+            var seenDays = Set<Date>()
+            seenDays.reserveCapacity(rawHolidays.count)
+            for value in rawHolidays {
+                guard let parsed = parseDate(value, calendar: calendar) else { throw AppFailure("停课日期格式无效。") }
+                let day = calendar.startOfDay(for: parsed)
+                if seenDays.insert(day).inserted {
+                    holidays.append(parsed)
+                }
+            }
+        }
         let table = Timetable(name: envelope.name,
-            startDate: settings?.startDate.flatMap(parseDate) ?? Date(),
+            startDate: startDate,
             totalWeeks: settings?.totalWeeks ?? 20, showWeekend: settings?.showWeekend ?? true,
-            holidays: settings?.holidays?.compactMap(parseDate) ?? [],
-            courses: envelope.courses.map { $0.materialize() })
+            holidays: holidays,
+            courses: envelope.courses.map { transfer in
+                var course = transfer.materialize()
+                course.schedules = deduplicatedSchedules(course.schedules)
+                return course
+            })
         let structuralProfile = TimeProfile(periods: (1...20).map {
             PeriodTime(period: $0, start: ($0 - 1) * 60, end: ($0 - 1) * 60 + 45)
         })
@@ -62,26 +91,51 @@ public enum TimetableTransfer {
             warning: envelope.timeProfile == nil
                 ? "此文件未包含课节时间，将使用你在设置中保存的统一时间。旧版导出不包含自定义时间，无法从文件恢复。" : nil)
     }
-    private static func parseDate(_ value: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        if let date = formatter.date(from: value) { return date }
-        // Flutter DateTime.toIso8601String() can omit the time-zone suffix.
-        let local = DateFormatter(); local.locale = Locale(identifier: "en_US_POSIX")
-        for format in ["yyyy-MM-dd'T'HH:mm:ss.SSSSSS", "yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd"] {
-            local.dateFormat = format
-            if let date = local.date(from: value) { return date }
+    private static func deduplicatedSchedules(_ schedules: [CourseSchedule]) -> [CourseSchedule] {
+        var seen: Set<CourseSchedule> = []
+        seen.reserveCapacity(schedules.count)
+        var result: [CourseSchedule] = []
+        result.reserveCapacity(schedules.count)
+        for schedule in schedules {
+            if seen.insert(schedule.canonicalized()).inserted {
+                result.append(schedule)
+            }
         }
-        return nil
+        return result
+    }
+    internal static func parseDate(_ value: String, calendar: Calendar = .current) -> Date? {
+        if hasTimeZoneSuffix(value) {
+            let hasFractional = value.utf8.contains(0x2E) // '.'
+            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: hasFractional).parse(value) {
+                return date
+            }
+            return try? Date.ISO8601FormatStyle(includingFractionalSeconds: !hasFractional).parse(value)
+        }
+        // Flutter DateTime.toIso8601String() can omit the time-zone suffix.
+        return DateFormatting.parseLocalISO8601(value, calendar: calendar)
+    }
+    private static func hasTimeZoneSuffix(_ value: String) -> Bool {
+        let utf8 = value.utf8
+        guard let last = utf8.last else { return false }
+        if last == 0x5A || last == 0x7A { return true } // 'Z' or 'z'
+        var index = utf8.startIndex
+        var offset = 0
+        while index < utf8.endIndex {
+            if offset >= 11 {
+                let byte = utf8[index]
+                if byte == 0x2B || byte == 0x2D { return true } // '+' or '-'
+            }
+            utf8.formIndex(after: &index)
+            offset += 1
+        }
+        return false
     }
     public static func encode(table: Timetable, profile: TimeProfile) throws -> Data {
-        try table.validate(profile: profile)
-        let formatter = ISO8601DateFormatter()
+        try table.validate(profile: profile, enforceMetadataBounds: false, enforceScheduleLimit: false)
+        let style = Date.ISO8601FormatStyle()
         let envelope = Envelope(version: "3.0", name: table.name,
-            settings: Settings(startDate: formatter.string(from: table.startDate), totalWeeks: table.totalWeeks,
-                showWeekend: table.showWeekend, holidays: table.holidays.map { formatter.string(from: $0) }),
+            settings: Settings(startDate: style.format(table.startDate), totalWeeks: table.totalWeeks,
+                showWeekend: table.showWeekend, holidays: table.holidays.map { style.format($0) }),
             timeProfile: profile, courses: table.courses.map(CourseTransfer.init))
         return try JSONCoding.encoder().encode(envelope)
     }
@@ -94,8 +148,9 @@ public enum TimetableTransfer {
         }
         var table = preview.table
         table.id = UUID()
+        try table.validate(profile: next.timeProfile, enforceMetadataBounds: true, enforceScheduleLimit: true)
         next.timetables.append(table); next.selectedID = table.id
-        try next.validate() // Also checks existing tables if an imported profile is adopted.
+        try next.validate(enforceMetadataBounds: false, enforceScheduleLimit: false) // Also checks existing tables if an imported profile is adopted.
         return next
     }
 }

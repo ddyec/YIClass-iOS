@@ -9,25 +9,55 @@ import YIClassCore
 enum ImageAttachment {
     static func read(_ data: Data) async throws -> ChatImage {
         try await Task.detached(priority: .userInitiated) {
-            guard data.count <= 20_000_000, let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let identifier = CGImageSourceGetType(source) else { throw AppFailure("无法读取图片，请选择 20 MB 以下的图片。") }
+            guard !data.isEmpty,
+                  data.count <= ImageAttachmentBounds.maxByteCount,
+                  let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  let identifier = CGImageSourceGetType(source) else {
+                throw AppFailure("无法读取图片，请选择 20 MB 以下的图片。")
+            }
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let declaredWidth = pixelDimension(from: properties?[kCGImagePropertyPixelWidth])
+            let declaredHeight = pixelDimension(from: properties?[kCGImagePropertyPixelHeight])
+            let validation = ImageAttachmentBounds.validateDimensions(width: declaredWidth, height: declaredHeight)
+            guard let conversionMaxPixelSize = ImageAttachmentBounds.conversionMaxPixelSize(for: validation) else {
+                throw AppFailure("图片尺寸过大，请缩小后重试。")
+            }
             let type = UTType(identifier as String)
             let formats: [(UTType, String)] = [(.jpeg, "image/jpeg"), (.png, "image/png"), (.gif, "image/gif"), (.webP, "image/webp")]
-            if let mime = formats.first(where: { type?.conforms(to: $0.0) == true })?.1 {
+            if case .valid = validation,
+               let mime = formats.first(where: { type?.conforms(to: $0.0) == true })?.1 {
                 return ChatImage(data: data, mimeType: mime)
             }
-            // Convert unsupported formats such as HEIC to PNG at the same pixel resolution.
+            // Convert unsupported formats such as HEIC or TIFF to PNG while preserving validated pixel resolution.
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: conversionMaxPixelSize
+            ]
             let output = NSMutableData()
-            guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
                   let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
                 throw AppFailure("图片格式无法转换，请使用 JPEG 或 PNG。")
             }
-            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
-            CGImageDestinationAddImage(destination, image, properties)
-            guard CGImageDestinationFinalize(destination), output.length <= 20_000_000 else { throw AppFailure("转换后的图片超过 20 MB，请使用 JPEG 或 PNG。") }
+            // Omit source metadata because kCGImageSourceCreateThumbnailWithTransform already applied orientation.
+            CGImageDestinationAddImage(destination, image, nil)
+            guard CGImageDestinationFinalize(destination), output.length <= ImageAttachmentBounds.maxByteCount else {
+                throw AppFailure("转换后的图片超过 20 MB，请使用 JPEG 或 PNG。")
+            }
             return ChatImage(data: output as Data, mimeType: "image/png")
         }.value
     }
+
+    private static func pixelDimension(from value: Any?) -> Int? {
+        guard let number = value as? NSNumber else { return nil }
+        let doubleValue = number.doubleValue
+        guard doubleValue.isFinite else { return Int.max }
+        if doubleValue <= 0 { return 0 }
+        if doubleValue >= Double(Int.max) { return Int.max }
+        return Int(doubleValue.rounded(.up))
+    }
+
     static func plainText(_ text: String) -> String {
         text.replacingOccurrences(of: #"(?m)^\[x=[^\]]+\]\s*"#, with: "", options: .regularExpression)
     }
