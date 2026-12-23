@@ -49,6 +49,8 @@ public struct PDFGridLayout: Sendable, Equatable {
 }
 
 public enum PDFTimetableImporter {
+    public static let maxSourceCharacters = 200_000
+
     private struct CourseKey: Hashable {
         let name: String
         let location: String
@@ -76,9 +78,10 @@ public enum PDFTimetableImporter {
         options: [.dotMatchesLineSeparators]
     )
     private static let teachingSuffixRegex = try! NSRegularExpression(pattern: #"-\d+.*$"#)
-    private static let otherSeparatorRegex = try! NSRegularExpression(pattern: #"\s*([-/])\s*"#)
+    private static let otherWhitespaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
+    private static let otherSeparatorRegex = try! NSRegularExpression(pattern: #" ?([-/]) ?"#)
     private static let unscheduledEntryRegex = try! NSRegularExpression(
-        pattern: #"^(.+?)\s+([^\s()]+)\(共\d+周\)/([\d\-]+)周/(.*)$"#,
+        pattern: #"(?<=\s)([^\s()]+)\(共\d+周\)/([\d\-]+)周/(.*)$"#,
         options: [.dotMatchesLineSeparators]
     )
     private static let weekNumberRegex = try! NSRegularExpression(
@@ -98,6 +101,10 @@ public enum PDFTimetableImporter {
     }
     public static func parse(_ document: PDFGridDocument, template: Timetable, profile: TimeProfile) throws -> Timetable {
         guard document.columns.count == 7 else { throw AppFailure("无法确定 PDF 的星期列，请使用 AI 识别。") }
+        let rawCharacters = document.columns.reduce(document.otherCourses.count) { $0 + $1.count }
+        guard rawCharacters <= maxSourceCharacters, document.source.count <= maxSourceCharacters else {
+            throw AppFailure("课表内容较长，请按页或分批导入，避免截断漏课。")
+        }
         var courses: [Course] = []
         var courseIndices: [CourseKey: Int] = [:]
         for (day, raw) in document.columns.enumerated() {
@@ -134,16 +141,28 @@ public enum PDFTimetableImporter {
         }
         guard !courses.isEmpty else { throw AppFailure("未找到可识别的 PDF 课程。") }
         let precomposedOther = document.otherCourses.precomposedStringWithCompatibilityMapping
-        let other = otherSeparatorRegex
-            .stringByReplacingMatches(in: precomposedOther, range: NSRange(precomposedOther.startIndex..., in: precomposedOther), withTemplate: "$1")
-            .replacingOccurrences(of: "\n", with: " ")
+        let collapsedOther = otherWhitespaceRegex.stringByReplacingMatches(
+            in: precomposedOther,
+            range: NSRange(precomposedOther.startIndex..., in: precomposedOther),
+            withTemplate: " "
+        )
+        let other = otherSeparatorRegex.stringByReplacingMatches(
+            in: collapsedOther,
+            range: NSRange(collapsedOther.startIndex..., in: collapsedOther),
+            withTemplate: "$1"
+        )
         let entries = other.split(separator: ";").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         for entry in entries {
-            guard let match = unscheduledEntryRegex.firstMatch(in: entry, range: NSRange(entry.startIndex..., in: entry)) else {
+            guard let match = unscheduledEntryRegex.firstMatch(in: entry, range: NSRange(entry.startIndex..., in: entry)),
+                  let matchRange = Range(match.range, in: entry) else {
                 throw AppFailure("PDF 的未排课课程无法完整读取，请使用 AI 核对，避免漏课。")
             }
-            courses.append(Course(name: capture(match, 1, entry).trimmingCharacters(in: .whitespaces), location: capture(match, 4, entry).trimmingCharacters(in: .whitespaces),
-                teacher: capture(match, 2, entry), schedules: [], unscheduledWeeks: try parseWeeks(capture(match, 3, entry), totalWeeks: template.totalWeeks)))
+            let name = String(entry[..<matchRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else {
+                throw AppFailure("PDF 的未排课课程无法完整读取，请使用 AI 核对，避免漏课。")
+            }
+            courses.append(Course(name: name, location: capture(match, 3, entry).trimmingCharacters(in: .whitespaces),
+                teacher: capture(match, 1, entry), schedules: [], unscheduledWeeks: try parseWeeks(capture(match, 2, entry), totalWeeks: template.totalWeeks)))
         }
         var result = template.emptyCopy(name: "导入课表")
         result.courses = courses
