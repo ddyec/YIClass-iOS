@@ -141,21 +141,30 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
                 request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
                 request.httpBody = try JSONEncoder().encode(body)
                 guard (request.httpBody?.count ?? 0) <= 45_000_000 else { throw AppFailure("图片与对话合计过大，请开始新对话或减少图片。") }
-                let (data, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    struct ServiceError: Decodable { struct Detail: Decodable { var message: String? }; var error: Detail? }
-                    let detail = (try? JSONDecoder().decode(ServiceError.self, from: data))?.error?.message ?? "请核对接口、额度及模型。"
-                    let safeDetail = String(detail.replacingOccurrences(of: key, with: "[已隐藏]").prefix(350))
-                    let imageHint = messages.contains { !$0.images.isEmpty } ? " 请确认所选模型支持图片；DeepSeek 官方可选 deepseek-flash。" : ""
-                    throw AppFailure("AI 请求失败（HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)）：\(safeDetail)" + imageHint)
+                let httpResponse = try await fetchBoundedResponse(for: request, using: session)
+                guard httpResponse.isSuccess else {
+                    throw AIRemoteResponseReader.formatServiceError(
+                        statusCode: httpResponse.statusCode,
+                        data: httpResponse.data,
+                        apiKey: key,
+                        hasImages: messages.contains { !$0.images.isEmpty }
+                    )
                 }
-                guard data.count <= 4_000_000 else { throw AppFailure("AI 返回内容过大。") }
-                do { return try AIChatResponse.turn(from: data) }
+                do { return try AIChatResponse.turn(from: httpResponse.data) }
                 catch AITransportFailure.truncated {
                     if attempt == 1 || testing { throw AppFailure("AI 回答仍达到输出上限，未应用任何更改。请减少本次修改范围后重试。") }
                 }
             }
             throw AppFailure("AI 未完成回答，请重试。")
+    }
+
+    private static func fetchBoundedResponse(for request: URLRequest, using session: URLSession) async throws -> BoundedHTTPResponse {
+        try await AIRemoteResponseReader.readResponse(
+            for: request,
+            using: session,
+            maxSuccessBytes: AIRemoteResponseReader.maxSuccessBytes,
+            maxErrorBytes: AIRemoteResponseReader.maxErrorBytes
+        )
     }
 
 }
