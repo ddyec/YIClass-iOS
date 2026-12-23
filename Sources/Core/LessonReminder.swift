@@ -99,8 +99,15 @@ public enum LessonReminderPlanner {
     public static let identifierPrefix = "yiclass.lesson."
     public static func reminders(data: AppData, now: Date = Date(), leadMinutes: Int = 10,
                                  limit: Int = 60, calendar: Calendar = .current) -> [LessonReminder] {
-        reminders(data: data, now: now, leadMinutes: leadMinutes, limit: limit, calendar: calendar,
-                  blocksForWeek: ScheduleEngine.blocks)
+        guard (0...60).contains(leadMinutes), limit > 0,
+              let table = data.timetables.first(where: { $0.id == data.selectedID }),
+              !table.courses.isEmpty else { return [] }
+        let semesterMonday = ScheduleEngine.monday(of: table.startDate, calendar: calendar)
+        let holidayDays = ScheduleEngine.holidayDays(for: table, calendar: calendar)
+        return reminders(data: data, now: now, leadMinutes: leadMinutes, limit: limit, calendar: calendar) { table, week, calendar in
+            ScheduleEngine.blocks(table: table, week: week, semesterMonday: semesterMonday,
+                                  holidayDays: holidayDays, calendar: calendar)
+        }
     }
     internal static func reminders(data: AppData, now: Date = Date(), leadMinutes: Int = 10,
                                    limit: Int = 60, calendar: Calendar = .current,

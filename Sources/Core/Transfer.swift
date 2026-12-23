@@ -42,17 +42,80 @@ public enum TimetableTransfer {
         var timeProfile: TimeProfile?
         var courses: [CourseTransfer]
     }
-    public static func decode(_ data: Data) throws -> ImportPreview {
+    private struct DateParser {
+        private let calendar: Calendar
+        private let isoFractional: ISO8601DateFormatter
+        private let isoStandard: ISO8601DateFormatter
+        private var localFormatters: [DateFormatter]?
+
+        init(calendar: Calendar) {
+            self.calendar = calendar
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.isoFractional = fractional
+            let standard = ISO8601DateFormatter()
+            standard.formatOptions = [.withInternetDateTime]
+            self.isoStandard = standard
+        }
+
+        mutating func parse(_ value: String) -> Date? {
+            if let date = isoFractional.date(from: value) { return date }
+            if let date = isoStandard.date(from: value) { return date }
+            // Flutter DateTime.toIso8601String() can omit the time-zone suffix.
+            if localFormatters == nil {
+                localFormatters = [
+                    "yyyy-MM-dd'T'HH:mm:ss.SSSSSS",
+                    "yyyy-MM-dd'T'HH:mm:ss.SSS",
+                    "yyyy-MM-dd'T'HH:mm:ss",
+                    "yyyy-MM-dd",
+                ].map { format in
+                    let formatter = DateFormatter()
+                    formatter.locale = Locale(identifier: "en_US_POSIX")
+                    formatter.calendar = calendar
+                    formatter.timeZone = calendar.timeZone
+                    formatter.dateFormat = format
+                    return formatter
+                }
+            }
+            for formatter in localFormatters! {
+                if let date = formatter.date(from: value) { return date }
+            }
+            return nil
+        }
+    }
+    public static func decode(_ data: Data, calendar: Calendar = .current) throws -> ImportPreview {
         guard data.count <= 10_000_000 else { throw AppFailure("文件过大，请选择 10 MB 以下的课表。") }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
         if let profile = envelope.timeProfile { try profile.validate() }
         let settings = envelope.settings
-        if let value = settings?.startDate, parseDate(value) == nil { throw AppFailure("课表开学日期格式无效。") }
-        if let values = settings?.holidays, values.contains(where: { parseDate($0) == nil }) { throw AppFailure("停课日期格式无效。") }
+        if let rawHolidays = settings?.holidays, rawHolidays.count > Timetable.maxHolidays {
+            throw AppFailure("停课日期数量不能超过 \(Timetable.maxHolidays) 天。")
+        }
+        var parser = DateParser(calendar: calendar)
+        let startDate: Date
+        if let value = settings?.startDate {
+            guard let parsed = parser.parse(value) else { throw AppFailure("课表开学日期格式无效。") }
+            startDate = parsed
+        } else {
+            startDate = Date()
+        }
+        var holidays: [Date] = []
+        if let rawHolidays = settings?.holidays, !rawHolidays.isEmpty {
+            holidays.reserveCapacity(rawHolidays.count)
+            var seenDays = Set<Date>()
+            seenDays.reserveCapacity(rawHolidays.count)
+            for value in rawHolidays {
+                guard let parsed = parser.parse(value) else { throw AppFailure("停课日期格式无效。") }
+                let day = calendar.startOfDay(for: parsed)
+                if seenDays.insert(day).inserted {
+                    holidays.append(parsed)
+                }
+            }
+        }
         let table = Timetable(name: envelope.name,
-            startDate: settings?.startDate.flatMap(parseDate) ?? Date(),
+            startDate: startDate,
             totalWeeks: settings?.totalWeeks ?? 20, showWeekend: settings?.showWeekend ?? true,
-            holidays: settings?.holidays?.compactMap(parseDate) ?? [],
+            holidays: holidays,
             courses: envelope.courses.map { $0.materialize() })
         let structuralProfile = TimeProfile(periods: (1...20).map {
             PeriodTime(period: $0, start: ($0 - 1) * 60, end: ($0 - 1) * 60 + 45)
@@ -61,20 +124,6 @@ public enum TimetableTransfer {
         return ImportPreview(table: table, suggestedProfile: envelope.timeProfile,
             warning: envelope.timeProfile == nil
                 ? "此文件未包含课节时间，将使用你在设置中保存的统一时间。旧版导出不包含自定义时间，无法从文件恢复。" : nil)
-    }
-    private static func parseDate(_ value: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        if let date = formatter.date(from: value) { return date }
-        // Flutter DateTime.toIso8601String() can omit the time-zone suffix.
-        let local = DateFormatter(); local.locale = Locale(identifier: "en_US_POSIX")
-        for format in ["yyyy-MM-dd'T'HH:mm:ss.SSSSSS", "yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd"] {
-            local.dateFormat = format
-            if let date = local.date(from: value) { return date }
-        }
-        return nil
     }
     public static func encode(table: Timetable, profile: TimeProfile) throws -> Data {
         try table.validate(profile: profile)

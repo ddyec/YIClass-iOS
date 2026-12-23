@@ -833,3 +833,110 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     }
     #expect(coveredCount >= 20)
 }
+
+@Test func timetableValidationRejectsMoreThanMaxHolidays() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let start = calendar.date(from: DateComponents(year: 2026, month: 9, day: 1))!
+    let maxHolidays = (0..<Timetable.maxHolidays).map { offset in
+        calendar.date(byAdding: .day, value: offset, to: start)!
+    }
+    let validTable = Timetable(startDate: start, totalWeeks: 60, holidays: maxHolidays, courses: [course()])
+    try validTable.validate(profile: .standard)
+
+    var oversized = validTable
+    oversized.holidays.append(calendar.date(byAdding: .day, value: Timetable.maxHolidays, to: start)!)
+    #expect(throws: AppFailure.self) {
+        try oversized.validate(profile: .standard)
+    }
+    let appData = AppData(timetables: [oversized], selectedID: oversized.id)
+    #expect(throws: AppFailure.self) {
+        try appData.validate()
+    }
+}
+
+@Test func transferDecodeRejectsOversizedHolidaysBeforeParsing() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let repeatedDates = Array(repeating: "\"2026-10-01T00:00:00Z\"", count: Timetable.maxHolidays + 1).joined(separator: ",")
+    let repeatedJSON = #"{"name":"重复假期","settings":{"startDate":"2026-09-01T00:00:00Z","totalWeeks":20,"holidays":["# + repeatedDates + #"]},"courses":[]}"#
+    #expect(throws: AppFailure.self) {
+        _ = try TimetableTransfer.decode(Data(repeatedJSON.utf8), calendar: calendar)
+    }
+
+    // Oversized array with invalid date strings must fail on the count limit before parsing dates.
+    let invalidStrings = Array(repeating: "\"not-a-date\"", count: Timetable.maxHolidays + 1).joined(separator: ",")
+    let invalidJSON = #"{"name":"超限非法假期","settings":{"startDate":"2026-09-01T00:00:00Z","totalWeeks":20,"holidays":["# + invalidStrings + #"]},"courses":[]}"#
+    do {
+        _ = try TimetableTransfer.decode(Data(invalidJSON.utf8), calendar: calendar)
+        Issue.record("Expected TimetableTransfer.decode to throw AppFailure for > 420 holidays")
+    } catch let error as AppFailure {
+        #expect(error.message.contains("\(Timetable.maxHolidays)"))
+    }
+
+    // Invalid holiday string within the limit still fails with date format error.
+    let badDateJSON = #"{"name":"非法假期","settings":{"startDate":"2026-09-01T00:00:00Z","totalWeeks":20,"holidays":["2026-10-01T00:00:00Z","invalid-date"]},"courses":[]}"#
+    #expect(throws: AppFailure.self) {
+        _ = try TimetableTransfer.decode(Data(badDateJSON.utf8), calendar: calendar)
+    }
+}
+
+@Test func transferDecodeDeduplicatesHolidaysAndPreservesSuppression() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let json = """
+    {
+      "name": "去重课表",
+      "settings": {
+        "startDate": "2026-09-07T00:00:00Z",
+        "totalWeeks": 20,
+        "holidays": [
+          "2026-09-07T08:00:00Z",
+          "2026-09-07T18:30:00.000Z",
+          "2026-09-07",
+          "2026-09-15T12:00:00.000",
+          "2026-09-15T23:59:59Z"
+        ]
+      },
+      "courses": [
+        {
+          "name": "数学",
+          "schedules": [
+            {"weekday": 1, "periods": [1, 2], "weekPattern": [1, 2]},
+            {"weekday": 2, "periods": [1, 2], "weekPattern": [1, 2]}
+          ]
+        }
+      ]
+    }
+    """
+    let preview = try TimetableTransfer.decode(Data(json.utf8), calendar: calendar)
+    #expect(preview.table.holidays.count == 2)
+    let firstDay = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let secondDay = calendar.date(from: DateComponents(year: 2026, month: 9, day: 15))!
+    #expect(calendar.isDate(preview.table.holidays[0], inSameDayAs: firstDay))
+    #expect(calendar.isDate(preview.table.holidays[1], inSameDayAs: secondDay))
+
+    // Week 1 Monday (2026-09-07) is suppressed; Week 1 Tuesday (2026-09-08) remains.
+    let week1Blocks = ScheduleEngine.blocks(table: preview.table, week: 1, calendar: calendar)
+    #expect(week1Blocks.count == 1)
+    #expect(week1Blocks[0].weekday == 2)
+
+    // Week 2 Tuesday (2026-09-15) is suppressed; Week 2 Monday (2026-09-14) remains.
+    let week2Blocks = ScheduleEngine.blocks(table: preview.table, week: 2, calendar: calendar)
+    #expect(week2Blocks.count == 1)
+    #expect(week2Blocks[0].weekday == 1)
+
+    // Multi-week widget & reminder planners match holiday suppression with precomputed holidayDays.
+    let data = AppData(timetables: [preview.table], selectedID: preview.table.id)
+    let lessons = WidgetSchedule.lessons(data: data, from: firstDay, days: 14, calendar: calendar)
+    #expect(lessons.count == 2)
+    let reminders = LessonReminderPlanner.reminders(data: data, now: firstDay, calendar: calendar)
+    #expect(reminders.count == 2)
+
+    // Boundary check: exactly 420 repeated holidays decode and deduplicate to 1 day.
+    let exactMax = Array(repeating: "\"2026-09-07T00:00:00Z\"", count: Timetable.maxHolidays).joined(separator: ",")
+    let exactMaxJSON = #"{"name":"边界假期","settings":{"startDate":"2026-09-07T00:00:00Z","totalWeeks":60,"holidays":["# + exactMax + #"]},"courses":[]}"#
+    let exactPreview = try TimetableTransfer.decode(Data(exactMaxJSON.utf8), calendar: calendar)
+    #expect(exactPreview.table.holidays.count == 1)
+}
+
