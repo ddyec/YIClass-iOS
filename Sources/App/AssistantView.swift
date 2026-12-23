@@ -16,6 +16,8 @@ struct AssistantView: View {
     @State private var retrySubmission: AssistantSubmission?
     @State private var historyShowing = false
     @State private var conversationID = UUID()
+    @State private var lastSavedSnapshot: ConversationSnapshotKey?
+    @State private var inFlightSnapshot: ConversationSnapshotKey?
     @State private var sourceGrid: PDFGridDocument?
     @State private var directImport: ImportPreview?
     @State private var pendingImport: ImportPreview?
@@ -353,20 +355,57 @@ struct AssistantView: View {
     private func invalidatePlans() { cancel(); pendingReply = nil; selectedPlan = nil; selections = [:] }
     private func persistConversation() {
         guard !messages.isEmpty else { return }
-        store.perform {
-            try store.saveConversation(id: conversationID, messages: messages, modelHistory: modelHistory, importing: planningImport, importTable: importTable)
+        let snapshotKey = ConversationSnapshotKey(
+            id: conversationID,
+            messages: messages,
+            modelHistory: modelHistory,
+            importing: planningImport,
+            importTable: importTable
+        )
+        guard snapshotKey != lastSavedSnapshot && snapshotKey != inFlightSnapshot else { return }
+        inFlightSnapshot = snapshotKey
+        do {
+            let saveTask = try store.saveConversation(
+                id: conversationID,
+                messages: messages,
+                modelHistory: modelHistory,
+                importing: planningImport,
+                importTable: importTable
+            )
+            Task {
+                let succeeded = await saveTask.value
+                if inFlightSnapshot == snapshotKey {
+                    inFlightSnapshot = nil
+                }
+                if succeeded && conversationID == snapshotKey.id {
+                    lastSavedSnapshot = snapshotKey
+                }
+            }
+        } catch {
+            if inFlightSnapshot == snapshotKey {
+                inFlightSnapshot = nil
+            }
+            store.error = error.localizedDescription
         }
     }
     private func openConversation(_ conversation: ConversationRecord) {
         persistConversation(); invalidatePlans()
         conversationID = conversation.id; messages = conversation.messages; modelHistory = conversation.modelHistory
         planningImport = conversation.importing; importTable = conversation.importTable
+        inFlightSnapshot = nil
+        lastSavedSnapshot = ConversationSnapshotKey(
+            id: conversation.id,
+            messages: conversation.messages,
+            modelHistory: conversation.modelHistory,
+            importing: conversation.importing,
+            importTable: conversation.importTable
+        )
         syncComposer(text: "", dismissKeyboard: true); pendingImages = []; retrySubmission = nil; historyShowing = false
     }
     private func reset() {
         persistConversation(); invalidatePlans(); messages = []; modelHistory = []; syncComposer(text: "", dismissKeyboard: true); importTable = nil
         cancelImport(); photo = nil
-        conversationID = UUID(); planningImport = importMode; pendingImages = []; retrySubmission = nil
+        conversationID = UUID(); lastSavedSnapshot = nil; inFlightSnapshot = nil; planningImport = importMode; pendingImages = []; retrySubmission = nil
         sourceImages = []; sourceText = ""; sourceGrid = nil
     }
     private var sourceReviewView: some View {
