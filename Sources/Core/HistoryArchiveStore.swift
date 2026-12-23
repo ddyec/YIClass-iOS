@@ -70,10 +70,12 @@ public struct ArchiveFileIO: Sendable {
 public struct ArchiveIndexLoadResult<Index: ArchiveIndexContainer>: Sendable {
     public var index: Index
     public var issue: String?
+    public var didLoad: Bool
 
-    public init(index: Index, issue: String? = nil) {
+    public init(index: Index, issue: String? = nil, didLoad: Bool = true) {
         self.index = index
         self.issue = issue
+        self.didLoad = didLoad
     }
 }
 
@@ -107,7 +109,7 @@ public actor HistoryArchiveStore<
     public init(libraryFile: URL, io: ArchiveFileIO = .live) {
         self.libraryFile = libraryFile
         let root = libraryFile.deletingLastPathComponent()
-        self.historyDirectory = root.appendingPathComponent("history", isDirectory: true)
+        self.historyDirectory = root.appendingPathComponent("\(libraryFile.lastPathComponent).history", isDirectory: true)
         self.indexFile = historyDirectory.appendingPathComponent("index.json", isDirectory: false)
         self.conversationsDirectory = historyDirectory.appendingPathComponent("conversations", isDirectory: true)
         self.revisionsDirectory = historyDirectory.appendingPathComponent("revisions", isDirectory: true)
@@ -123,50 +125,25 @@ public actor HistoryArchiveStore<
         revisionsDirectory.appendingPathComponent("\(id.uuidString).json", isDirectory: false)
     }
 
-    public func loadIndexIfNeeded() -> ArchiveIndexLoadResult<Index> {
-        if loaded {
-            return ArchiveIndexLoadResult(index: index, issue: issue)
-        }
-        loaded = true
-        if io.fileExists(indexFile) {
-            do {
-                let bytes = try io.read(indexFile)
-                index = try JSONCoding.decoder().decode(Index.self, from: bytes)
-                issue = nil
-                if io.fileExists(legacyHistoryFile) {
-                    try? io.remove(legacyHistoryFile)
-                }
-            } catch {
-                preserveDamagedFileIfPresent(indexFile)
-                index = Index(conversations: [], revisions: [])
-                issue = "历史记录读取失败，原文件将保留备份。"
-            }
-            return ArchiveIndexLoadResult(index: index, issue: issue)
-        }
-
-        if io.fileExists(legacyHistoryFile) {
-            do {
-                let legacyBytes = try io.read(legacyHistoryFile)
-                let legacy = try JSONCoding.decoder().decode(Legacy.self, from: legacyBytes)
-                let migrated = try migrateLegacyArchive(legacy)
-                index = migrated
-                issue = nil
-            } catch {
-                preserveDamagedFileIfPresent(legacyHistoryFile)
-                legacyDamagedPendingRemoval = true
-                index = Index(conversations: [], revisions: [])
-                issue = "历史记录读取失败，原文件将保留备份。"
-            }
-            return ArchiveIndexLoadResult(index: index, issue: issue)
-        }
-
-        index = Index(conversations: [], revisions: [])
+    public func acknowledgeIssue() {
         issue = nil
-        return ArchiveIndexLoadResult(index: index, issue: issue)
     }
 
-    public func saveRevision(_ revision: Revision) throws -> Index {
-        _ = loadIndexIfNeeded()
+    public func loadIndexIfNeeded() -> ArchiveIndexLoadResult<Index> {
+        switch loadIndexInternal() {
+        case .success(let result):
+            return result
+        case .failure(let failure):
+            return ArchiveIndexLoadResult(
+                index: Index(conversations: [], revisions: []),
+                issue: failure.userMessage,
+                didLoad: false
+            )
+        }
+    }
+
+    public func saveRevision(_ revision: Revision) throws -> ArchiveIndexLoadResult<Index> {
+        try ensureLoaded()
         try io.createDirectory(revisionsDirectory)
         let recordData = try JSONCoding.compactEncoder().encode(revision)
         try io.write(recordData, revisionFile(for: revision.id))
@@ -182,12 +159,11 @@ public actor HistoryArchiveStore<
             try? io.remove(revisionFile(for: old.id))
         }
         index = updated
-        issue = nil
-        return updated
+        return ArchiveIndexLoadResult(index: updated, issue: issue, didLoad: true)
     }
 
-    public func saveConversation(_ conversation: Conversation) throws -> Index {
-        _ = loadIndexIfNeeded()
+    public func saveConversation(_ conversation: Conversation) throws -> ArchiveIndexLoadResult<Index> {
+        try ensureLoaded()
         try io.createDirectory(conversationsDirectory)
         let recordData = try JSONCoding.compactEncoder().encode(conversation)
         try io.write(recordData, conversationFile(for: conversation.id))
@@ -203,18 +179,22 @@ public actor HistoryArchiveStore<
             try? io.remove(conversationFile(for: old.id))
         }
         index = updated
-        issue = nil
-        return updated
+        return ArchiveIndexLoadResult(index: updated, issue: issue, didLoad: true)
     }
 
     public func loadConversation(id: UUID) throws -> Conversation {
-        _ = loadIndexIfNeeded()
+        try ensureLoaded()
         let url = conversationFile(for: id)
         guard io.fileExists(url) else {
             throw AppFailure("历史对话文件缺失，无法读取。")
         }
+        let bytes: Data
         do {
-            let bytes = try io.read(url)
+            bytes = try io.read(url)
+        } catch {
+            throw AppFailure("历史对话文件暂时无法读取：\(error.localizedDescription)")
+        }
+        do {
             return try JSONCoding.decoder().decode(Conversation.self, from: bytes)
         } catch {
             throw AppFailure("历史对话文件已损坏，无法读取。")
@@ -222,17 +202,100 @@ public actor HistoryArchiveStore<
     }
 
     public func loadRevision(id: UUID) throws -> Revision {
-        _ = loadIndexIfNeeded()
+        try ensureLoaded()
         let url = revisionFile(for: id)
         guard io.fileExists(url) else {
             throw AppFailure("恢复记录文件缺失，无法读取。")
         }
+        let bytes: Data
         do {
-            let bytes = try io.read(url)
+            bytes = try io.read(url)
+        } catch {
+            throw AppFailure("恢复记录文件暂时无法读取：\(error.localizedDescription)")
+        }
+        do {
             return try JSONCoding.decoder().decode(Revision.self, from: bytes)
         } catch {
             throw AppFailure("恢复记录文件已损坏，无法读取。")
         }
+    }
+
+    private struct TransientLoadFailure: Error {
+        let userMessage: String
+    }
+
+    private func ensureLoaded() throws {
+        if case .failure(let failure) = loadIndexInternal() {
+            throw AppFailure(failure.userMessage)
+        }
+    }
+
+    private func loadIndexInternal() -> Result<ArchiveIndexLoadResult<Index>, TransientLoadFailure> {
+        if loaded {
+            return .success(ArchiveIndexLoadResult(index: index, issue: issue, didLoad: true))
+        }
+
+        if io.fileExists(indexFile) {
+            let bytes: Data
+            do {
+                bytes = try io.read(indexFile)
+            } catch {
+                return .failure(TransientLoadFailure(userMessage: "历史记录暂时无法读取，原文件已保留：\(error.localizedDescription)"))
+            }
+            do {
+                index = try JSONCoding.decoder().decode(Index.self, from: bytes)
+                issue = nil
+                loaded = true
+                if io.fileExists(legacyHistoryFile) {
+                    try? io.remove(legacyHistoryFile)
+                }
+                return .success(ArchiveIndexLoadResult(index: index, issue: nil, didLoad: true))
+            } catch {
+                guard preserveDamagedFileIfPresent(indexFile) else {
+                    return .failure(TransientLoadFailure(userMessage: "历史记录已损坏且备份失败，原文件已保留。"))
+                }
+                index = Index(conversations: [], revisions: [])
+                issue = "历史记录读取失败，原文件已保留备份。"
+                loaded = true
+                return .success(ArchiveIndexLoadResult(index: index, issue: issue, didLoad: true))
+            }
+        }
+
+        if io.fileExists(legacyHistoryFile) {
+            let legacyBytes: Data
+            do {
+                legacyBytes = try io.read(legacyHistoryFile)
+            } catch {
+                return .failure(TransientLoadFailure(userMessage: "历史记录暂时无法读取，原文件已保留：\(error.localizedDescription)"))
+            }
+            let legacy: Legacy
+            do {
+                legacy = try JSONCoding.decoder().decode(Legacy.self, from: legacyBytes)
+            } catch {
+                guard preserveDamagedFileIfPresent(legacyHistoryFile) else {
+                    return .failure(TransientLoadFailure(userMessage: "历史记录已损坏且备份失败，原文件已保留。"))
+                }
+                legacyDamagedPendingRemoval = true
+                index = Index(conversations: [], revisions: [])
+                issue = "历史记录读取失败，原文件已保留备份。"
+                loaded = true
+                return .success(ArchiveIndexLoadResult(index: index, issue: issue, didLoad: true))
+            }
+            do {
+                let migrated = try migrateLegacyArchive(legacy)
+                index = migrated
+                issue = nil
+                loaded = true
+                return .success(ArchiveIndexLoadResult(index: index, issue: nil, didLoad: true))
+            } catch {
+                return .failure(TransientLoadFailure(userMessage: "历史记录迁移失败，原文件已保留：\(error.localizedDescription)"))
+            }
+        }
+
+        index = Index(conversations: [], revisions: [])
+        issue = nil
+        loaded = true
+        return .success(ArchiveIndexLoadResult(index: index, issue: nil, didLoad: true))
     }
 
     private func migrateLegacyArchive(_ legacy: Legacy) throws -> Index {
@@ -267,17 +330,23 @@ public actor HistoryArchiveStore<
         let bytes = try JSONCoding.compactEncoder().encode(next)
         try io.write(bytes, indexFile)
         if legacyDamagedPendingRemoval {
-            if io.fileExists(legacyHistoryFile) {
-                try? io.remove(legacyHistoryFile)
+            if !io.fileExists(legacyHistoryFile) {
+                legacyDamagedPendingRemoval = false
+            } else if (try? io.remove(legacyHistoryFile)) != nil {
+                legacyDamagedPendingRemoval = false
             }
-            legacyDamagedPendingRemoval = false
         }
     }
 
-    private func preserveDamagedFileIfPresent(_ source: URL) {
-        guard io.fileExists(source) else { return }
+    private func preserveDamagedFileIfPresent(_ source: URL) -> Bool {
+        guard io.fileExists(source) else { return true }
         let preserved = source.appendingPathExtension("damaged-\(UUID().uuidString)")
-        try? io.copy(source, preserved)
+        do {
+            try io.copy(source, preserved)
+            return io.fileExists(preserved)
+        } catch {
+            return false
+        }
     }
 }
 
@@ -287,10 +356,11 @@ public struct ConversationSnapshotKey: Equatable, Sendable {
         let role: String
         let content: String
         let hasImages: Bool
+        let toolCalls: [ChatToolCall]?
         let toolCallID: String?
     }
 
-    private let id: UUID
+    public let id: UUID
     private let messages: [MessageSignature]
     private let modelHistory: [MessageSignature]
     private let importing: Bool
@@ -305,10 +375,10 @@ public struct ConversationSnapshotKey: Equatable, Sendable {
     ) {
         self.id = id
         self.messages = messages.map {
-            MessageSignature(id: $0.id, role: $0.role, content: $0.content, hasImages: !$0.images.isEmpty, toolCallID: $0.tool_call_id)
+            MessageSignature(id: $0.id, role: $0.role, content: $0.content, hasImages: !$0.images.isEmpty, toolCalls: $0.tool_calls, toolCallID: $0.tool_call_id)
         }
         self.modelHistory = modelHistory.map {
-            MessageSignature(id: $0.id, role: $0.role, content: $0.content, hasImages: !$0.images.isEmpty, toolCallID: $0.tool_call_id)
+            MessageSignature(id: $0.id, role: $0.role, content: $0.content, hasImages: !$0.images.isEmpty, toolCalls: $0.tool_calls, toolCallID: $0.tool_call_id)
         }
         self.importing = importing
         self.importTable = importTable

@@ -234,9 +234,9 @@ private final class AtomicCounter: @unchecked Sendable {
             messages: [ChatMessage(role: "user", content: "按通知调课", images: [attachment])],
             modelHistory: [ChatMessage(role: "user", content: "原排9月28日调整至10月18日", images: [attachment])], importing: false, importTable: nil)
         await store.waitForPendingWrites()
-        let historyDir = directory.appendingPathComponent("history", isDirectory: true)
+        let historyDir = directory.appendingPathComponent("library.json.history", isDirectory: true)
         let indexBytes = try Data(contentsOf: historyDir.appendingPathComponent("index.json"))
-        precondition(!indexBytes.contains(UInt8(ascii: "\n")), "history/index.json should be compact JSON")
+        precondition(!indexBytes.contains(UInt8(ascii: "\n")), "library.json.history/index.json should be compact JSON")
         let convBytes = try Data(contentsOf: historyDir.appendingPathComponent("conversations/\(conversationID.uuidString).json"))
         precondition(!convBytes.contains(UInt8(ascii: "\n")), "conversation file should be compact JSON")
 
@@ -450,6 +450,77 @@ private final class AtomicCounter: @unchecked Sendable {
                      "Expected evicted 21st conversation file to be removed, got \(convRemovedURLs)")
 
         print("PASS: 30-revision/20-conversation AppStore write-amplification and eviction verified")
+
+        // Verify saveConversation onResult reports failure/success and synchronous restoreRevision avoids re-reading disk
+        let retryDir = directory.appendingPathComponent("retry", isDirectory: true)
+        try FileManager.default.createDirectory(at: retryDir, withIntermediateDirectories: true)
+        let retryFile = retryDir.appendingPathComponent("library.json")
+        let failWriteFlag = OSAllocatedUnfairLock(initialState: true)
+        let retryReads = OSAllocatedUnfairLock(initialState: [URL]())
+        let retryIO = ArchiveFileIO(
+            fileExists: ArchiveFileIO.live.fileExists,
+            read: { url in
+                retryReads.withLock { $0.append(url) }
+                return try ArchiveFileIO.live.read(url)
+            },
+            write: { data, url in
+                if failWriteFlag.withLock({ $0 }) {
+                    throw AppFailure("Simulated disk full")
+                }
+                try ArchiveFileIO.live.write(data, url)
+            },
+            copy: ArchiveFileIO.live.copy,
+            remove: ArchiveFileIO.live.remove,
+            createDirectory: ArchiveFileIO.live.createDirectory
+        )
+        let retryStore = AppStore(storageURL: retryFile, widgetWriter: { _ in }, archiveIO: retryIO)
+        await retryStore.waitForInitialLoad()
+        let retryConvID = UUID()
+        let firstSaveTask = try retryStore.saveConversation(
+            id: retryConvID,
+            messages: [ChatMessage(role: "user", content: "重试测试")],
+            modelHistory: [ChatMessage(role: "user", content: "重试测试")],
+            importing: false,
+            importTable: nil
+        )
+        let firstCallbackResult = await firstSaveTask.value
+        await retryStore.waitForPendingWrites()
+        precondition(firstCallbackResult == false, "saveConversation must report failure when async disk write fails")
+        failWriteFlag.withLock { $0 = false }
+        let secondSaveTask = try retryStore.saveConversation(
+            id: retryConvID,
+            messages: [ChatMessage(role: "user", content: "重试测试")],
+            modelHistory: [ChatMessage(role: "user", content: "重试测试")],
+            importing: false,
+            importTable: nil
+        )
+        let secondCallbackResult = await secondSaveTask.value
+        await retryStore.waitForPendingWrites()
+        precondition(secondCallbackResult == true, "saveConversation retry must report success once disk write succeeds")
+        try retryStore.saveCourse(english, tableID: retryStore.table.id)
+        await retryStore.waitForPendingWrites()
+        let loadedRev = try await retryStore.loadRevision(retryStore.revisions.first!.id)
+        retryReads.withLock { $0.removeAll() }
+        try retryStore.restoreRevision(loadedRev)
+        await retryStore.waitForPendingWrites()
+        precondition(retryReads.withLock { $0.isEmpty }, "Synchronous restoreRevision(_:LibraryRevision) must not re-read disk")
+
+        // Verify cold-start edit against corrupt index.json preserves historyIssue until acknowledged
+        let corruptDir = directory.appendingPathComponent("corrupt-issue", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        let corruptFile = corruptDir.appendingPathComponent("library.json")
+        let corruptHistoryDir = corruptDir.appendingPathComponent("library.json.history", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptHistoryDir, withIntermediateDirectories: true)
+        try Data("{corrupt".utf8).write(to: corruptHistoryDir.appendingPathComponent("index.json"))
+        let corruptStore = AppStore(storageURL: corruptFile) { _ in }
+        await corruptStore.waitForInitialLoad()
+        try corruptStore.saveCourse(english, tableID: corruptStore.table.id)
+        await corruptStore.waitForPendingWrites()
+        precondition(corruptStore.historyIssue != nil, "Cold-start edit over corrupt archive must preserve historyIssue")
+        corruptStore.acknowledgeHistoryIssue()
+        await corruptStore.waitForPendingWrites()
+        precondition(corruptStore.historyIssue == nil, "acknowledgeHistoryIssue must clear historyIssue")
+        print("PASS: saveConversation onResult retry, zero-reread restoreRevision, and preserved cold-start corruption historyIssue verified")
         print("PASS: actual AppStore direct AI edit → atomic library.json save → reopen → undo → stale edit rejected without file mutation; empty location and global time preserved")
     }
 }

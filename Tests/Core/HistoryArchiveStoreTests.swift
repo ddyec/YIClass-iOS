@@ -66,20 +66,36 @@ private final class ArchiveIOTracker: @unchecked Sendable {
     private var readURLs: [URL] = []
     private var writeEvents: [(url: URL, bytes: Int)] = []
     private var removeURLs: [URL] = []
+    private var failReadOnPredicate: (@Sendable (URL) -> Bool)?
     private var failWriteOnPredicate: (@Sendable (URL, Int) -> Bool)?
+    private var failCopyOnPredicate: (@Sendable (URL, URL) -> Bool)?
 
     func reset() {
         lock.lock()
         readURLs = []
         writeEvents = []
         removeURLs = []
+        failReadOnPredicate = nil
         failWriteOnPredicate = nil
+        failCopyOnPredicate = nil
+        lock.unlock()
+    }
+
+    func setReadFailure(_ predicate: (@Sendable (URL) -> Bool)?) {
+        lock.lock()
+        failReadOnPredicate = predicate
         lock.unlock()
     }
 
     func setWriteFailure(_ predicate: (@Sendable (URL, Int) -> Bool)?) {
         lock.lock()
         failWriteOnPredicate = predicate
+        lock.unlock()
+    }
+
+    func setCopyFailure(_ predicate: (@Sendable (URL, URL) -> Bool)?) {
+        lock.lock()
+        failCopyOnPredicate = predicate
         lock.unlock()
     }
 
@@ -114,7 +130,11 @@ private final class ArchiveIOTracker: @unchecked Sendable {
             read: { url in
                 self.lock.lock()
                 self.readURLs.append(url)
+                let shouldFail = self.failReadOnPredicate?(url) ?? false
                 self.lock.unlock()
+                if shouldFail {
+                    throw AppFailure("Simulated read failure for \(url.lastPathComponent)")
+                }
                 return try live.read(url)
             },
             write: { data, url in
@@ -130,7 +150,15 @@ private final class ArchiveIOTracker: @unchecked Sendable {
                 self.writeEvents.append((url: url, bytes: data.count))
                 self.lock.unlock()
             },
-            copy: live.copy,
+            copy: { src, dst in
+                self.lock.lock()
+                let shouldFail = self.failCopyOnPredicate?(src, dst) ?? false
+                self.lock.unlock()
+                if shouldFail {
+                    throw AppFailure("Simulated copy failure for \(src.lastPathComponent)")
+                }
+                try live.copy(src, dst)
+            },
             remove: { url in
                 try live.remove(url)
                 self.lock.lock()
@@ -275,19 +303,29 @@ private func makeConversation(index: Int, approximateBytes: Int = 512) -> TestCo
     let crashedStore = TestHistoryStore(libraryFile: libraryFile, io: tracker.makeIO())
     let crashedResult = await crashedStore.loadIndexIfNeeded()
     #expect(crashedResult.issue != nil)
-    // Legacy file MUST still exist so no data is lost!
+    #expect(!crashedResult.didLoad)
+    // Legacy file MUST still exist and must NOT be copied as damaged on transient I/O error!
+    #expect(FileManager.default.fileExists(atPath: legacyFile.path))
+    let damagedDuringTransient = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.contains("damaged-") }
+    #expect(damagedDuringTransient.isEmpty)
+
+    // Subsequent save while transient failure persists must throw and must NOT delete legacy file.
+    let extraRev = TestLibraryRevision(title: "后续修改", data: makeSampleAppData(seed: 9))
+    await #expect(throws: AppFailure.self) {
+        _ = try await crashedStore.saveRevision(extraRev)
+    }
     #expect(FileManager.default.fileExists(atPath: legacyFile.path))
 
-    // Next launch retries migration cleanly and succeeds.
-    let recoveryStore = TestHistoryStore(libraryFile: libraryFile)
-    let recovered = await recoveryStore.loadIndexIfNeeded()
-    #expect(recovered.issue == nil)
-    #expect(recovered.index.revisions.map(\.id) == [rev.id])
-    #expect(recovered.index.conversations.map(\.id) == [conv.id])
+    // Once transient I/O recovers, even the SAME store instance retries migration cleanly without losing legacy records.
+    tracker.setWriteFailure(nil)
+    let savedAfterRecovery = try await crashedStore.saveRevision(extraRev)
+    #expect(savedAfterRecovery.issue == nil)
+    #expect(savedAfterRecovery.index.revisions.map(\.id) == [extraRev.id, rev.id])
+    #expect(savedAfterRecovery.index.conversations.map(\.id) == [conv.id])
     #expect(!FileManager.default.fileExists(atPath: legacyFile.path))
 }
 
-@Test func corruptIndexAndLegacyArchivePreserveDamagedCopyAndSurfaceIssue() async throws {
+@Test func corruptIndexAndLegacyArchivePreserveDamagedCopyAndKeepIssueUntilAcknowledged() async throws {
     let dir1 = try makeTempDir("corrupt-index")
     defer { try? FileManager.default.removeItem(at: dir1) }
     let lib1 = dir1.appendingPathComponent("library.json")
@@ -296,24 +334,73 @@ private func makeConversation(index: Int, approximateBytes: Int = 512) -> TestCo
     try FileManager.default.createDirectory(at: historyDir1, withIntermediateDirectories: true)
     try Data("{broken index".utf8).write(to: await store1.indexFile)
 
-    let result1 = await store1.loadIndexIfNeeded()
-    #expect(result1.issue != nil)
+    // Cold-start save before opening History must back up corrupt index and preserve issue across writes.
+    let savedResult = try await store1.saveRevision(TestLibraryRevision(title: "新记录", data: makeSampleAppData()))
+    #expect(savedResult.index.revisions.count == 1)
+    #expect(savedResult.issue != nil)
     let damagedIndexFiles = try FileManager.default.contentsOfDirectory(atPath: historyDir1.path).filter { $0.contains("damaged-") }
     #expect(damagedIndexFiles.count == 1)
 
-    // Subsequent save recovers cleanly.
-    let savedIndex = try await store1.saveRevision(TestLibraryRevision(title: "新记录", data: makeSampleAppData()))
-    #expect(savedIndex.revisions.count == 1)
+    // Issue stays visible on subsequent saves until explicitly acknowledged.
+    let secondSave = try await store1.saveConversation(makeConversation(index: 1))
+    #expect(secondSave.issue != nil)
+    await store1.acknowledgeIssue()
+    let afterAck = await store1.loadIndexIfNeeded()
+    #expect(afterAck.issue == nil)
 
-    let dir2 = try makeTempDir("corrupt-legacy")
+    // When damaged-file backup copy fails, original corrupt legacy file must NOT be deleted or overwritten.
+    let dir2 = try makeTempDir("corrupt-legacy-copy-fail")
     defer { try? FileManager.default.removeItem(at: dir2) }
     let lib2 = dir2.appendingPathComponent("library.json")
-    try Data("{broken legacy".utf8).write(to: lib2.appendingPathExtension("history.json"))
-    let store2 = TestHistoryStore(libraryFile: lib2)
-    let result2 = await store2.loadIndexIfNeeded()
-    #expect(result2.issue != nil)
+    let legacy2 = lib2.appendingPathExtension("history.json")
+    try Data("{broken legacy".utf8).write(to: legacy2)
+    let tracker2 = ArchiveIOTracker()
+    tracker2.setCopyFailure { _, _ in true }
+    let store2 = TestHistoryStore(libraryFile: lib2, io: tracker2.makeIO())
+
+    let failedBackupResult = await store2.loadIndexIfNeeded()
+    #expect(!failedBackupResult.didLoad)
+    #expect(failedBackupResult.issue != nil)
+    #expect(FileManager.default.fileExists(atPath: legacy2.path))
+    await #expect(throws: AppFailure.self) {
+        _ = try await store2.saveRevision(TestLibraryRevision(title: "不应删除旧文件", data: makeSampleAppData()))
+    }
+    #expect(FileManager.default.fileExists(atPath: legacy2.path))
+
+    // Once copy succeeds, backup is created and new saves succeed while preserving the warning issue.
+    tracker2.setCopyFailure(nil)
+    let recoveredSave = try await store2.saveRevision(TestLibraryRevision(title: "备份后新记录", data: makeSampleAppData()))
+    #expect(recoveredSave.didLoad)
+    #expect(recoveredSave.issue != nil)
+    #expect(recoveredSave.index.revisions.count == 1)
     let damagedLegacyFiles = try FileManager.default.contentsOfDirectory(atPath: dir2.path).filter { $0.contains("damaged-") }
     #expect(damagedLegacyFiles.count == 1)
+    #expect(!FileManager.default.fileExists(atPath: legacy2.path))
+}
+
+@Test func siblingLibrariesInSameDirectoryUseIsolatedHistoryDirectories() async throws {
+    let dir = try makeTempDir("isolated-history-dirs")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let libA = dir.appendingPathComponent("library-a.json")
+    let libB = dir.appendingPathComponent("library-b.json")
+    let storeA = TestHistoryStore(libraryFile: libA)
+    let storeB = TestHistoryStore(libraryFile: libB)
+
+    let histDirA = await storeA.historyDirectory
+    let histDirB = await storeB.historyDirectory
+    #expect(histDirA != histDirB)
+    #expect(histDirA.lastPathComponent == "library-a.json.history")
+    #expect(histDirB.lastPathComponent == "library-b.json.history")
+
+    let revA = TestLibraryRevision(title: "A 记录", data: makeSampleAppData(seed: 1))
+    let revB = TestLibraryRevision(title: "B 记录", data: makeSampleAppData(seed: 2))
+    _ = try await storeA.saveRevision(revA)
+    _ = try await storeB.saveRevision(revB)
+
+    let loadedA = await TestHistoryStore(libraryFile: libA).loadIndexIfNeeded()
+    let loadedB = await TestHistoryStore(libraryFile: libB).loadIndexIfNeeded()
+    #expect(loadedA.index.revisions.map(\.id) == [revA.id])
+    #expect(loadedB.index.revisions.map(\.id) == [revB.id])
 }
 
 @Test func missingOrCorruptSingleRecordDoesNotBlockOtherRecords() async throws {
@@ -366,7 +453,7 @@ private func makeConversation(index: Int, approximateBytes: Int = 512) -> TestCo
 
     tracker.reset()
     let newRevision = TestLibraryRevision(title: "版本-30", data: makeSampleAppData(seed: 30))
-    let updatedIndex = try await store.saveRevision(newRevision)
+    let updatedIndex = try await store.saveRevision(newRevision).index
 
     let expectedNewURL = await store.revisionFile(for: newRevision.id)
     let indexURL = await store.indexFile
@@ -403,7 +490,7 @@ private func makeConversation(index: Int, approximateBytes: Int = 512) -> TestCo
 
     tracker.reset()
     let newConversation = makeConversation(index: 20)
-    let updatedIndex = try await store.saveConversation(newConversation)
+    let updatedIndex = try await store.saveConversation(newConversation).index
 
     let expectedNewURL = await store.conversationFile(for: newConversation.id)
     let indexURL = await store.indexFile
@@ -431,6 +518,15 @@ private func makeConversation(index: Int, approximateBytes: Int = 512) -> TestCo
 
     let keyWithImportTable = ConversationSnapshotKey(id: id, messages: [msg1], modelHistory: [msg1], importing: true, importTable: table1)
     #expect(keyA != keyWithImportTable)
+
+    let toolCall = ChatToolCall(id: "call_1", type: "function", function: .init(name: "get_schedule_dates", arguments: "{}"))
+    let msgWithToolCall = ChatMessage(id: msg1.id, role: "assistant", content: "", toolCalls: [toolCall])
+    let msgWithDifferentToolCall = ChatMessage(id: msg1.id, role: "assistant", content: "", toolCalls: [
+        ChatToolCall(id: "call_2", type: "function", function: .init(name: "get_schedule_dates", arguments: "{\"week\":2}"))
+    ])
+    let keyToolA = ConversationSnapshotKey(id: id, messages: [msg1], modelHistory: [msgWithToolCall], importing: false, importTable: nil)
+    let keyToolB = ConversationSnapshotKey(id: id, messages: [msg1], modelHistory: [msgWithDifferentToolCall], importing: false, importTable: nil)
+    #expect(keyToolA != keyToolB)
 }
 
 @Test func benchmarkIndexedPerRecordArchiveAchievesOverTenXWriteByteReduction() async throws {

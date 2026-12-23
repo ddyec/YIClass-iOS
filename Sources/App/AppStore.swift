@@ -191,10 +191,20 @@ actor AppStorePersistence {
                 let result = await store.loadIndexIfNeeded()
                 self.archiveIndex = result.index
                 self.historyIssue = result.issue
-                self.isArchiveLoaded = true
+                if result.didLoad {
+                    self.isArchiveLoaded = true
+                }
             }
         }
         await waitForPendingArchiveWrites()
+    }
+
+    func acknowledgeHistoryIssue() {
+        historyIssue = nil
+        let store = archiveStore
+        enqueueArchive {
+            await store.acknowledgeIssue()
+        }
     }
 
     func loadConversation(_ id: UUID) async throws -> ConversationRecord {
@@ -260,10 +270,10 @@ actor AppStorePersistence {
             let store = archiveStore
             enqueueArchive { [weak self] in
                 do {
-                    let updatedIndex = try await store.saveRevision(revision)
-                    self?.archiveIndex = updatedIndex
-                    self?.isArchiveLoaded = true
-                    self?.historyIssue = nil
+                    let result = try await store.saveRevision(revision)
+                    self?.archiveIndex = result.index
+                    self?.isArchiveLoaded = result.didLoad
+                    self?.historyIssue = result.issue
                 } catch {
                     self?.historyIssue = error.localizedDescription
                 }
@@ -271,7 +281,14 @@ actor AppStorePersistence {
         }
     }
 
-    func saveConversation(id: UUID, messages: [ChatMessage], modelHistory: [ChatMessage], importing: Bool, importTable: Timetable?) throws {
+    @discardableResult
+    func saveConversation(
+        id: UUID,
+        messages: [ChatMessage],
+        modelHistory: [ChatMessage],
+        importing: Bool,
+        importTable: Timetable?
+    ) throws -> Task<Bool, Never> {
         guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
         func withoutImages(_ messages: [ChatMessage]) -> [ChatMessage] {
             messages.suffix(100).map { message in
@@ -289,24 +306,39 @@ actor AppStorePersistence {
             importTable: importTable
         )
         let store = archiveStore
-        enqueueArchive { [weak self] in
+        let previous = pendingArchiveWork
+        archiveWorkGeneration &+= 1
+        let saveTask = Task<Bool, Never> { @MainActor [weak self] in
+            await previous?.value
             do {
-                let updatedIndex = try await store.saveConversation(record)
-                self?.archiveIndex = updatedIndex
-                self?.isArchiveLoaded = true
-                self?.historyIssue = nil
+                let result = try await store.saveConversation(record)
+                self?.archiveIndex = result.index
+                self?.isArchiveLoaded = result.didLoad
+                self?.historyIssue = result.issue
+                return true
             } catch {
                 self?.historyIssue = error.localizedDescription
                 self?.error = error.localizedDescription
+                return false
             }
         }
+        pendingArchiveWork = Task { @MainActor in
+            _ = await saveTask.value
+        }
+        return saveTask
+    }
+
+    func restoreRevision(_ revision: LibraryRevision) throws {
+        guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
+        guard !loadFailed else { throw AppFailure("请先恢复本地数据。") }
+        try commit(revision.data, undoable: true, reason: "恢复历史记录")
     }
 
     func restoreRevision(_ id: UUID) async throws {
         guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
         guard !loadFailed else { throw AppFailure("请先恢复本地数据。") }
         let revision = try await loadRevision(id)
-        try commit(revision.data, undoable: true, reason: "恢复历史记录")
+        try restoreRevision(revision)
     }
     func syncWidgets(force: Bool = false, includeReminders: Bool = true) {
         guard isLoaded, !loadFailed else { return }
