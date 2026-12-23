@@ -1,7 +1,29 @@
 import Foundation
 import YIClassCore
 
-struct ConversationRecord: Codable, Identifiable, Sendable {
+struct ConversationSummary: ArchiveSummaryItem {
+    var id: UUID
+    var title: String
+    var date: Date
+}
+
+struct RevisionSummary: ArchiveSummaryItem {
+    var id: UUID
+    var title: String
+    var date: Date
+}
+
+struct AssistantArchiveIndex: ArchiveIndexContainer {
+    var conversations: [ConversationSummary] = []
+    var revisions: [RevisionSummary] = []
+
+    init(conversations: [ConversationSummary] = [], revisions: [RevisionSummary] = []) {
+        self.conversations = conversations
+        self.revisions = revisions
+    }
+}
+
+struct ConversationRecord: ArchiveRecordItem {
     var id: UUID
     var title: String
     var date: Date
@@ -9,14 +31,24 @@ struct ConversationRecord: Codable, Identifiable, Sendable {
     var modelHistory: [ChatMessage]
     var importing: Bool
     var importTable: Timetable?
+
+    var summary: ConversationSummary {
+        ConversationSummary(id: id, title: title, date: date)
+    }
 }
-struct LibraryRevision: Codable, Identifiable, Sendable {
+
+struct LibraryRevision: ArchiveRecordItem {
     var id = UUID()
     var date = Date()
     var title: String
     var data: AppData
+
+    var summary: RevisionSummary {
+        RevisionSummary(id: id, title: title, date: date)
+    }
 }
-struct AssistantArchive: Codable, Sendable {
+
+struct AssistantArchive: LegacyArchiveContainer {
     var conversations: [ConversationRecord] = []
     var revisions: [LibraryRevision] = []
 }
