@@ -115,10 +115,7 @@ struct LessonWidgetView: View {
         }.accessibilityLabel("\(lesson.course.name)，\(ongoing ? "下课" : "上课")时间 \(target.formatted(date: .abbreviated, time: .shortened))，\(lesson.course.location)")
     }
     private func clockRange(_ lesson: ScheduledLesson) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: lesson.start) + "–" + formatter.string(from: lesson.end)
+        DateFormatting.clockRange(start: lesson.start, end: lesson.end)
     }
     private func courseEmphasis(_ lesson: ScheduledLesson) -> Double {
         if lesson.end <= entry.date { return 0.38 }

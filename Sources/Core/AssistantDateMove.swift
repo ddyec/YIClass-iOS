@@ -10,10 +10,7 @@ public struct AssistantDateMove: Codable, Sendable {
 
 public enum AssistantDateEdits {
     public static func date(_ text: String, calendar: Calendar = .current) throws -> Date {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar; formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone; formatter.dateFormat = "yyyy-MM-dd"; formatter.isLenient = false
-        guard let result = formatter.date(from: text), formatter.string(from: result) == text else {
+        guard let result = DateFormatting.parseYearMonthDay(text, calendar: calendar) else {
             throw AppFailure("调课日期必须为有效的 yyyy-MM-dd。")
         }
         return result
@@ -85,12 +82,17 @@ public enum AssistantDateEdits {
     public static func summary(before: Timetable, after: Timetable, moves: [AssistantDateMove], calendar: Calendar = .current) -> String {
         if !moves.isEmpty {
             return moves.map { move in
-                let names = before.courses.filter { course in
-                    guard let source = try? date(move.from, calendar: calendar) else { return false }
+                let names: [String]
+                if let source = try? date(move.from, calendar: calendar) {
                     let week = ScheduleEngine.week(on: source, table: before, calendar: calendar)
                     let day = (calendar.component(.weekday, from: source) + 5) % 7 + 1
-                    return (move.courseIDs == nil || move.courseIDs!.contains(course.id)) && course.schedules.contains { $0.weekday == day && $0.weekPattern.contains(week) }
-                }.map(\.name)
+                    let selectedIDs = move.courseIDs.map(Set.init)
+                    names = before.courses.filter { course in
+                        (selectedIDs == nil || selectedIDs!.contains(course.id)) && course.schedules.contains { $0.weekday == day && $0.weekPattern.contains(week) }
+                    }.map(\.name)
+                } else {
+                    names = []
+                }
                 return "\(move.from) → \(move.to)：\(names.joined(separator: "、"))（\(names.count) 门）。" + (move.targetOriginal == "unschedule" ? "目标日原课程保留为未排时间。" : "")
             }.joined(separator: "\n")
         }
