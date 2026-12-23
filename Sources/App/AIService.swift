@@ -41,7 +41,6 @@ enum APIKeyStore {
 }
 
 @MainActor enum AIService {
-    private static let remoteSession: URLSession = AIRemoteTransport.sharedSession
     static var availability: String {
         switch SystemLanguageModel.default.availability {
         case .available: return "设备端模型可用，课程与对话留在本机。"
@@ -61,12 +60,14 @@ enum APIKeyStore {
             try Task.checkCancellation()
             return try AssistantReply.parse(response.content, table: table, profile: profile)
         case .remote:
+            let session = AIRemoteTransport.makeSession()
+            defer { session.invalidateAndCancel() }
             var turns = [ChatMessage(role: "system", content: AssistantPrompt.instructions + "\n" + context)] + messages
             var queriedDates = Set<String>()
             var repaired = false
             let requireLookup = AssistantTools.needsLookup(messages.last(where: { $0.role == "user" })?.content ?? "")
             for round in 0..<6 {
-                let turn = try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: APIKeyStore.read(), tools: AssistantTools.definitions, requireTool: round == 0 && requireLookup)
+                let turn = try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: APIKeyStore.read(), tools: AssistantTools.definitions, requireTool: round == 0 && requireLookup, session: session)
                 try Task.checkCancellation()
                 if let calls = turn.tool_calls, !calls.isEmpty {
                     turns.append(turn)
@@ -102,13 +103,16 @@ enum APIKeyStore {
         }
     }
     static func test(endpoint: String, model: String, key: String) async throws -> String {
+        let session = AIRemoteTransport.makeSession()
+        defer { session.invalidateAndCancel() }
         let result = try await remoteTurn(messages: [ChatMessage(role: "user", content: "请只回复 OK")],
-                                      endpoint: endpoint, model: model, key: key, testing: true)
+                                      endpoint: endpoint, model: model, key: key, testing: true, session: session)
         guard !result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("接口返回空内容。") }
         return "连接成功 · \(model)"
     }
     private static func remoteTurn(messages: [ChatMessage], endpoint: String, model: String, key: String,
-                               testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false) async throws -> ChatMessage {
+                               testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false,
+                               session: URLSession) async throws -> ChatMessage {
         try await AIRemoteTransport.remoteTurn(
             messages: messages,
             endpoint: endpoint,
@@ -117,7 +121,7 @@ enum APIKeyStore {
             testing: testing,
             tools: tools,
             requireTool: requireTool,
-            session: remoteSession
+            session: session
         )
     }
 

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 public final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     public override init() { super.init() }
@@ -34,8 +37,6 @@ public enum AIRemoteTransport {
         URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 
-    public static let sharedSession: URLSession = makeSession()
-
     public static func remoteTurn(
         messages: [ChatMessage],
         endpoint: String,
@@ -44,7 +45,7 @@ public enum AIRemoteTransport {
         testing: Bool = false,
         tools: [AssistantToolDefinition]? = nil,
         requireTool: Bool = false,
-        session: URLSession = sharedSession
+        session: URLSession
     ) async throws -> ChatMessage {
         let endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = model.trimmingCharacters(in: .whitespacesAndNewlines)

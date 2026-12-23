@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Testing
 @testable import YIClassCore
 
@@ -141,12 +144,14 @@ struct AIRemoteTransportTests {
         #expect(config.urlCache == nil)
         #expect(config.requestCachePolicy == URLSessionConfiguration.ephemeral.requestCachePolicy)
 
-        let sharedConfig = AIRemoteTransport.sharedSession.configuration
-        #expect(sharedConfig.timeoutIntervalForResource == 190)
-        #expect(sharedConfig.httpShouldSetCookies == false)
-        #expect(sharedConfig.httpCookieAcceptPolicy == .never)
-        #expect(sharedConfig.urlCache == nil)
-        #expect(AIRemoteTransport.sharedSession.delegate is NoRedirectDelegate)
+        let session = AIRemoteTransport.makeSession()
+        defer { session.invalidateAndCancel() }
+        let sessionConfig = session.configuration
+        #expect(sessionConfig.timeoutIntervalForResource == 190)
+        #expect(sessionConfig.httpShouldSetCookies == false)
+        #expect(sessionConfig.httpCookieAcceptPolicy == .never)
+        #expect(sessionConfig.urlCache == nil)
+        #expect(session.delegate is NoRedirectDelegate)
     }
 
     @Test func consecutiveTurnsReuseSessionWithoutInvalidation() async throws {
@@ -324,7 +329,7 @@ struct AIRemoteTransportTests {
         #expect((session.configuration.httpCookieStorage?.cookies ?? []).isEmpty)
     }
 
-    @Test func updatedAPIKeyAndEndpointTakeEffectImmediatelyOnSharedSession() async throws {
+    @Test func updatedAPIKeyAndEndpointTakeEffectImmediatelyOnReusedSession() async throws {
         let hostA = "key-a-\(UUID().uuidString.lowercased()).example"
         let hostB = "key-b-\(UUID().uuidString.lowercased()).example"
         let captured = LockedBox<[CapturedRequest]>([])
@@ -388,7 +393,7 @@ struct AIRemoteTransportTests {
         #expect(requests[2].authorization == "Bearer sk-third-key")
     }
 
-    @Test func cancellingOneTaskDoesNotInvalidateSharedSession() async throws {
+    @Test func cancellingOneTaskDoesNotInvalidateReusedSession() async throws {
         let host = "cancel-\(UUID().uuidString.lowercased()).example"
         let slowEndpoint = "https://\(host)/v1/slow"
         let fastEndpoint = "https://\(host)/v1/fast"
@@ -439,7 +444,7 @@ struct AIRemoteTransportTests {
 
         #expect(stopped.withLock { $0 } == true)
 
-        // The same shared URLSession must remain valid and handle subsequent turns.
+        // The same reused URLSession remains valid for subsequent rounds until explicitly invalidated.
         let recovered = try await AIRemoteTransport.remoteTurn(
             messages: [ChatMessage(role: "user", content: "next")],
             endpoint: fastEndpoint,
