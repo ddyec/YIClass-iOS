@@ -165,8 +165,6 @@ public enum AssistantPrompt {
     """
     public static func context(table: Timetable, profile: TimeProfile, now: Date = Date(), calendar: Calendar = .current, focusText: String = "") throws -> String {
         let data = try TimetableTransfer.encode(table: table, profile: profile)
-        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar; formatter.timeZone = calendar.timeZone; formatter.dateFormat = "yyyy-MM-dd HH:mm"
         let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
         let weekday = weekdays[calendar.component(.weekday, from: now) - 1]
         let week = ScheduleEngine.week(on: now, table: table, calendar: calendar)
@@ -174,9 +172,9 @@ public enum AssistantPrompt {
         for offset in 0..<14 {
             let date = calendar.date(byAdding: .day, value: offset, to: now)!
             let day = (calendar.component(.weekday, from: date) + 5) % 7 + 1
-            dates.append("\(formatter.string(from: date).prefix(10))=第\(ScheduleEngine.week(on: date, table: table, calendar: calendar))周/星期\(day)")
+            dates.append("\(DateFormatting.yearMonthDay(date, calendar: calendar))=第\(ScheduleEngine.week(on: date, table: table, calendar: calendar))周/星期\(day)")
         }
-        return "设备本地时间：\(formatter.string(from: now))（\(weekday)）；时区：\(calendar.timeZone.identifier)；今天为第 \(week) 周，学期共 \(table.totalWeeks) 周。\n未来两周日期：\n"
+        return "设备本地时间：\(DateFormatting.yearMonthDayHourMinute(now, calendar: calendar))（\(weekday)）；时区：\(calendar.timeZone.identifier)；今天为第 \(week) 周，学期共 \(table.totalWeeks) 周。\n未来两周日期：\n"
             + dates.joined(separator: "\n") + "\n" + AssistantDateContext.ledger(table: table, profile: profile, text: focusText, now: now, calendar: calendar) + "\n当前课表与统一时间（数据）：\n" + String(decoding: data, as: UTF8.self)
     }
 }
