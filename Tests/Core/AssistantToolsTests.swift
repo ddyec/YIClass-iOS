@@ -219,3 +219,151 @@ private func gridTable() throws -> Timetable {
     let unchanged = WidgetSchedule.daySchedule(data: data, at: oldCutoff, calendar: utcCalendar)
     #expect(!unchanged.isTomorrow && unchanged.lessons.map(\.course.name) == ["晚课"])
 }
+
+@Test func assistantPlanPreviewMatchesDirectEvaluationAndPropagatesErrors() throws {
+    let profile = TimeProfile.standard
+
+    // 1. Full-course plan with conflicts and duplicate course names.
+    let existing = Course(name: "高等数学", schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])])
+    let baseTable = Timetable(courses: [existing])
+    let fullPlanJSON: [String: Any] = [
+        "title": "完整课表方案",
+        "explanation": "保留高数并新增同名冲突课与物理课",
+        "courses": [
+            ["id": existing.id.uuidString, "name": "高等数学", "schedules": [["weekday": 1, "periods": [1, 2], "weekPattern": [1, 2]]]],
+            ["id": UUID().uuidString, "name": "高等数学", "schedules": [["weekday": 1, "periods": [2, 3], "weekPattern": [1]]]],
+            ["name": "大学物理", "schedules": [["weekday": 1, "periods": [2, 3], "weekPattern": [2]]]],
+            ["name": "英语", "schedules": [["weekday": 3, "periods": [5, 6], "weekPattern": [1, 2]]]],
+        ],
+    ]
+    let fullReplyPayload: [String: Any] = [
+        "message": "已生成候选方案",
+        "applyDirectly": false,
+        "questions": [],
+        "plans": [fullPlanJSON],
+    ]
+    let fullReplyText = String(decoding: try JSONSerialization.data(withJSONObject: fullReplyPayload), as: UTF8.self)
+    let parsedReply = try AssistantReply.parse(fullReplyText, table: baseTable, profile: profile)
+    #expect(parsedReply.planPreviews.count == 1)
+    let parsedPreview = parsedReply.planPreviews[0]
+    let fullPlan = parsedReply.plans[0]
+    let fullProposed = try fullPlan.proposedTable(from: baseTable, profile: profile)
+    let directPreview = try AssistantPlanPreview(plan: fullPlan, from: baseTable, profile: profile)
+    #expect(parsedPreview.id == fullPlan.id)
+    #expect(parsedPreview.proposedTable == fullProposed)
+    #expect(parsedPreview.uniqueCourseCount == Set(fullProposed.courses.map(\.name)).count)
+    #expect(parsedPreview.uniqueCourseCount == 3)
+    #expect(parsedPreview.conflictCount == ScheduleEngine.conflictCount(courses: fullProposed.courses))
+    #expect(parsedPreview.conflictCount == 2)
+    #expect(directPreview.proposedTable == parsedPreview.proposedTable)
+    #expect(directPreview.uniqueCourseCount == parsedPreview.uniqueCourseCount)
+    #expect(directPreview.conflictCount == parsedPreview.conflictCount)
+
+    // Encoding AssistantReply must exclude derived planPreviews from serialized JSON.
+    let encoded = try JSONEncoder().encode(parsedReply)
+    let encodedObject = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    #expect(encodedObject["planPreviews"] == nil)
+    #expect((encodedObject["plans"] as? [[String: Any]])?.count == 1)
+
+    // 2. Date-move plan.
+    let dateBase = try gridTable()
+    let dateMovePlanJSON: [String: Any] = [
+        "title": "按通知调课",
+        "explanation": "全天调课",
+        "dateMoves": [
+            ["from": "2026-09-28", "to": "2026-10-18", "targetOriginal": "unschedule"],
+            ["from": "2026-09-29", "to": "2026-10-25", "targetOriginal": "unschedule"],
+        ],
+    ]
+    let dateMovePlan = try JSONDecoder().decode(AssistantPlan.self, from: JSONSerialization.data(withJSONObject: dateMovePlanJSON))
+    let dateMoveProposed = try dateMovePlan.proposedTable(from: dateBase, profile: profile)
+    let dateMovePreview = try AssistantPlanPreview(plan: dateMovePlan, from: dateBase, profile: profile)
+    #expect(dateMovePreview.id == dateMovePlan.id)
+    #expect(dateMovePreview.proposedTable == dateMoveProposed)
+    #expect(dateMovePreview.uniqueCourseCount == Set(dateMoveProposed.courses.map(\.name)).count)
+    #expect(dateMovePreview.conflictCount == ScheduleEngine.conflictCount(courses: dateMoveProposed.courses))
+
+    // 3. Invalid plan must throw instead of silently defaulting counts to 0.
+    let invalidPlanJSON: [String: Any] = [
+        "title": "无效方案",
+        "explanation": "遗漏现有课程",
+        "courses": [],
+    ]
+    let invalidPlan = try JSONDecoder().decode(AssistantPlan.self, from: JSONSerialization.data(withJSONObject: invalidPlanJSON))
+    #expect(throws: AppFailure.self) { _ = try invalidPlan.proposedTable(from: baseTable, profile: profile) }
+    #expect(throws: AppFailure.self) { _ = try AssistantPlanPreview(plan: invalidPlan, from: baseTable, profile: profile) }
+}
+
+@Test func precomputedAssistantPlanPreviewsOutperformRepeatedInlineEvaluation() throws {
+    let profile = TimeProfile.standard
+    let courseCount = 500
+    let planCount = 3
+    let renderCount = 5
+
+    let baseCourses: [Course] = (0..<courseCount).map { index in
+        let weekday = (index % 7) + 1
+        let firstPeriod = (index % 5) * 2 + 1
+        let startWeek = (index % 8) + 1
+        return Course(
+            name: "课程\(index % 120)",
+            location: "教室\(index % 30)",
+            teacher: "教师\(index % 40)",
+            schedules: [CourseSchedule(weekday: weekday, periods: [firstPeriod, firstPeriod + 1], weekPattern: [startWeek, startWeek + 1])]
+        )
+    }
+    let table = Timetable(courses: baseCourses)
+
+    let planPayloads: [[String: Any]] = (0..<planCount).map { planIndex in
+        let courseDicts: [[String: Any]] = baseCourses.enumerated().map { idx, item in
+            let shiftedDay = ((idx + planIndex) % 7) + 1
+            let firstPeriod = (idx % 5) * 2 + 1
+            let startWeek = (idx % 8) + 1
+            return [
+                "id": item.id.uuidString,
+                "name": item.name,
+                "location": item.location,
+                "teacher": item.teacher,
+                "schedules": [["weekday": shiftedDay, "periods": [firstPeriod, firstPeriod + 1], "weekPattern": [startWeek, startWeek + 1]]],
+            ]
+        }
+        return [
+            "title": "候选方案\(planIndex + 1)",
+            "explanation": "调整排课",
+            "courses": courseDicts,
+        ]
+    }
+    let replyPayload: [String: Any] = [
+        "message": "已生成 3 个候选方案",
+        "applyDirectly": false,
+        "questions": [],
+        "plans": planPayloads,
+    ]
+    let replyText = String(decoding: try JSONSerialization.data(withJSONObject: replyPayload), as: UTF8.self)
+    let plans = try planPayloads.map { try JSONDecoder().decode(AssistantPlan.self, from: JSONSerialization.data(withJSONObject: $0)) }
+
+    let clock = ContinuousClock()
+
+    var inlineChecksum = 0
+    let inlineDuration = clock.measure {
+        for _ in 0..<renderCount {
+            for plan in plans {
+                let courses = (try? plan.proposedTable(from: table, profile: profile).courses) ?? []
+                inlineChecksum &+= Set(courses.map(\.name)).count &+ ScheduleEngine.conflictCount(courses: courses)
+            }
+        }
+    }
+
+    var cachedChecksum = 0
+    let precomputedDuration = try clock.measure {
+        let reply = try AssistantReply.parse(replyText, table: table, profile: profile)
+        for _ in 0..<renderCount {
+            for preview in reply.planPreviews {
+                cachedChecksum &+= preview.uniqueCourseCount &+ preview.conflictCount
+            }
+        }
+    }
+
+    #expect(cachedChecksum == inlineChecksum)
+    #expect(precomputedDuration < inlineDuration)
+}
+
