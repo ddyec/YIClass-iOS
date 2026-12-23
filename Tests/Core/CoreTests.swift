@@ -932,3 +932,93 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     }
     #expect(coveredCount >= 20)
 }
+
+@Test func draftConflictCountDependsOnlyOnSchedulesAndTimetableCourses() {
+    let existingA = course("高等数学", day: 1, periods: [1, 2], weeks: [1, 2, 3, 4])
+    let existingB = course("大学物理", day: 1, periods: [2, 3], weeks: [2, 3])
+    let unscheduled = Course(name: "军事理论", schedules: [], unscheduledWeeks: [1, 2, 3])
+    var tableCourses = [existingA, existingB, unscheduled]
+
+    func computeConflictCount(courses: [Course], draft: Course) -> Int {
+        ScheduleEngine.conflictCount(courses: courses.filter { $0.id != draft.id } + [draft])
+    }
+
+    // Opening an existing unscheduled course (schedules == []) must still count conflicts among other courses.
+    var draft = unscheduled
+    let initialUnscheduledConflicts = computeConflictCount(courses: tableCourses, draft: draft)
+    #expect(initialUnscheduledConflicts == 1)
+
+    // Non-schedule metadata edits must not change conflict count.
+    draft.name = "军事理论（更新）"
+    draft.location = "操场"
+    draft.teacher = "王老师"
+    draft.color = 0xFF298F84
+    draft.unscheduledWeeks = [1, 2, 3, 4]
+    #expect(computeConflictCount(courses: tableCourses, draft: draft) == initialUnscheduledConflicts)
+
+    // Adding a conflicting schedule updates the conflict count.
+    draft.unscheduledWeeks = nil
+    draft.schedules = [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])]
+    let afterScheduleAdd = computeConflictCount(courses: tableCourses, draft: draft)
+    #expect(afterScheduleAdd == 3)
+
+    // Editing non-schedule fields on a scheduled course preserves the conflict count.
+    draft.name = "线性代数"
+    draft.location = "二教201"
+    draft.teacher = "李老师"
+    draft.color = 0xFFD36D71
+    #expect(computeConflictCount(courses: tableCourses, draft: draft) == afterScheduleAdd)
+
+    // Switching week pattern to odd-only or non-overlapping weeks updates conflicts accurately.
+    draft.schedules[0].weekPattern = [5, 7, 9]
+    #expect(computeConflictCount(courses: tableCourses, draft: draft) == 1)
+
+    // External timetable course mutations also update the conflict count.
+    tableCourses.append(course("新增冲突课", day: 1, periods: [1], weeks: [5]))
+    #expect(computeConflictCount(courses: tableCourses, draft: draft) == 2)
+}
+
+@Test func cachedConflictCountOutperformsUncachedPerKeystrokeReadsOnLargeTimetable() {
+    let courses: [Course] = (0..<500).map { i in
+        let uniqueMain = CourseSchedule(weekday: (i % 5) + 1, periods: [((i / 5) % 10) + 1], weekPattern: [(i / 50) + 1])
+        let secondary: CourseSchedule
+        if i < 20 {
+            secondary = CourseSchedule(weekday: 6, periods: [1, 2], weekPattern: Array(1...20))
+        } else {
+            secondary = CourseSchedule(weekday: 7, periods: [(i % 20) + 1], weekPattern: [(i / 20) + 1])
+        }
+        return Course(name: "课程\(i)", schedules: [uniqueMain, secondary])
+    }
+    var draft = courses[0]
+    let keystrokes = 10
+    let clock = ContinuousClock()
+
+    var uncachedTotal = 0
+    let uncachedDuration = clock.measure {
+        for step in 0..<keystrokes {
+            draft.name = "课程0-\(step)"
+            // CourseEditor.body previously read conflictCount twice when conflicts > 0.
+            let firstRead = ScheduleEngine.conflictCount(courses: courses.filter { $0.id != draft.id } + [draft])
+            if firstRead > 0 {
+                let secondRead = ScheduleEngine.conflictCount(courses: courses.filter { $0.id != draft.id } + [draft])
+                uncachedTotal &+= secondRead
+            }
+        }
+    }
+
+    var cachedTotal = 0
+    let cachedDuration = clock.measure {
+        let cachedConflictCount = ScheduleEngine.conflictCount(courses: courses.filter { $0.id != draft.id } + [draft])
+        for step in 0..<keystrokes {
+            draft.name = "课程0-\(step)"
+            if cachedConflictCount > 0 {
+                cachedTotal &+= cachedConflictCount
+            }
+        }
+    }
+
+    #expect(uncachedTotal == 190 * keystrokes)
+    #expect(cachedTotal == uncachedTotal)
+    #expect(cachedDuration < uncachedDuration)
+}
+

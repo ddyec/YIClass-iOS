@@ -8,7 +8,7 @@ struct CourseEditor: View {
     let course: Course?
     @State private var draft = Course(name: "", schedules: [])
     @State private var deleteConfirmation = false
-    @State private var conflictCount = 0
+    @State private var cachedConflictCount = 0
     private let palette: [UInt32] = [0xFF637EEA, 0xFF298F84, 0xFFB77938, 0xFFAE65A3, 0xFFD36D71, 0xFF658AAB]
 
     var body: some View {
@@ -57,8 +57,8 @@ struct CourseEditor: View {
                     draft.schedules.append(CourseSchedule(weekday: 1, periods: [1, 2].filter { $0 <= store.profile.periods.count },
                                                          weekPattern: weeks))
                 }
-                if conflictCount > 0 {
-                    Label("有 \(conflictCount) 组课程时间冲突，仍可保存并在周视图并排查看。", systemImage: "exclamationmark.triangle")
+                if cachedConflictCount > 0 {
+                    Label("有 \(cachedConflictCount) 组课程时间冲突，仍可保存并在周视图并排查看。", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange).font(.footnote)
                 }
                 if course != nil {
@@ -86,21 +86,18 @@ struct CourseEditor: View {
                     periods: [1, 2].filter { $0 <= store.profile.periods.count }, weekPattern: Array(1...store.table.totalWeeks))])
                 recomputeConflictCount()
             }
-            .onChange(of: draft.schedules) { _, _ in
-                recomputeConflictCount()
-            }
-            .onChange(of: store.table.courses) { _, _ in
-                recomputeConflictCount()
-            }
+            .onChange(of: draft.schedules) { _, _ in recomputeConflictCount() }
+            .onChange(of: store.table.courses) { _, _ in recomputeConflictCount() }
         }
     }
     private func recomputeConflictCount() {
-        conflictCount = ScheduleEngine.conflictCount(courses: store.table.courses.filter { $0.id != draft.id } + [draft])
+        cachedConflictCount = ScheduleEngine.conflictCount(courses: store.table.courses.filter { $0.id != draft.id } + [draft])
     }
     private func choiceGrid(values: [Int], selection: Binding<[Int]>) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 42))], spacing: 8) {
+        let selectedValues = Set(selection.wrappedValue)
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 42))], spacing: 8) {
             ForEach(values, id: \.self) { value in
-                let selected = selection.wrappedValue.contains(value)
+                let selected = selectedValues.contains(value)
                 Button {
                     if selected { selection.wrappedValue.removeAll { $0 == value } }
                     else { selection.wrappedValue.append(value); selection.wrappedValue.sort() }
