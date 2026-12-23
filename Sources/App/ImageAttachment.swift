@@ -8,19 +8,66 @@ import YIClassCore
 
 enum ImageAttachment {
     private static let maxBytes = 20_000_000
+    private static let maxPixelDimension = 16_384
+    private static let maxPixelCount = 64_000_000
+    private static let sensitiveMetadataKeys: [String] = [
+        kCGImagePropertyGPSDictionary as String,
+        kCGImagePropertyExifDictionary as String,
+        kCGImagePropertyExifAuxDictionary as String,
+        kCGImagePropertyTIFFDictionary as String,
+        kCGImagePropertyIPTCDictionary as String,
+        kCGImagePropertyMakerAppleDictionary as String,
+        kCGImagePropertyMakerCanonDictionary as String,
+        kCGImagePropertyMakerNikonDictionary as String,
+        kCGImagePropertyMakerMinoltaDictionary as String,
+        kCGImagePropertyMakerFujiDictionary as String,
+        kCGImagePropertyMakerOlympusDictionary as String,
+        kCGImagePropertyMakerPentaxDictionary as String,
+        kCGImageProperty8BIMDictionary as String,
+        kCGImagePropertyDNGDictionary as String,
+        kCGImagePropertyCIFFDictionary as String
+    ]
 
     static func read(_ data: Data) async throws -> ChatImage {
         try await Task.detached(priority: .userInitiated) {
             guard data.count <= maxBytes,
                   let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  let identifier = CGImageSourceGetType(source) else {
+                  let identifier = CGImageSourceGetType(source),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+                  let pixelWidth = (properties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue,
+                  let pixelHeight = (properties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue,
+                  pixelWidth > 0, pixelHeight > 0 else {
                 throw AppFailure("无法读取图片，请选择 20 MB 以下的图片。")
             }
+            guard pixelWidth <= maxPixelDimension,
+                  pixelHeight <= maxPixelDimension,
+                  pixelWidth * pixelHeight <= maxPixelCount else {
+                throw AppFailure("图片尺寸过大，请选择较小分辨率的图片。")
+            }
             let type = UTType(identifier as String)
-            guard let image = decodeOrientedImage(from: source) else {
+            let orientation = imageOrientation(from: properties)
+            let passThroughFormats: [(UTType, String)] = [
+                (.jpeg, "image/jpeg"),
+                (.png, "image/png"),
+                (.gif, "image/gif"),
+                (.webP, "image/webp")
+            ]
+            // Pass through clean, upright supported images verbatim to avoid unnecessary lossy re-encoding
+            // or format conversion (preserving full original fidelity for AI recognition).
+            if orientation == 1,
+               !hasSensitiveMetadata(in: properties),
+               let mime = passThroughFormats.first(where: { type?.conforms(to: $0.0) == true })?.1 {
+                return ChatImage(data: data, mimeType: mime)
+            }
+            guard let image = decodeOrientedImage(
+                from: source,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                orientation: orientation
+            ) else {
                 throw AppFailure("图片格式无法转换，请使用 JPEG 或 PNG。")
             }
-            // Re-encode every image without EXIF, GPS, TIFF, IPTC, or camera maker metadata
+            // Re-encode without EXIF, GPS, TIFF, IPTC, or camera maker metadata
             // while keeping full pixel resolution and baked-in visual orientation.
             if type?.conforms(to: .jpeg) == true {
                 var producedOutput = false
@@ -44,29 +91,38 @@ enum ImageAttachment {
         }.value
     }
 
-    private static func decodeOrientedImage(from source: CGImageSource) -> CGImage? {
-        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
-        }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
-        let tiff = properties?[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
-        let orientation = (properties?[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value
+    private static func imageOrientation(from properties: [String: Any]) -> UInt32 {
+        let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+        let raw = (properties[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value
             ?? (tiff?[kCGImagePropertyTIFFOrientation as String] as? NSNumber)?.uint32Value
             ?? 1
-        guard orientation != 1 else {
-            return image
+        return (1...8).contains(raw) ? raw : 1
+    }
+
+    private static func hasSensitiveMetadata(in properties: [String: Any]) -> Bool {
+        if sensitiveMetadataKeys.contains(where: { properties[$0] != nil }) {
+            return true
         }
-        let maxPixelSize = max(image.width, image.height)
-        guard maxPixelSize > 0 else {
-            return image
+        return properties.keys.contains { $0.hasPrefix("{Maker") }
+    }
+
+    private static func decodeOrientedImage(
+        from source: CGImageSource,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        orientation: UInt32
+    ) -> CGImage? {
+        if orientation == 1 {
+            return CGImageSourceCreateImageAtIndex(source, 0, nil)
         }
+        let maxPixelSize = max(pixelWidth, pixelHeight)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) ?? image
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     private static func encodeStripped(_ image: CGImage, as type: UTType, quality: CGFloat? = nil) -> Data? {

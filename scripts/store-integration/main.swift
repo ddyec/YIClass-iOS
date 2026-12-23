@@ -57,9 +57,26 @@ private func verifyStrippedImage(_ data: Data, expectedWidth: Int, expectedHeigh
     @MainActor static func main() async throws {
         let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=")!
         let attachment = try await ImageAttachment.read(png)
-        precondition(attachment.mimeType == "image/png")
-        verifyStrippedImage(attachment.data, expectedWidth: 1, expectedHeight: 1)
+        precondition(attachment.mimeType == "image/png" && attachment.data == png, "Clean upright PNG must pass through verbatim")
         precondition(ImageAttachment.plainText("[x=0.1 y=0.2 w=0.3 h=0.4] 关于调课的通知") == "关于调课的通知")
+
+        let cleanJPEG = makeTestImage(width: 40, height: 20, type: .jpeg, properties: nil)!
+        let cleanJPEGAttachment = try await ImageAttachment.read(cleanJPEG)
+        precondition(cleanJPEGAttachment.mimeType == "image/jpeg" && cleanJPEGAttachment.data == cleanJPEG, "Clean upright JPEG must pass through without lossy re-encoding")
+
+        let cleanGIF = makeTestImage(width: 16, height: 16, type: .gif, properties: nil)!
+        let cleanGIFAttachment = try await ImageAttachment.read(cleanGIF)
+        precondition(cleanGIFAttachment.mimeType == "image/gif" && cleanGIFAttachment.data == cleanGIF, "Clean upright GIF must pass through verbatim")
+
+        let cleanWebP = Data(base64Encoded: "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=")!
+        let cleanWebPAttachment = try await ImageAttachment.read(cleanWebP)
+        precondition(cleanWebPAttachment.mimeType == "image/webp" && cleanWebPAttachment.data == cleanWebP, "Clean upright WebP must pass through verbatim")
+
+        let oversizedPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAATiAAAE4gCAQAAABJeY6yAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=")!
+        do {
+            _ = try await ImageAttachment.read(oversizedPNG)
+            fatalError("Oversized pixel dimension PNG was accepted")
+        } catch is AppFailure { }
 
         let sensitiveMetadata: [CFString: Any] = [
             kCGImagePropertyOrientation: 6,
@@ -85,8 +102,13 @@ private func verifyStrippedImage(_ data: Data, expectedWidth: Int, expectedHeigh
         let jpegInputProps = CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithData(jpegWithMetadata as CFData, nil)!, 0, nil) as? [String: Any]
         precondition(jpegInputProps?[kCGImagePropertyGPSDictionary as String] != nil && jpegInputProps?[kCGImagePropertyExifDictionary as String] != nil, "Test JPEG must contain GPS and EXIF metadata before stripping")
         let jpegAttachment = try await ImageAttachment.read(jpegWithMetadata)
-        precondition(jpegAttachment.mimeType == "image/jpeg")
+        precondition(jpegAttachment.mimeType == "image/jpeg" && jpegAttachment.data != jpegWithMetadata)
         verifyStrippedImage(jpegAttachment.data, expectedWidth: 20, expectedHeight: 40)
+
+        let rotatedCleanJPEG = makeTestImage(width: 40, height: 20, type: .jpeg, properties: [kCGImagePropertyOrientation: 6])!
+        let rotatedCleanAttachment = try await ImageAttachment.read(rotatedCleanJPEG)
+        precondition(rotatedCleanAttachment.mimeType == "image/jpeg" && rotatedCleanAttachment.data != rotatedCleanJPEG)
+        verifyStrippedImage(rotatedCleanAttachment.data, expectedWidth: 20, expectedHeight: 40)
 
         let heicWithMetadata = makeTestImage(width: 40, height: 20, type: .heic, properties: sensitiveMetadata)!
         let heicInputProps = CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithData(heicWithMetadata as CFData, nil)!, 0, nil) as? [String: Any]
@@ -105,15 +127,14 @@ private func verifyStrippedImage(_ data: Data, expectedWidth: Int, expectedHeigh
             ]
         ])!
         let strippedPNGAttachment = try await ImageAttachment.read(pngWithMetadata)
-        precondition(strippedPNGAttachment.mimeType == "image/png")
+        precondition(strippedPNGAttachment.mimeType == "image/png" && strippedPNGAttachment.data != pngWithMetadata)
         verifyStrippedImage(strippedPNGAttachment.data, expectedWidth: 32, expectedHeight: 16)
-        print("PASS: JPEG, HEIC, and PNG attachments strip GPS/EXIF/TIFF/IPTC metadata while preserving oriented pixel dimensions and OCR coordinates stay out of display text")
+        print("PASS: clean JPEG/PNG/GIF/WebP pass through verbatim, oversized pixel dimensions are rejected, and dirty or rotated JPEG/HEIC/PNG attachments strip metadata while baking orientation")
 
         let width = 1200, height = 900
         let largePNG = makeTestImage(width: width, height: height, type: .png, properties: nil)!
         let largeAttachment = try await ImageAttachment.read(largePNG)
-        precondition(largeAttachment.mimeType == "image/png")
-        verifyStrippedImage(largeAttachment.data, expectedWidth: width, expectedHeight: height)
+        precondition(largeAttachment.mimeType == "image/png" && largeAttachment.data == largePNG)
         let attachmentCopy = Data(largeAttachment.data)
         let loader = ImageThumbnailLoader(totalCostLimit: 4 * 1024 * 1024, countLimit: 8)
         let targetPixels = ImageThumbnailLoader.maxPixelSize(forHeight: 160, displayScale: 2)
