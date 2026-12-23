@@ -370,13 +370,13 @@ private final class LoopbackRedirectServer: @unchecked Sendable {
 }
 
 @Test func chunked2xxResponseExceedingFourMegabytesAbortsIncrementally() async {
-    let totalBytes = 10_000_000
+    let totalBytes = 20_000_000
     let plan = StubStreamPlan(
         statusCode: 200,
         headers: ["Transfer-Encoding": "chunked"],
-        chunkSize: 65_536,
+        chunkSize: 262_144,
         totalBytes: totalBytes,
-        chunkDelayNanoseconds: 2_000_000
+        chunkDelayNanoseconds: 15_000_000
     )
     let (url, stats) = StubRegistry.shared.register(plan: plan)
     defer { StubRegistry.shared.unregister(url) }
@@ -402,7 +402,7 @@ private final class LoopbackRedirectServer: @unchecked Sendable {
         headers: ["Transfer-Encoding": "chunked"],
         chunkSize: 16_384,
         totalBytes: totalBytes,
-        chunkDelayNanoseconds: 2_000_000
+        chunkDelayNanoseconds: 10_000_000
     )
     let (url, stats) = StubRegistry.shared.register(plan: plan)
     defer { StubRegistry.shared.unregister(url) }
