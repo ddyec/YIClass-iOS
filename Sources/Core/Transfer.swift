@@ -42,47 +42,6 @@ public enum TimetableTransfer {
         var timeProfile: TimeProfile?
         var courses: [CourseTransfer]
     }
-    private struct DateParser {
-        private let calendar: Calendar
-        private let isoFractional: ISO8601DateFormatter
-        private let isoStandard: ISO8601DateFormatter
-        private var localFormatters: [DateFormatter]?
-
-        init(calendar: Calendar) {
-            self.calendar = calendar
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            self.isoFractional = fractional
-            let standard = ISO8601DateFormatter()
-            standard.formatOptions = [.withInternetDateTime]
-            self.isoStandard = standard
-        }
-
-        mutating func parse(_ value: String) -> Date? {
-            if let date = isoFractional.date(from: value) { return date }
-            if let date = isoStandard.date(from: value) { return date }
-            // Flutter DateTime.toIso8601String() can omit the time-zone suffix.
-            if localFormatters == nil {
-                localFormatters = [
-                    "yyyy-MM-dd'T'HH:mm:ss.SSSSSS",
-                    "yyyy-MM-dd'T'HH:mm:ss.SSS",
-                    "yyyy-MM-dd'T'HH:mm:ss",
-                    "yyyy-MM-dd",
-                ].map { format in
-                    let formatter = DateFormatter()
-                    formatter.locale = Locale(identifier: "en_US_POSIX")
-                    formatter.calendar = calendar
-                    formatter.timeZone = calendar.timeZone
-                    formatter.dateFormat = format
-                    return formatter
-                }
-            }
-            for formatter in localFormatters! {
-                if let date = formatter.date(from: value) { return date }
-            }
-            return nil
-        }
-    }
     public static func decode(_ data: Data, calendar: Calendar = .current) throws -> ImportPreview {
         guard data.count <= 10_000_000 else { throw AppFailure("文件过大，请选择 10 MB 以下的课表。") }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
@@ -91,10 +50,9 @@ public enum TimetableTransfer {
         if let rawHolidays = settings?.holidays, rawHolidays.count > Timetable.maxHolidays {
             throw AppFailure("停课日期数量不能超过 \(Timetable.maxHolidays) 天。")
         }
-        var parser = DateParser(calendar: calendar)
         let startDate: Date
         if let value = settings?.startDate {
-            guard let parsed = parser.parse(value) else { throw AppFailure("课表开学日期格式无效。") }
+            guard let parsed = parseDate(value, calendar: calendar) else { throw AppFailure("课表开学日期格式无效。") }
             startDate = parsed
         } else {
             startDate = Date()
@@ -105,7 +63,7 @@ public enum TimetableTransfer {
             var seenDays = Set<Date>()
             seenDays.reserveCapacity(rawHolidays.count)
             for value in rawHolidays {
-                guard let parsed = parser.parse(value) else { throw AppFailure("停课日期格式无效。") }
+                guard let parsed = parseDate(value, calendar: calendar) else { throw AppFailure("停课日期格式无效。") }
                 let day = calendar.startOfDay(for: parsed)
                 if seenDays.insert(day).inserted {
                     holidays.append(parsed)
@@ -125,12 +83,39 @@ public enum TimetableTransfer {
             warning: envelope.timeProfile == nil
                 ? "此文件未包含课节时间，将使用你在设置中保存的统一时间。旧版导出不包含自定义时间，无法从文件恢复。" : nil)
     }
+    internal static func parseDate(_ value: String, calendar: Calendar = .current) -> Date? {
+        if hasTimeZoneSuffix(value) {
+            let hasFractional = value.utf8.contains(0x2E) // '.'
+            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: hasFractional).parse(value) {
+                return date
+            }
+            return try? Date.ISO8601FormatStyle(includingFractionalSeconds: !hasFractional).parse(value)
+        }
+        // Flutter DateTime.toIso8601String() can omit the time-zone suffix.
+        return DateFormatting.parseLocalISO8601(value, calendar: calendar)
+    }
+    private static func hasTimeZoneSuffix(_ value: String) -> Bool {
+        let utf8 = value.utf8
+        guard let last = utf8.last else { return false }
+        if last == 0x5A || last == 0x7A { return true } // 'Z' or 'z'
+        var index = utf8.startIndex
+        var offset = 0
+        while index < utf8.endIndex {
+            if offset >= 11 {
+                let byte = utf8[index]
+                if byte == 0x2B || byte == 0x2D { return true } // '+' or '-'
+            }
+            utf8.formIndex(after: &index)
+            offset += 1
+        }
+        return false
+    }
     public static func encode(table: Timetable, profile: TimeProfile) throws -> Data {
-        try table.validate(profile: profile)
-        let formatter = ISO8601DateFormatter()
+        try table.validate(profile: profile, enforceMetadataBounds: false)
+        let style = Date.ISO8601FormatStyle()
         let envelope = Envelope(version: "3.0", name: table.name,
-            settings: Settings(startDate: formatter.string(from: table.startDate), totalWeeks: table.totalWeeks,
-                showWeekend: table.showWeekend, holidays: table.holidays.map { formatter.string(from: $0) }),
+            settings: Settings(startDate: style.format(table.startDate), totalWeeks: table.totalWeeks,
+                showWeekend: table.showWeekend, holidays: table.holidays.map { style.format($0) }),
             timeProfile: profile, courses: table.courses.map(CourseTransfer.init))
         return try JSONCoding.encoder().encode(envelope)
     }
@@ -143,8 +128,9 @@ public enum TimetableTransfer {
         }
         var table = preview.table
         table.id = UUID()
+        try table.validate(profile: next.timeProfile, enforceMetadataBounds: true)
         next.timetables.append(table); next.selectedID = table.id
-        try next.validate() // Also checks existing tables if an imported profile is adopted.
+        try next.validate(enforceMetadataBounds: false) // Also checks existing tables if an imported profile is adopted.
         return next
     }
 }
