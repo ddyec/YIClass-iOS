@@ -316,6 +316,90 @@ private func makeScheduleData(calendar: Calendar, courses: [Course], totalWeeks:
     #expect(harnessB.widgetTimelineReloads == 1)
 }
 
+@Test func appStoreCommitAndRecoverBackupSuppressDuplicateWidgetReloads() {
+    struct StoreReloadHarness {
+        var suppressLiveActivityWidgetReload: Bool
+        var reminderRefreshes = 0
+        var liveActivityRefreshes = 0
+        var widgetWrites = 0
+        var widgetTimelineReloads = 0
+        var lastSyncedRevision: Int?
+
+        mutating func liveActivityRefresh(reloadWidgets: Bool = true, recordsChanged: Bool = false) {
+            liveActivityRefreshes += 1
+            if reloadWidgets || recordsChanged {
+                widgetTimelineReloads += 1
+            }
+        }
+
+        mutating func performWidgetWriteIfNeeded(revision: Int, force: Bool, writeSucceeds: Bool = true) {
+            if !force, lastSyncedRevision == revision { return }
+            guard writeSucceeds else { return }
+            widgetWrites += 1
+            lastSyncedRevision = revision
+            widgetTimelineReloads += 1
+        }
+
+        mutating func commit(revision: Int, recordsChanged: Bool = false, writeSucceeds: Bool = true) {
+            reminderRefreshes += 1
+            liveActivityRefresh(reloadWidgets: !suppressLiveActivityWidgetReload, recordsChanged: recordsChanged)
+            performWidgetWriteIfNeeded(revision: revision, force: false, writeSucceeds: writeSucceeds)
+        }
+
+        mutating func recoverBackup(revision: Int, recordsChanged: Bool = false, writeSucceeds: Bool = true) {
+            reminderRefreshes += 1
+            liveActivityRefresh(reloadWidgets: !suppressLiveActivityWidgetReload, recordsChanged: recordsChanged)
+            performWidgetWriteIfNeeded(revision: revision, force: true, writeSucceeds: writeSucceeds)
+        }
+    }
+
+    // Baseline (before fix): passing default reloadWidgets: true triggers 2 reloads per commit and recoverBackup.
+    var beforeFix = StoreReloadHarness(suppressLiveActivityWidgetReload: false)
+    beforeFix.commit(revision: 1, recordsChanged: false)
+    #expect(beforeFix.widgetTimelineReloads == 2)
+    beforeFix.recoverBackup(revision: 2, recordsChanged: false)
+    #expect(beforeFix.widgetTimelineReloads == 4)
+
+    // After fix: passing reloadWidgets: false drops reload count from 2 to 1 per commit and recoverBackup.
+    var afterFix = StoreReloadHarness(suppressLiveActivityWidgetReload: true)
+    afterFix.commit(revision: 1, recordsChanged: false)
+    #expect(afterFix.reminderRefreshes == 1)
+    #expect(afterFix.liveActivityRefreshes == 1)
+    #expect(afterFix.widgetWrites == 1)
+    #expect(afterFix.widgetTimelineReloads == 1)
+
+    afterFix.recoverBackup(revision: 2, recordsChanged: false)
+    #expect(afterFix.reminderRefreshes == 2)
+    #expect(afterFix.liveActivityRefreshes == 2)
+    #expect(afterFix.widgetWrites == 2)
+    #expect(afterFix.widgetTimelineReloads == 2)
+
+    // When Live Activity bridge records actually change, reconcile still triggers its own widget reload.
+    let reloadsBeforeChangedCommit = afterFix.widgetTimelineReloads
+    afterFix.commit(revision: 3, recordsChanged: true)
+    #expect(afterFix.widgetTimelineReloads - reloadsBeforeChangedCommit == 2)
+
+    let reloadsBeforeChangedRecovery = afterFix.widgetTimelineReloads
+    afterFix.recoverBackup(revision: 4, recordsChanged: true)
+    #expect(afterFix.widgetTimelineReloads - reloadsBeforeChangedRecovery == 2)
+
+    // No-op commit skips writeWidgets, but still reloads if Live Activity bridge records changed.
+    let reloadsBeforeNoOp = afterFix.widgetTimelineReloads
+    afterFix.commit(revision: 4, recordsChanged: true)
+    #expect(afterFix.widgetWrites == 4)
+    #expect(afterFix.widgetTimelineReloads - reloadsBeforeNoOp == 1)
+
+    // Failed widget write does not trigger a stale reload when bridge records did not change.
+    let reloadsBeforeFailedWrite = afterFix.widgetTimelineReloads
+    afterFix.commit(revision: 5, recordsChanged: false, writeSucceeds: false)
+    #expect(afterFix.widgetTimelineReloads == reloadsBeforeFailedWrite)
+
+    // Independent refresh(data:) callers (settings toggle, boundary timer, significant time change) still reload.
+    let reloadsBeforeIndependent = afterFix.widgetTimelineReloads
+    afterFix.liveActivityRefresh()
+    #expect(afterFix.widgetTimelineReloads - reloadsBeforeIndependent == 1)
+}
+
 @Test func boundedConcurrencyBenchmarkBeatsSequentialAwaitsAndRespectsCancellation() async {
     let calendar = makeTestCalendar()
     let lessons = (1...7).map { day in
