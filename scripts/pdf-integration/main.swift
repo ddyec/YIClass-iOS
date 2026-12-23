@@ -4,6 +4,18 @@ import YIClassCore
 
 let path = CommandLine.arguments[1]
 guard let pdf = PDFDocument(url: URL(fileURLWithPath: path)), let grid = PDFGridReader.read(pdf) else { fatalError("PDF columns were not detected") }
+if path == "Tests/Fixtures/timetable-grid.pdf" {
+    let expectedGrid = try JSONDecoder().decode(PDFGridDocument.self, from: Data(contentsOf: URL(fileURLWithPath: "Tests/Core/Fixtures/timetable-grid-columns.json")))
+    if grid != expectedGrid {
+        for index in 0..<min(grid.columns.count, expectedGrid.columns.count) where grid.columns[index] != expectedGrid.columns[index] {
+            print("Column \(index) mismatch:\nActual:\n\(grid.columns[index])\nExpected:\n\(expectedGrid.columns[index])")
+        }
+        if grid.otherCourses != expectedGrid.otherCourses {
+            print("otherCourses mismatch:\nActual:\n\(grid.otherCourses)\nExpected:\n\(expectedGrid.otherCourses)")
+        }
+        fatalError("PDFGridReader output did not match Tests/Core/Fixtures/timetable-grid-columns.json")
+    }
+}
 let table = try PDFTimetableImporter.parse(grid, template: Timetable(), profile: .standard)
 let expected = try JSONDecoder().decode([PDFExpectedRow].self, from: Data(contentsOf: URL(fileURLWithPath: "Tests/Core/Fixtures/timetable-grid-expected.json"))).sorted { $0.key < $1.key }
 let actual = PDFExpectedRow.rows(table)
