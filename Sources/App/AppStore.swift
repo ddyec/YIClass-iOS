@@ -3,19 +3,17 @@ import Observation
 import WidgetKit
 import YIClassCore
 
+typealias AppHistoryArchiveStore = HistoryArchiveStore<AssistantArchiveIndex, AssistantArchive, ConversationRecord, LibraryRevision>
+
 actor AppStorePersistence {
     struct LoadResult: Sendable {
         var data: AppData?
         var loadError: String?
-        var archive: AssistantArchive?
-        var historyIssue: String?
     }
 
     private let file: URL
-    private var historyFile: URL { file.appendingPathExtension("history.json") }
     private var backup: URL { file.appendingPathExtension("backup") }
     private let widgetWriter: @Sendable (AppData) throws -> Void
-    private var historyDamaged = false
 
     init(file: URL, widgetWriter: @escaping @Sendable (AppData) throws -> Void = { try SharedLibrary.write($0) }) {
         self.file = file
@@ -27,53 +25,31 @@ actor AppStorePersistence {
         do {
             if FileManager.default.fileExists(atPath: file.path) {
                 let loaded = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: file))
-                try loaded.validate(enforceScheduleLimit: false)
+                try loaded.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
                 result.data = loaded
             }
         } catch {
             result.loadError = "本地数据读取失败，原文件已保留。\(error.localizedDescription)"
-        }
-        if FileManager.default.fileExists(atPath: historyFile.path) {
-            do {
-                result.archive = try JSONCoding.decoder().decode(AssistantArchive.self, from: Data(contentsOf: historyFile))
-                historyDamaged = false
-            } catch {
-                historyDamaged = true
-                result.historyIssue = "历史记录读取失败，原文件将保留备份。"
-            }
         }
         return result
     }
 
     func recoverBackup() throws -> AppData {
         let restored = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: backup))
-        try restored.validate(enforceScheduleLimit: false)
+        try restored.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
         let preserved = file.deletingLastPathComponent().appending(path: "library-damaged-\(UUID()).json")
         try FileManager.default.copyItem(at: file, to: preserved)
         try JSONCoding.compactEncoder().encode(restored).write(to: file, options: [.atomic, .completeFileProtection])
         return restored
     }
 
-    func writeLibrary(_ next: AppData, archive: AssistantArchive?) throws {
+    func writeLibrary(_ next: AppData) throws {
         let encoded = try JSONCoding.compactEncoder().encode(next)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if FileManager.default.fileExists(atPath: file.path) {
             try Data(contentsOf: file).write(to: backup, options: [.atomic, .completeFileProtection])
         }
-        if let archive {
-            try writeArchive(archive)
-        }
         try encoded.write(to: file, options: [.atomic, .completeFileProtection])
-    }
-
-    func writeArchive(_ history: AssistantArchive) throws {
-        try FileManager.default.createDirectory(at: historyFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if historyDamaged {
-            let preserved = historyFile.appendingPathExtension("damaged-\(UUID())")
-            try FileManager.default.copyItem(at: historyFile, to: preserved)
-            historyDamaged = false
-        }
-        try JSONCoding.compactEncoder().encode(history).write(to: historyFile, options: [.atomic, .completeFileProtection])
     }
 
     func writeWidgets(_ data: AppData) throws {
@@ -89,18 +65,26 @@ actor AppStorePersistence {
     private(set) var undoData: AppData?
     private let file: URL
     private let persistence: AppStorePersistence
+    private let archiveStore: AppHistoryArchiveStore
     @ObservationIgnored private var pendingWork: Task<Void, Never>?
     @ObservationIgnored private var initialLoadTask: Task<Void, Never>?
     @ObservationIgnored private var workGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingArchiveWork: Task<Void, Never>?
+    @ObservationIgnored private var archiveWorkGeneration: UInt64 = 0
     @ObservationIgnored private var lastSyncedWidgetData: AppData?
-    private(set) var archive = AssistantArchive()
+    private(set) var archiveIndex = AssistantArchiveIndex()
+    private(set) var isArchiveLoaded = false
     private(set) var historyIssue: String?
-    var conversations: [ConversationRecord] { archive.conversations }
-    var revisions: [LibraryRevision] { archive.revisions }
+    var conversations: [ConversationSummary] { archiveIndex.conversations }
+    var revisions: [RevisionSummary] { archiveIndex.revisions }
     var table: Timetable { data.timetables.first { $0.id == data.selectedID }! }
     var profile: TimeProfile { data.timeProfile }
 
-    init(storageURL: URL? = nil, widgetWriter: (@Sendable (AppData) throws -> Void)? = nil) {
+    init(
+        storageURL: URL? = nil,
+        widgetWriter: (@Sendable (AppData) throws -> Void)? = nil,
+        archiveIO: ArchiveFileIO = .live
+    ) {
         let writer: @Sendable (AppData) throws -> Void = widgetWriter ?? { try SharedLibrary.write($0) }
         #if DEBUG
         if CommandLine.arguments.contains("--ui-testing-demo") {
@@ -108,6 +92,7 @@ actor AppStorePersistence {
             let demoFile = FileManager.default.temporaryDirectory.appending(path: "yi-ui-\(UUID()).json")
             file = demoFile
             persistence = AppStorePersistence(file: demoFile, widgetWriter: writer)
+            archiveStore = AppHistoryArchiveStore(libraryFile: demoFile, io: archiveIO)
             let entries: [(String, String, Int, [Int], UInt32)] = [
                 ("高等数学", "教学楼 A301", 1, [1, 2], 0xFF637EEA),
                 ("大学英语", "外语楼 202", 2, [3, 4], 0xFF298F84),
@@ -134,6 +119,7 @@ actor AppStorePersistence {
         file = resolvedFile
         let actor = AppStorePersistence(file: resolvedFile, widgetWriter: writer)
         persistence = actor
+        archiveStore = AppHistoryArchiveStore(libraryFile: resolvedFile, io: archiveIO)
         enqueue { [weak self] in
             let result = await actor.load()
             guard let self else { return }
@@ -143,12 +129,6 @@ actor AppStorePersistence {
             } else {
                 if let loaded = result.data { self.data = loaded }
                 self.loadFailed = false
-            }
-            if let loadedArchive = result.archive {
-                self.archive = loadedArchive
-                self.historyIssue = nil
-            } else if let issue = result.historyIssue {
-                self.historyIssue = issue
             }
             self.isLoaded = true
             if !self.loadFailed {
@@ -164,10 +144,23 @@ actor AppStorePersistence {
 
     func waitForPendingWrites() async {
         while true {
-            let generation = workGeneration
-            guard let task = pendingWork else { return }
+            let primaryGen = workGeneration
+            let archiveGen = archiveWorkGeneration
+            let primaryTask = pendingWork
+            let archiveTask = pendingArchiveWork
+            if primaryTask == nil && archiveTask == nil { return }
+            await primaryTask?.value
+            await archiveTask?.value
+            if workGeneration == primaryGen && archiveWorkGeneration == archiveGen { return }
+        }
+    }
+
+    private func waitForPendingArchiveWrites() async {
+        while true {
+            let generation = archiveWorkGeneration
+            guard let task = pendingArchiveWork else { return }
             await task.value
-            if workGeneration == generation { return }
+            if archiveWorkGeneration == generation { return }
         }
     }
 
@@ -178,6 +171,52 @@ actor AppStorePersistence {
             await previous?.value
             await operation()
         }
+    }
+
+    private func enqueueArchive(_ operation: @escaping @Sendable @MainActor () async -> Void) {
+        archiveWorkGeneration &+= 1
+        let previous = pendingArchiveWork
+        pendingArchiveWork = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+    }
+
+    func loadHistoryIfNeeded() async {
+        guard isLoaded else { return }
+        if !isArchiveLoaded {
+            let store = archiveStore
+            enqueueArchive { [weak self] in
+                guard let self, !self.isArchiveLoaded else { return }
+                let result = await store.loadIndexIfNeeded()
+                self.archiveIndex = result.index
+                self.historyIssue = result.issue
+                if result.didLoad {
+                    self.isArchiveLoaded = true
+                }
+            }
+        }
+        await waitForPendingArchiveWrites()
+    }
+
+    func acknowledgeHistoryIssue() {
+        historyIssue = nil
+        let store = archiveStore
+        enqueueArchive {
+            await store.acknowledgeIssue()
+        }
+    }
+
+    func loadConversation(_ id: UUID) async throws -> ConversationRecord {
+        guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
+        await loadHistoryIfNeeded()
+        return try await archiveStore.loadConversation(id: id)
+    }
+
+    func loadRevision(_ id: UUID) async throws -> LibraryRevision {
+        guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
+        await loadHistoryIfNeeded()
+        return try await archiveStore.loadRevision(id: id)
     }
 
     var damagedFile: URL { file }
@@ -206,17 +245,12 @@ actor AppStorePersistence {
     private func commit(_ next: AppData, undoable: Bool = false, reason: String = "修改课表") throws {
         guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
         guard !loadFailed else { throw AppFailure("请先恢复本地数据。") }
-        try next.validate(enforceScheduleLimit: false)
+        try next.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
         let previousData = data
-        var archiveToPersist: AssistantArchive?
-        if next.timetables != previousData.timetables || next.timeProfile != previousData.timeProfile {
-            var history = archive
-            history.revisions.insert(LibraryRevision(title: reason, data: previousData), at: 0)
-            history.revisions = Array(history.revisions.prefix(30))
-            archive = history
-            historyIssue = nil
-            archiveToPersist = history
-        }
+        let revisionToSave: LibraryRevision? =
+            (next.timetables != previousData.timetables || next.timeProfile != previousData.timeProfile)
+            ? LibraryRevision(title: reason, data: previousData)
+            : nil
         undoData = undoable ? previousData : nil
         data = next
         #if os(iOS)
@@ -224,48 +258,87 @@ actor AppStorePersistence {
         LastLessonActivityManager.shared.refresh(data: next, reloadWidgets: false)
         #endif
         let actor = persistence
-        let historySnapshot = archiveToPersist
         enqueue { [weak self] in
             do {
-                try await actor.writeLibrary(next, archive: historySnapshot)
+                try await actor.writeLibrary(next)
                 await self?.performWidgetWriteIfNeeded(next, force: false)
             } catch {
                 self?.error = error.localizedDescription
             }
         }
+        if let revision = revisionToSave {
+            let store = archiveStore
+            enqueueArchive { [weak self] in
+                do {
+                    let result = try await store.saveRevision(revision)
+                    self?.archiveIndex = result.index
+                    self?.isArchiveLoaded = result.didLoad
+                    self?.historyIssue = result.issue
+                } catch {
+                    self?.historyIssue = error.localizedDescription
+                }
+            }
+        }
     }
 
-    func saveConversation(id: UUID, messages: [ChatMessage], modelHistory: [ChatMessage], importing: Bool, importTable: Timetable?) throws {
+    @discardableResult
+    func saveConversation(
+        id: UUID,
+        messages: [ChatMessage],
+        modelHistory: [ChatMessage],
+        importing: Bool,
+        importTable: Timetable?
+    ) throws -> Task<Bool, Never> {
         guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
         func withoutImages(_ messages: [ChatMessage]) -> [ChatMessage] {
             messages.suffix(100).map { message in
                 ChatMessage(role: message.role, content: message.content + (message.images.isEmpty ? "" : "\n[曾附原图，原图不存入历史，重新识图需再附图。]"))
             }
         }
-        var history = archive
-        history.conversations.removeAll { $0.id == id }
         let title = String((messages.first { $0.role == "user" }?.content ?? "对话").prefix(40))
-        history.conversations.insert(ConversationRecord(id: id, title: title, date: Date(), messages: withoutImages(messages),
-            modelHistory: withoutImages(modelHistory), importing: importing, importTable: importTable), at: 0)
-        history.conversations = Array(history.conversations.prefix(20))
-        archive = history
-        historyIssue = nil
-        let actor = persistence
-        let historySnapshot = history
-        enqueue { [weak self] in
+        let record = ConversationRecord(
+            id: id,
+            title: title,
+            date: Date(),
+            messages: withoutImages(messages),
+            modelHistory: withoutImages(modelHistory),
+            importing: importing,
+            importTable: importTable
+        )
+        let store = archiveStore
+        let previous = pendingArchiveWork
+        archiveWorkGeneration &+= 1
+        let saveTask = Task<Bool, Never> { @MainActor [weak self] in
+            await previous?.value
             do {
-                try await actor.writeArchive(historySnapshot)
+                let result = try await store.saveConversation(record)
+                self?.archiveIndex = result.index
+                self?.isArchiveLoaded = result.didLoad
+                self?.historyIssue = result.issue
+                return true
             } catch {
                 self?.historyIssue = error.localizedDescription
                 self?.error = error.localizedDescription
+                return false
             }
         }
+        pendingArchiveWork = Task { @MainActor in
+            _ = await saveTask.value
+        }
+        return saveTask
     }
 
-    func restoreRevision(_ id: UUID) throws {
+    func restoreRevision(_ revision: LibraryRevision) throws {
         guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
-        guard let revision = archive.revisions.first(where: { $0.id == id }) else { throw AppFailure("恢复记录不存在。") }
+        guard !loadFailed else { throw AppFailure("请先恢复本地数据。") }
         try commit(revision.data, undoable: true, reason: "恢复历史记录")
+    }
+
+    func restoreRevision(_ id: UUID) async throws {
+        guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
+        guard !loadFailed else { throw AppFailure("请先恢复本地数据。") }
+        let revision = try await loadRevision(id)
+        try restoreRevision(revision)
     }
     func syncWidgets(force: Bool = false, includeReminders: Bool = true) {
         guard isLoaded, !loadFailed else { return }
@@ -305,6 +378,7 @@ actor AppStorePersistence {
     func create(name: String) throws {
         var next = data
         let created = table.emptyCopy(name: name)
+        try created.validate(profile: next.timeProfile, enforceMetadataBounds: true)
         next.timetables.append(created); next.selectedID = created.id; try commit(next)
     }
     func deleteTable(_ id: UUID) throws {
@@ -316,7 +390,15 @@ actor AppStorePersistence {
     func updateTable(_ table: Timetable) throws {
         var next = data
         guard let index = next.timetables.firstIndex(where: { $0.id == table.id }) else { throw AppFailure("课表已删除。") }
-        try table.validate(profile: profile)
+        try table.validate(profile: next.timeProfile, enforceMetadataBounds: false, enforceScheduleLimit: true)
+        let existing = next.timetables[index]
+        if table.name != existing.name {
+            try Timetable.validateNameBounds(table.name)
+        }
+        let existingCourses = Dictionary(existing.courses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for course in table.courses where existingCourses[course.id] != course {
+            try course.validate(profile: next.timeProfile, totalWeeks: table.totalWeeks, enforceMetadataBounds: true)
+        }
         next.timetables[index] = table; try commit(next)
     }
     func updateProfile(_ profile: TimeProfile) throws {
@@ -324,6 +406,7 @@ actor AppStorePersistence {
     }
     func saveCourse(_ course: Course, tableID: UUID) throws {
         guard table.id == tableID else { throw AppFailure("当前课表已切换，请重新打开课程。") }
+        try course.validate(profile: profile, totalWeeks: table.totalWeeks, enforceMetadataBounds: true)
         var changed = table
         if let index = changed.courses.firstIndex(where: { $0.id == course.id }) { changed.courses[index] = course }
         else { changed.courses.append(course) }

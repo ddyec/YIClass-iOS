@@ -7,8 +7,8 @@ public struct ChatImage: Equatable, Sendable {
     public var dataURL: String { "data:\(mimeType);base64," + data.base64EncodedString() }
 }
 
-public struct ChatToolCall: Codable, Sendable {
-    public struct Function: Codable, Sendable { public var name: String; public var arguments: String }
+public struct ChatToolCall: Codable, Equatable, Sendable {
+    public struct Function: Codable, Equatable, Sendable { public var name: String; public var arguments: String }
     public var id: String
     public var type: String
     public var function: Function

@@ -27,20 +27,31 @@ public enum ScheduleEngine {
         calendar.date(byAdding: .day, value: (week - 1) * 7 + weekday - 1,
                       to: monday(of: table.startDate, calendar: calendar))!
     }
+    internal static func holidayDays(for table: Timetable, calendar: Calendar) -> Set<Date> {
+        guard !table.holidays.isEmpty else { return [] }
+        return Set(table.holidays.map { calendar.startOfDay(for: $0) })
+    }
     public static func blocks(table: Timetable, week: Int, calendar: Calendar = .current) -> [CourseBlock] {
         guard !table.courses.isEmpty else { return [] }
         let semesterMonday = monday(of: table.startDate, calendar: calendar)
-        let holidayDays = Set(table.holidays.map { calendar.startOfDay(for: $0) })
-        let weekOffset = (week - 1) * 7
+        let holidays = holidayDays(for: table, calendar: calendar)
+        return blocks(table: table, week: week, semesterMonday: semesterMonday, holidayDays: holidays, calendar: calendar)
+    }
+    internal static func blocks(table: Timetable, week: Int, semesterMonday: Date,
+                                holidayDays: Set<Date>, calendar: Calendar) -> [CourseBlock] {
+        guard !table.courses.isEmpty else { return [] }
         var isHoliday = [Bool](repeating: false, count: 8)
-        var hasActiveDay = false
-        for day in 1...7 {
-            let dayDate = calendar.date(byAdding: .day, value: weekOffset + day - 1, to: semesterMonday)!
-            let holiday = holidayDays.contains(calendar.startOfDay(for: dayDate))
-            isHoliday[day] = holiday
-            if !holiday { hasActiveDay = true }
+        if !holidayDays.isEmpty {
+            let weekOffset = (week - 1) * 7
+            var hasActiveDay = false
+            for day in 1...7 {
+                let dayDate = calendar.date(byAdding: .day, value: weekOffset + day - 1, to: semesterMonday)!
+                let holiday = holidayDays.contains(calendar.startOfDay(for: dayDate))
+                isHoliday[day] = holiday
+                if !holiday { hasActiveDay = true }
+            }
+            guard hasActiveDay else { return [] }
         }
-        guard hasActiveDay else { return [] }
 
         var blocks: [CourseBlock] = []
         for course in table.courses {

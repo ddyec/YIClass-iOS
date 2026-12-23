@@ -374,6 +374,182 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(throws: AppFailure.self) { _ = try TimetableTransfer.decode(Data(repeating: 32, count: 10_000_001)) }
 }
 
+@Test func metadataStringLengthBoundsAcceptBoundaryValuesAndRejectOverLimit() throws {
+    let maxTableName = String(repeating: "课", count: Timetable.maxNameLength)
+    let maxCourseName = String(repeating: "数", count: Course.maxNameLength)
+    let maxLocation = String(repeating: "教", count: Course.maxLocationLength)
+    let maxTeacher = String(repeating: "师", count: Course.maxTeacherLength)
+    let schedule = [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])]
+
+    // Boundary lengths (both 3-byte CJK and 4-byte Unicode) and empty optional metadata are valid.
+    let boundaryCourse = Course(name: maxCourseName, location: maxLocation, teacher: maxTeacher, schedules: schedule)
+    let emptyOptionalCourse = Course(name: "线性代数", location: "", teacher: "", schedules: schedule)
+    let maxUTF8Course = Course(
+        name: String(repeating: "🎓", count: Course.maxNameLength),
+        location: String(repeating: "🏫", count: Course.maxLocationLength),
+        teacher: String(repeating: "🧑", count: Course.maxTeacherLength),
+        schedules: schedule
+    )
+    #expect(maxUTF8Course.name.utf8.count == Course.maxNameUTF8Bytes)
+    #expect(maxUTF8Course.location.utf8.count == Course.maxLocationUTF8Bytes)
+    #expect(maxUTF8Course.teacher.utf8.count == Course.maxTeacherUTF8Bytes)
+    let boundaryTable = Timetable(name: maxTableName, courses: [boundaryCourse, emptyOptionalCourse, maxUTF8Course])
+    try boundaryTable.validate(profile: .standard)
+
+    // Round-trip through TimetableTransfer encode/decode succeeds for valid boundary lengths.
+    let encoded = try TimetableTransfer.encode(table: boundaryTable, profile: .standard)
+    let decoded = try TimetableTransfer.decode(encoded)
+    #expect(decoded.table.name == maxTableName)
+    #expect(decoded.table.courses.count == 3)
+    #expect(decoded.table.courses[0].location == maxLocation)
+    #expect(decoded.table.courses[0].teacher == maxTeacher)
+    #expect(decoded.table.courses[1].location.isEmpty)
+    #expect(decoded.table.courses[1].teacher.isEmpty)
+
+    // Over-limit character counts fail direct validation.
+    let overTableName = String(repeating: "课", count: Timetable.maxNameLength + 1)
+    let overCourseName = String(repeating: "数", count: Course.maxNameLength + 1)
+    let overLocation = String(repeating: "教", count: Course.maxLocationLength + 1)
+    let overTeacher = String(repeating: "师", count: Course.maxTeacherLength + 1)
+
+    // Single extended grapheme cluster (count == 1) padded with combining marks exceeding UTF-8 byte bounds.
+    let overByteName = "a" + String(repeating: "\u{0301}", count: Course.maxNameUTF8Bytes / 2)
+    let overByteLocation = "a" + String(repeating: "\u{0301}", count: Course.maxLocationUTF8Bytes / 2)
+    let overByteTeacher = "a" + String(repeating: "\u{0301}", count: Course.maxTeacherUTF8Bytes / 2)
+    #expect(overByteName.count == 1 && overByteName.utf8.count == Course.maxNameUTF8Bytes + 1)
+    #expect(overByteLocation.count == 1 && overByteLocation.utf8.count == Course.maxLocationUTF8Bytes + 1)
+    #expect(overByteTeacher.count == 1 && overByteTeacher.utf8.count == Course.maxTeacherUTF8Bytes + 1)
+
+    for badTableName in [overTableName, overByteName] {
+        #expect(throws: AppFailure.self) {
+            try Timetable(name: badTableName, courses: [emptyOptionalCourse]).validate(profile: .standard)
+        }
+    }
+    for badCourseName in [overCourseName, overByteName] {
+        #expect(throws: AppFailure.self) {
+            try Course(name: badCourseName, schedules: schedule).validate(profile: .standard, totalWeeks: 20)
+        }
+    }
+    for badLocation in [overLocation, overByteLocation] {
+        #expect(throws: AppFailure.self) {
+            try Course(name: "数学", location: badLocation, schedules: schedule).validate(profile: .standard, totalWeeks: 20)
+        }
+    }
+    for badTeacher in [overTeacher, overByteTeacher] {
+        #expect(throws: AppFailure.self) {
+            try Course(name: "数学", teacher: badTeacher, schedules: schedule).validate(profile: .standard, totalWeeks: 20)
+        }
+    }
+
+    // Over-limit values (both character count and UTF-8 bytes) fail TimetableTransfer.decode.
+    let scheduleDict: [String: Any] = ["weekday": 1, "periods": [1, 2], "weekPattern": [1, 2]]
+    let transferCases: [(String, String, String, String)] = [
+        (overTableName, "数学", "", ""),
+        (overByteName, "数学", "", ""),
+        ("秋季学期", overCourseName, "", ""),
+        ("秋季学期", overByteName, "", ""),
+        ("秋季学期", "数学", overLocation, ""),
+        ("秋季学期", "数学", overByteLocation, ""),
+        ("秋季学期", "数学", "", overTeacher),
+        ("秋季学期", "数学", "", overByteTeacher)
+    ]
+    for (tableName, courseName, location, teacher) in transferCases {
+        let courseDict: [String: Any] = [
+            "name": courseName,
+            "location": location,
+            "teacher": teacher,
+            "schedules": [scheduleDict]
+        ]
+        let payload: [String: Any] = ["name": tableName, "courses": [courseDict]]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        #expect(throws: AppFailure.self) { _ = try TimetableTransfer.decode(data) }
+    }
+
+    // Over-limit course metadata (both character count and UTF-8 bytes) also fails AssistantReply.parse.
+    let baseTable = Timetable()
+    let aiCases: [(String, String, String)] = [
+        (overCourseName, "", ""),
+        (overByteName, "", ""),
+        ("数学", overLocation, ""),
+        ("数学", overByteLocation, ""),
+        ("数学", "", overTeacher),
+        ("数学", "", overByteTeacher)
+    ]
+    for (courseName, location, teacher) in aiCases {
+        let courseDict: [String: Any] = [
+            "name": courseName,
+            "location": location,
+            "teacher": teacher,
+            "schedules": [scheduleDict]
+        ]
+        let planDict: [String: Any] = [
+            "title": "方案",
+            "explanation": "测试超长字段",
+            "courses": [courseDict]
+        ]
+        let replyJSON: [String: Any] = [
+            "message": "已调整",
+            "applyDirectly": true,
+            "questions": [String](),
+            "plans": [planDict]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: replyJSON)
+        let text = String(decoding: data, as: UTF8.self)
+        #expect(throws: AppFailure.self) { _ = try AssistantReply.parse(text, table: baseTable, profile: .standard) }
+    }
+
+    // Legacy local libraries with pre-existing long metadata still pass structural validation,
+    // encode for export/AI context, support time profile updates, and allow importing valid tables.
+    let legacyCourse = Course(name: "联合授课", location: overLocation, teacher: overTeacher, schedules: schedule)
+    let legacyTable = Timetable(name: overTableName, courses: [legacyCourse])
+    let legacyData = AppData(timetables: [legacyTable], selectedID: legacyTable.id)
+    try legacyData.validate(enforceMetadataBounds: false)
+    _ = try TimetableTransfer.encode(table: legacyTable, profile: .standard)
+    _ = try legacyData.replacingTimeProfile(.standard)
+
+    // Structural errors are still rejected even when enforceMetadataBounds is false.
+    #expect(throws: AppFailure.self) {
+        try Timetable(name: "   ", courses: [legacyCourse]).validate(profile: .standard, enforceMetadataBounds: false)
+    }
+
+    // Importing a valid new table into a legacy library succeeds, while importing an over-limit table fails.
+    let validPreview = ImportPreview(table: Timetable(name: "新学期", courses: [emptyOptionalCourse]))
+    let merged = try TimetableTransfer.applying(validPreview, to: legacyData)
+    #expect(merged.timetables.count == 2)
+    let invalidPreview = ImportPreview(table: Timetable(name: overByteName, courses: [emptyOptionalCourse]))
+    #expect(throws: AppFailure.self) {
+        _ = try TimetableTransfer.applying(invalidPreview, to: legacyData)
+    }
+
+    // Assistant plans on a legacy table preserve untouched legacy courses while rejecting new over-limit courses.
+    let unchangedLegacyCourseDict: [String: Any] = [
+        "id": legacyCourse.id.uuidString,
+        "name": legacyCourse.name,
+        "location": legacyCourse.location,
+        "teacher": legacyCourse.teacher,
+        "schedules": [scheduleDict]
+    ]
+    let validNewCourseDict: [String: Any] = [
+        "name": "新增自习",
+        "location": "图书馆",
+        "teacher": "",
+        "schedules": [["weekday": 2, "periods": [3, 4], "weekPattern": [1, 2]]]
+    ]
+    let compatibleReply: [String: Any] = [
+        "message": "已新增自习",
+        "applyDirectly": true,
+        "questions": [String](),
+        "plans": [[
+            "title": "新增自习",
+            "explanation": "保留既有课程",
+            "courses": [unchangedLegacyCourseDict, validNewCourseDict]
+        ]]
+    ]
+    let compatibleData = try JSONSerialization.data(withJSONObject: compatibleReply)
+    let compatibleParsed = try AssistantReply.parse(String(decoding: compatibleData, as: UTF8.self), table: legacyTable, profile: .standard)
+    #expect(compatibleParsed.plans.count == 1)
+}
+
 @Test func tenDefaultPeriodsAndLinkedTimeEdits() throws {
     var profile = TimeProfile.standard
     #expect(profile.counts == [4,4,2])
@@ -446,6 +622,62 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(crossPage?.schedules.first?.weekPattern == [9])
     let exported = try TimetableTransfer.encode(table: table, profile: .standard)
     #expect(try TimetableTransfer.decode(exported).table.courses == table.courses)
+}
+
+@Test func pdfTimetableImporterScalesAcross20PageSyntheticGridAndPreservesDeduplicationOrder() throws {
+    // 70 distinct scheduled course keys appearing 3 times each across 7 columns (210 anchors, ~22k+ chars)
+    // plus 10 unscheduled courses, matching the 20-page PDF import limit scale.
+    var columns = Array(repeating: "", count: 7)
+    var expectedOrder: [String] = []
+    var seenKeys: Set<String> = []
+    for occurrence in 0..<3 {
+        for index in 0..<70 {
+            let day = (index + occurrence * 2) % 7
+            let startPeriod = ((index + occurrence) % 5) * 2 + 1
+            let endPeriod = startPeriod + 1
+            let name = "合成课程\(index / 2)"
+            let location = index % 2 == 0 ? "致明楼_\(100 + index)" : "启真楼_\(200 + index)"
+            let teacher = occurrence == 1 ? "教师B\(index),教师A\(index)" : "教师A\(index),教师B\(index)"
+            let weekSpec = occurrence == 0 ? "1-16周" : (occurrence == 1 ? "1-15周(单)" : "2-16周(双)")
+            columns[day] += "\(name)(\(startPeriod)-\(endPeriod)节)\(weekSpec)/校区:宁张路校区/场地:\(location)/教师:\(teacher)/教学班:\(name)-\(String(format: "%04d", index))/考试方式:笔试/周学时:2/总学时:32/学分:2.0/课程总学时:32\n"
+        }
+    }
+    // Compute expected insertion order in column-major order (day 0..<7, then occurrence 0..<3, index 0..<70).
+    for day in 0..<7 {
+        for occurrence in 0..<3 {
+            for index in 0..<70 where (index + occurrence * 2) % 7 == day {
+                let name = "合成课程\(index / 2)"
+                let location = index % 2 == 0 ? "致明楼_\(100 + index)" : "启真楼_\(200 + index)"
+                let normalizedTeacher = "教师A\(index),教师B\(index)"
+                let key = "\(name)|\(location)|\(normalizedTeacher)"
+                if seenKeys.insert(key).inserted {
+                    expectedOrder.append(key)
+                }
+            }
+        }
+    }
+    let otherCourses = (0..<10).map { i in
+        "未排课程\(i)\n教师\(i)(共8周)/1 - 8周/智慧树课程;"
+    }.joined(separator: "   ")
+    let grid = PDFGridDocument(columns: columns, otherCourses: otherCourses)
+    #expect(grid.columns.reduce(0) { $0 + $1.count } > 20_000)
+
+    var parsed: Timetable?
+    let elapsed = try ContinuousClock().measure {
+        parsed = try PDFTimetableImporter.parse(grid, template: Timetable(showWeekend: false), profile: .standard)
+    }
+    let table = try #require(parsed)
+    let scheduled = table.courses.filter { !$0.schedules.isEmpty }
+    let unscheduled = table.courses.filter { $0.unscheduledWeeks != nil }
+    #expect(table.showWeekend)
+    #expect(scheduled.count == 70)
+    #expect(scheduled.map { "\($0.name)|\($0.location)|\($0.teacher)" } == expectedOrder)
+    #expect(scheduled.allSatisfy { $0.schedules.count == 3 })
+    #expect(scheduled.flatMap(\.schedules).count == 210)
+    #expect(unscheduled.count == 10)
+    #expect(unscheduled.map(\.name) == (0..<10).map { "未排课程\($0)" })
+    #expect(unscheduled.allSatisfy { $0.unscheduledWeeks == Array(1...8) })
+    #expect(elapsed < .seconds(5))
 }
 
 @Test func AIUnscheduledCoursesAndNewIDsSurvivePreview() throws {
@@ -1056,6 +1288,112 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(uncachedTotal == 190 * keystrokes)
     #expect(cachedTotal == uncachedTotal)
     #expect(cachedDuration < uncachedDuration)
+}
+
+@Test func timetableValidationRejectsMoreThanMaxHolidays() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let start = calendar.date(from: DateComponents(year: 2026, month: 9, day: 1))!
+    let maxHolidays = (0..<Timetable.maxHolidays).map { offset in
+        calendar.date(byAdding: .day, value: offset, to: start)!
+    }
+    let validTable = Timetable(startDate: start, totalWeeks: 60, holidays: maxHolidays, courses: [course()])
+    try validTable.validate(profile: .standard)
+
+    var oversized = validTable
+    oversized.holidays.append(calendar.date(byAdding: .day, value: Timetable.maxHolidays, to: start)!)
+    #expect(throws: AppFailure.self) {
+        try oversized.validate(profile: .standard)
+    }
+    let appData = AppData(timetables: [oversized], selectedID: oversized.id)
+    #expect(throws: AppFailure.self) {
+        try appData.validate()
+    }
+}
+
+@Test func transferDecodeRejectsOversizedHolidaysBeforeParsing() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let repeatedDates = Array(repeating: "\"2026-10-01T00:00:00Z\"", count: Timetable.maxHolidays + 1).joined(separator: ",")
+    let repeatedJSON = #"{"name":"重复假期","settings":{"startDate":"2026-09-01T00:00:00Z","totalWeeks":20,"holidays":["# + repeatedDates + #"]},"courses":[]}"#
+    #expect(throws: AppFailure.self) {
+        _ = try TimetableTransfer.decode(Data(repeatedJSON.utf8), calendar: calendar)
+    }
+
+    // Oversized array with invalid date strings must fail on the count limit before parsing dates.
+    let invalidStrings = Array(repeating: "\"not-a-date\"", count: Timetable.maxHolidays + 1).joined(separator: ",")
+    let invalidJSON = #"{"name":"超限非法假期","settings":{"startDate":"2026-09-01T00:00:00Z","totalWeeks":20,"holidays":["# + invalidStrings + #"]},"courses":[]}"#
+    do {
+        _ = try TimetableTransfer.decode(Data(invalidJSON.utf8), calendar: calendar)
+        Issue.record("Expected TimetableTransfer.decode to throw AppFailure for > 420 holidays")
+    } catch let error as AppFailure {
+        #expect(error.message.contains("\(Timetable.maxHolidays)"))
+    }
+
+    // Invalid holiday string within the limit still fails with date format error.
+    let badDateJSON = #"{"name":"非法假期","settings":{"startDate":"2026-09-01T00:00:00Z","totalWeeks":20,"holidays":["2026-10-01T00:00:00Z","invalid-date"]},"courses":[]}"#
+    #expect(throws: AppFailure.self) {
+        _ = try TimetableTransfer.decode(Data(badDateJSON.utf8), calendar: calendar)
+    }
+}
+
+@Test func transferDecodeDeduplicatesHolidaysAndPreservesSuppression() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    let json = """
+    {
+      "name": "去重课表",
+      "settings": {
+        "startDate": "2026-09-07T00:00:00Z",
+        "totalWeeks": 20,
+        "holidays": [
+          "2026-09-07T08:00:00Z",
+          "2026-09-07T18:30:00.000Z",
+          "2026-09-07",
+          "2026-09-15T12:00:00.000",
+          "2026-09-15T23:59:59Z"
+        ]
+      },
+      "courses": [
+        {
+          "name": "数学",
+          "schedules": [
+            {"weekday": 1, "periods": [1, 2], "weekPattern": [1, 2]},
+            {"weekday": 2, "periods": [1, 2], "weekPattern": [1, 2]}
+          ]
+        }
+      ]
+    }
+    """
+    let preview = try TimetableTransfer.decode(Data(json.utf8), calendar: calendar)
+    #expect(preview.table.holidays.count == 2)
+    let firstDay = calendar.date(from: DateComponents(year: 2026, month: 9, day: 7))!
+    let secondDay = calendar.date(from: DateComponents(year: 2026, month: 9, day: 15))!
+    #expect(calendar.isDate(preview.table.holidays[0], inSameDayAs: firstDay))
+    #expect(calendar.isDate(preview.table.holidays[1], inSameDayAs: secondDay))
+
+    // Week 1 Monday (2026-09-07) is suppressed; Week 1 Tuesday (2026-09-08) remains.
+    let week1Blocks = ScheduleEngine.blocks(table: preview.table, week: 1, calendar: calendar)
+    #expect(week1Blocks.count == 1)
+    #expect(week1Blocks[0].weekday == 2)
+
+    // Week 2 Tuesday (2026-09-15) is suppressed; Week 2 Monday (2026-09-14) remains.
+    let week2Blocks = ScheduleEngine.blocks(table: preview.table, week: 2, calendar: calendar)
+    #expect(week2Blocks.count == 1)
+    #expect(week2Blocks[0].weekday == 1)
+
+    // Multi-week widget & reminder planners match holiday suppression with precomputed holidayDays.
+    let data = AppData(timetables: [preview.table], selectedID: preview.table.id)
+    let lessons = WidgetSchedule.lessons(data: data, from: firstDay, days: 14, calendar: calendar)
+    #expect(lessons.count == 2)
+    let reminders = LessonReminderPlanner.reminders(data: data, now: firstDay, calendar: calendar)
+    #expect(reminders.count == 2)
+
+    // Boundary check: exactly 420 repeated holidays decode and deduplicate to 1 day.
+    let exactMax = Array(repeating: "\"2026-09-07T00:00:00Z\"", count: Timetable.maxHolidays).joined(separator: ",")
+    let exactMaxJSON = #"{"name":"边界假期","settings":{"startDate":"2026-09-07T00:00:00Z","totalWeeks":60,"holidays":["# + exactMax + #"]},"courses":[]}"#
+    let exactPreview = try TimetableTransfer.decode(Data(exactMaxJSON.utf8), calendar: calendar)
+    #expect(exactPreview.table.holidays.count == 1)
 }
 
 @Test func widgetDaySchedulesMatchesSingleDateCallsAcrossTimelineAndEdgeCases() {
