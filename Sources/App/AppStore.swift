@@ -194,7 +194,7 @@ actor AppStorePersistence {
                 self.error = nil
                 #if os(iOS)
                 LessonReminderManager.shared.refresh(data: restored)
-                LastLessonActivityManager.shared.refresh(data: restored)
+                LastLessonActivityManager.shared.refresh(data: restored, reloadWidgets: false)
                 #endif
                 await self.performWidgetWriteIfNeeded(restored, force: true)
             } catch {
@@ -221,7 +221,7 @@ actor AppStorePersistence {
         data = next
         #if os(iOS)
         LessonReminderManager.shared.refresh(data: next)
-        LastLessonActivityManager.shared.refresh(data: next)
+        LastLessonActivityManager.shared.refresh(data: next, reloadWidgets: false)
         #endif
         let actor = persistence
         let historySnapshot = archiveToPersist
