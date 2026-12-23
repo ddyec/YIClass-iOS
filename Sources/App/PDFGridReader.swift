@@ -10,11 +10,9 @@ enum PDFGridReader {
         guard let regex = try? NSRegularExpression(pattern: headerPattern) else { return nil }
         let headers = regex.matches(in: firstText, range: NSRange(firstText.startIndex..., in: firstText))
         guard headers.count == 7 else { return nil }
-        let boxes = headers.compactMap { first.selection(for: $0.range).map { canonical($0.bounds(for: first), page: first) } }.sorted { $0.midX < $1.midX }
-        guard boxes.count == 7 else { return nil }
-        let spacing = (boxes[6].midX - boxes[0].midX) / 6
-        let left = boxes[0].midX - spacing / 2
-        var columns = Array(repeating: "", count: 7)
+        let boxes = headers.compactMap { first.selection(for: $0.range).map { canonical($0.bounds(for: first), page: first) } }
+        guard let layout = PDFGridLayout(headerBoxes: boxes.map { PDFGridHeaderBox(midX: Double($0.midX), maxY: Double($0.maxY)) }) else { return nil }
+        var columns = Array(repeating: "", count: PDFGridLayout.columnCount)
         var other = ""
         for pageIndex in 0..<document.pageCount {
             guard let page = document.page(at: pageIndex), let text = page.string else { return nil }
@@ -22,22 +20,26 @@ enum PDFGridReader {
             let otherRange = source.range(of: "其他课程")
             var bottom = Double.greatestFiniteMagnitude
             if otherRange.location != NSNotFound, let selection = page.selection(for: otherRange) {
-                bottom = canonical(selection.bounds(for: page), page: page).minY - 1
+                let otherMinY = Double(canonical(selection.bounds(for: page), page: page).minY) - 1
+                if otherMinY.isFinite { bottom = otherMinY }
                 other += source.substring(from: otherRange.location + otherRange.length)
                     .components(separatedBy: "打印时间").first ?? ""
             }
-            let top = pageIndex == 0 ? boxes.map(\.maxY).max()! : -Double.greatestFiniteMagnitude
+            let top = pageIndex == 0 ? layout.headerMaxY : -Double.greatestFiniteMagnitude
             var characters: [(Int, CGFloat, CGFloat, String)] = []
             source.enumerateSubstrings(in: NSRange(location: 0, length: source.length), options: .byComposedCharacterSequences) { value, range, _, _ in
                 guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       let selection = page.selection(for: range) else { return }
                 let rect = canonical(selection.bounds(for: page), page: page)
-                guard rect.midY > top, rect.midY < bottom else { return }
-                let column = Int(floor((rect.midX - left) / spacing))
-                guard (0..<7).contains(column) else { return }
+                let midX = Double(rect.midX)
+                let midY = Double(rect.midY)
+                let minX = Double(rect.minX)
+                guard midX.isFinite, midY.isFinite, minX.isFinite,
+                      midY > top, midY < bottom,
+                      let column = layout.columnIndex(forMidX: midX) else { return }
                 characters.append((column, rect.midY, rect.minX, value))
             }
-            for column in 0..<7 {
+            for column in 0..<PDFGridLayout.columnCount {
                 let ordered = characters.filter { $0.0 == column }.sorted { a, b in abs(a.1 - b.1) > 2 ? a.1 < b.1 : a.2 < b.2 }
                 columns[column] += ordered.map { $0.3 }.joined() + "\n"
             }

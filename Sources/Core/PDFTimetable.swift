@@ -9,6 +9,45 @@ public struct PDFGridDocument: Codable, Sendable {
     }
 }
 
+public struct PDFGridHeaderBox: Sendable, Equatable {
+    public let midX: Double
+    public let maxY: Double
+    public init(midX: Double, maxY: Double) {
+        self.midX = midX
+        self.maxY = maxY
+    }
+}
+
+public struct PDFGridLayout: Sendable, Equatable {
+    public static let columnCount = 7
+    public static let minimumSpacing: Double = 1
+
+    public let spacing: Double
+    public let left: Double
+    public let headerMaxY: Double
+
+    public init?(headerBoxes: [PDFGridHeaderBox]) {
+        guard headerBoxes.count == Self.columnCount else { return nil }
+        guard headerBoxes.allSatisfy({ $0.midX.isFinite && $0.maxY.isFinite }) else { return nil }
+        let sortedMidX = headerBoxes.map(\.midX).sorted()
+        let spacing = (sortedMidX[Self.columnCount - 1] - sortedMidX[0]) / Double(Self.columnCount - 1)
+        let left = sortedMidX[0] - spacing / 2
+        guard let headerMaxY = headerBoxes.map(\.maxY).max(),
+              spacing.isFinite, spacing > Self.minimumSpacing,
+              left.isFinite, headerMaxY.isFinite else { return nil }
+        self.spacing = spacing
+        self.left = left
+        self.headerMaxY = headerMaxY
+    }
+
+    public func columnIndex(forMidX midX: Double) -> Int? {
+        guard midX.isFinite else { return nil }
+        let rawColumn = floor((midX - left) / spacing)
+        guard rawColumn.isFinite, rawColumn >= 0, rawColumn < Double(Self.columnCount) else { return nil }
+        return Int(rawColumn)
+    }
+}
+
 public enum PDFTimetableImporter {
     private static func matches(_ pattern: String, _ text: String) -> [NSTextCheckingResult] {
         (try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]))?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? []
