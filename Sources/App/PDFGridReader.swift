@@ -15,12 +15,9 @@ enum PDFGridReader {
         let firstRotation = normalizedRotation(first.rotation)
         let boxes = headers.compactMap {
             first.selection(for: $0.range).map { canonical($0.bounds(for: first), mediaBox: firstMediaBox, rotation: firstRotation) }
-        }.sorted { $0.midX < $1.midX }
-        guard boxes.count == 7 else { return nil }
-        let spacing = (boxes[6].midX - boxes[0].midX) / 6
-        let left = boxes[0].midX - spacing / 2
-        let firstPageTop = boxes.map(\.maxY).max()!
-        var columns = Array(repeating: "", count: 7)
+        }
+        guard let layout = PDFGridLayout(headerBoxes: boxes.map { PDFGridHeaderBox(midX: Double($0.midX), maxY: Double($0.maxY)) }) else { return nil }
+        var columns = Array(repeating: "", count: PDFGridLayout.columnCount)
         var other = ""
         for pageIndex in 0..<document.pageCount {
             guard let page = document.page(at: pageIndex), let text = page.string else { return nil }
@@ -30,23 +27,27 @@ enum PDFGridReader {
             let otherRange = source.range(of: "其他课程")
             var bottom = Double.greatestFiniteMagnitude
             if otherRange.location != NSNotFound, let selection = page.selection(for: otherRange) {
-                bottom = canonical(selection.bounds(for: page), mediaBox: mediaBox, rotation: rotation).minY - 1
+                let otherMinY = Double(canonical(selection.bounds(for: page), mediaBox: mediaBox, rotation: rotation).minY) - 1
+                if otherMinY.isFinite { bottom = otherMinY }
                 other += source.substring(from: otherRange.location + otherRange.length)
                     .components(separatedBy: "打印时间").first ?? ""
             }
-            let top = pageIndex == 0 ? firstPageTop : -Double.greatestFiniteMagnitude
-            var buckets: [[PositionedGlyph]] = Array(repeating: [], count: 7)
+            let top = pageIndex == 0 ? layout.headerMaxY : -Double.greatestFiniteMagnitude
+            var buckets: [[PositionedGlyph]] = Array(repeating: [], count: PDFGridLayout.columnCount)
             source.enumerateSubstrings(in: NSRange(location: 0, length: source.length), options: .byComposedCharacterSequences) { value, range, _, _ in
                 guard let value,
                       value.unicodeScalars.contains(where: { !whitespaceAndNewlines.contains($0) }),
                       let selection = page.selection(for: range) else { return }
                 let rect = canonical(selection.bounds(for: page), mediaBox: mediaBox, rotation: rotation)
-                guard rect.midY > top, rect.midY < bottom, rect.midX.isFinite, rect.minX.isFinite else { return }
-                let column = Int(floor((rect.midX - left) / spacing))
-                guard (0..<7).contains(column) else { return }
+                let midX = Double(rect.midX)
+                let midY = Double(rect.midY)
+                let minX = Double(rect.minX)
+                guard midX.isFinite, midY.isFinite, minX.isFinite,
+                      midY > top, midY < bottom,
+                      let column = layout.columnIndex(forMidX: midX) else { return }
                 buckets[column].append(PositionedGlyph(midY: rect.midY, minX: rect.minX, text: value))
             }
-            for column in 0..<7 {
+            for column in 0..<PDFGridLayout.columnCount {
                 sortColumn(&buckets[column])
                 for item in buckets[column] {
                     columns[column].append(item.text)

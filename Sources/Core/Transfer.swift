@@ -42,26 +42,33 @@ public enum TimetableTransfer {
         var timeProfile: TimeProfile?
         var courses: [CourseTransfer]
     }
-    public static func decode(_ data: Data) throws -> ImportPreview {
+    public static func decode(_ data: Data, calendar: Calendar = .current) throws -> ImportPreview {
         guard data.count <= 10_000_000 else { throw AppFailure("文件过大，请选择 10 MB 以下的课表。") }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
         if let profile = envelope.timeProfile { try profile.validate() }
         let settings = envelope.settings
+        if let rawHolidays = settings?.holidays, rawHolidays.count > Timetable.maxHolidays {
+            throw AppFailure("停课日期数量不能超过 \(Timetable.maxHolidays) 天。")
+        }
         let startDate: Date
         if let value = settings?.startDate {
-            guard let parsed = parseDate(value) else { throw AppFailure("课表开学日期格式无效。") }
+            guard let parsed = parseDate(value, calendar: calendar) else { throw AppFailure("课表开学日期格式无效。") }
             startDate = parsed
         } else {
             startDate = Date()
         }
-        let holidays: [Date]
-        if let values = settings?.holidays {
-            holidays = try values.map { value in
-                guard let parsed = parseDate(value) else { throw AppFailure("停课日期格式无效。") }
-                return parsed
+        var holidays: [Date] = []
+        if let rawHolidays = settings?.holidays, !rawHolidays.isEmpty {
+            holidays.reserveCapacity(rawHolidays.count)
+            var seenDays = Set<Date>()
+            seenDays.reserveCapacity(rawHolidays.count)
+            for value in rawHolidays {
+                guard let parsed = parseDate(value, calendar: calendar) else { throw AppFailure("停课日期格式无效。") }
+                let day = calendar.startOfDay(for: parsed)
+                if seenDays.insert(day).inserted {
+                    holidays.append(parsed)
+                }
             }
-        } else {
-            holidays = []
         }
         let table = Timetable(name: envelope.name,
             startDate: startDate,
@@ -104,7 +111,7 @@ public enum TimetableTransfer {
         return false
     }
     public static func encode(table: Timetable, profile: TimeProfile) throws -> Data {
-        try table.validate(profile: profile)
+        try table.validate(profile: profile, enforceMetadataBounds: false)
         let style = Date.ISO8601FormatStyle()
         let envelope = Envelope(version: "3.0", name: table.name,
             settings: Settings(startDate: style.format(table.startDate), totalWeeks: table.totalWeeks,
@@ -121,8 +128,9 @@ public enum TimetableTransfer {
         }
         var table = preview.table
         table.id = UUID()
+        try table.validate(profile: next.timeProfile, enforceMetadataBounds: true)
         next.timetables.append(table); next.selectedID = table.id
-        try next.validate() // Also checks existing tables if an imported profile is adopted.
+        try next.validate(enforceMetadataBounds: false) // Also checks existing tables if an imported profile is adopted.
         return next
     }
 }
