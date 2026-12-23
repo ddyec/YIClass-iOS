@@ -239,6 +239,182 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(throws: AppFailure.self) { _ = try TimetableTransfer.decode(Data(repeating: 32, count: 10_000_001)) }
 }
 
+@Test func metadataStringLengthBoundsAcceptBoundaryValuesAndRejectOverLimit() throws {
+    let maxTableName = String(repeating: "课", count: Timetable.maxNameLength)
+    let maxCourseName = String(repeating: "数", count: Course.maxNameLength)
+    let maxLocation = String(repeating: "教", count: Course.maxLocationLength)
+    let maxTeacher = String(repeating: "师", count: Course.maxTeacherLength)
+    let schedule = [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])]
+
+    // Boundary lengths (both 3-byte CJK and 4-byte Unicode) and empty optional metadata are valid.
+    let boundaryCourse = Course(name: maxCourseName, location: maxLocation, teacher: maxTeacher, schedules: schedule)
+    let emptyOptionalCourse = Course(name: "线性代数", location: "", teacher: "", schedules: schedule)
+    let maxUTF8Course = Course(
+        name: String(repeating: "🎓", count: Course.maxNameLength),
+        location: String(repeating: "🏫", count: Course.maxLocationLength),
+        teacher: String(repeating: "🧑", count: Course.maxTeacherLength),
+        schedules: schedule
+    )
+    #expect(maxUTF8Course.name.utf8.count == Course.maxNameUTF8Bytes)
+    #expect(maxUTF8Course.location.utf8.count == Course.maxLocationUTF8Bytes)
+    #expect(maxUTF8Course.teacher.utf8.count == Course.maxTeacherUTF8Bytes)
+    let boundaryTable = Timetable(name: maxTableName, courses: [boundaryCourse, emptyOptionalCourse, maxUTF8Course])
+    try boundaryTable.validate(profile: .standard)
+
+    // Round-trip through TimetableTransfer encode/decode succeeds for valid boundary lengths.
+    let encoded = try TimetableTransfer.encode(table: boundaryTable, profile: .standard)
+    let decoded = try TimetableTransfer.decode(encoded)
+    #expect(decoded.table.name == maxTableName)
+    #expect(decoded.table.courses.count == 3)
+    #expect(decoded.table.courses[0].location == maxLocation)
+    #expect(decoded.table.courses[0].teacher == maxTeacher)
+    #expect(decoded.table.courses[1].location.isEmpty)
+    #expect(decoded.table.courses[1].teacher.isEmpty)
+
+    // Over-limit character counts fail direct validation.
+    let overTableName = String(repeating: "课", count: Timetable.maxNameLength + 1)
+    let overCourseName = String(repeating: "数", count: Course.maxNameLength + 1)
+    let overLocation = String(repeating: "教", count: Course.maxLocationLength + 1)
+    let overTeacher = String(repeating: "师", count: Course.maxTeacherLength + 1)
+
+    // Single extended grapheme cluster (count == 1) padded with combining marks exceeding UTF-8 byte bounds.
+    let overByteName = "a" + String(repeating: "\u{0301}", count: Course.maxNameUTF8Bytes / 2)
+    let overByteLocation = "a" + String(repeating: "\u{0301}", count: Course.maxLocationUTF8Bytes / 2)
+    let overByteTeacher = "a" + String(repeating: "\u{0301}", count: Course.maxTeacherUTF8Bytes / 2)
+    #expect(overByteName.count == 1 && overByteName.utf8.count == Course.maxNameUTF8Bytes + 1)
+    #expect(overByteLocation.count == 1 && overByteLocation.utf8.count == Course.maxLocationUTF8Bytes + 1)
+    #expect(overByteTeacher.count == 1 && overByteTeacher.utf8.count == Course.maxTeacherUTF8Bytes + 1)
+
+    for badTableName in [overTableName, overByteName] {
+        #expect(throws: AppFailure.self) {
+            try Timetable(name: badTableName, courses: [emptyOptionalCourse]).validate(profile: .standard)
+        }
+    }
+    for badCourseName in [overCourseName, overByteName] {
+        #expect(throws: AppFailure.self) {
+            try Course(name: badCourseName, schedules: schedule).validate(profile: .standard, totalWeeks: 20)
+        }
+    }
+    for badLocation in [overLocation, overByteLocation] {
+        #expect(throws: AppFailure.self) {
+            try Course(name: "数学", location: badLocation, schedules: schedule).validate(profile: .standard, totalWeeks: 20)
+        }
+    }
+    for badTeacher in [overTeacher, overByteTeacher] {
+        #expect(throws: AppFailure.self) {
+            try Course(name: "数学", teacher: badTeacher, schedules: schedule).validate(profile: .standard, totalWeeks: 20)
+        }
+    }
+
+    // Over-limit values (both character count and UTF-8 bytes) fail TimetableTransfer.decode.
+    let scheduleDict: [String: Any] = ["weekday": 1, "periods": [1, 2], "weekPattern": [1, 2]]
+    let transferCases: [(String, String, String, String)] = [
+        (overTableName, "数学", "", ""),
+        (overByteName, "数学", "", ""),
+        ("秋季学期", overCourseName, "", ""),
+        ("秋季学期", overByteName, "", ""),
+        ("秋季学期", "数学", overLocation, ""),
+        ("秋季学期", "数学", overByteLocation, ""),
+        ("秋季学期", "数学", "", overTeacher),
+        ("秋季学期", "数学", "", overByteTeacher)
+    ]
+    for (tableName, courseName, location, teacher) in transferCases {
+        let courseDict: [String: Any] = [
+            "name": courseName,
+            "location": location,
+            "teacher": teacher,
+            "schedules": [scheduleDict]
+        ]
+        let payload: [String: Any] = ["name": tableName, "courses": [courseDict]]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        #expect(throws: AppFailure.self) { _ = try TimetableTransfer.decode(data) }
+    }
+
+    // Over-limit course metadata (both character count and UTF-8 bytes) also fails AssistantReply.parse.
+    let baseTable = Timetable()
+    let aiCases: [(String, String, String)] = [
+        (overCourseName, "", ""),
+        (overByteName, "", ""),
+        ("数学", overLocation, ""),
+        ("数学", overByteLocation, ""),
+        ("数学", "", overTeacher),
+        ("数学", "", overByteTeacher)
+    ]
+    for (courseName, location, teacher) in aiCases {
+        let courseDict: [String: Any] = [
+            "name": courseName,
+            "location": location,
+            "teacher": teacher,
+            "schedules": [scheduleDict]
+        ]
+        let planDict: [String: Any] = [
+            "title": "方案",
+            "explanation": "测试超长字段",
+            "courses": [courseDict]
+        ]
+        let replyJSON: [String: Any] = [
+            "message": "已调整",
+            "applyDirectly": true,
+            "questions": [String](),
+            "plans": [planDict]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: replyJSON)
+        let text = String(decoding: data, as: UTF8.self)
+        #expect(throws: AppFailure.self) { _ = try AssistantReply.parse(text, table: baseTable, profile: .standard) }
+    }
+
+    // Legacy local libraries with pre-existing long metadata still pass structural validation,
+    // encode for export/AI context, support time profile updates, and allow importing valid tables.
+    let legacyCourse = Course(name: "联合授课", location: overLocation, teacher: overTeacher, schedules: schedule)
+    let legacyTable = Timetable(name: overTableName, courses: [legacyCourse])
+    let legacyData = AppData(timetables: [legacyTable], selectedID: legacyTable.id)
+    try legacyData.validate(enforceMetadataBounds: false)
+    _ = try TimetableTransfer.encode(table: legacyTable, profile: .standard)
+    _ = try legacyData.replacingTimeProfile(.standard)
+
+    // Structural errors are still rejected even when enforceMetadataBounds is false.
+    #expect(throws: AppFailure.self) {
+        try Timetable(name: "   ", courses: [legacyCourse]).validate(profile: .standard, enforceMetadataBounds: false)
+    }
+
+    // Importing a valid new table into a legacy library succeeds, while importing an over-limit table fails.
+    let validPreview = ImportPreview(table: Timetable(name: "新学期", courses: [emptyOptionalCourse]))
+    let merged = try TimetableTransfer.applying(validPreview, to: legacyData)
+    #expect(merged.timetables.count == 2)
+    let invalidPreview = ImportPreview(table: Timetable(name: overByteName, courses: [emptyOptionalCourse]))
+    #expect(throws: AppFailure.self) {
+        _ = try TimetableTransfer.applying(invalidPreview, to: legacyData)
+    }
+
+    // Assistant plans on a legacy table preserve untouched legacy courses while rejecting new over-limit courses.
+    let unchangedLegacyCourseDict: [String: Any] = [
+        "id": legacyCourse.id.uuidString,
+        "name": legacyCourse.name,
+        "location": legacyCourse.location,
+        "teacher": legacyCourse.teacher,
+        "schedules": [scheduleDict]
+    ]
+    let validNewCourseDict: [String: Any] = [
+        "name": "新增自习",
+        "location": "图书馆",
+        "teacher": "",
+        "schedules": [["weekday": 2, "periods": [3, 4], "weekPattern": [1, 2]]]
+    ]
+    let compatibleReply: [String: Any] = [
+        "message": "已新增自习",
+        "applyDirectly": true,
+        "questions": [String](),
+        "plans": [[
+            "title": "新增自习",
+            "explanation": "保留既有课程",
+            "courses": [unchangedLegacyCourseDict, validNewCourseDict]
+        ]]
+    ]
+    let compatibleData = try JSONSerialization.data(withJSONObject: compatibleReply)
+    let compatibleParsed = try AssistantReply.parse(String(decoding: compatibleData, as: UTF8.self), table: legacyTable, profile: .standard)
+    #expect(compatibleParsed.plans.count == 1)
+}
+
 @Test func tenDefaultPeriodsAndLinkedTimeEdits() throws {
     var profile = TimeProfile.standard
     #expect(profile.counts == [4,4,2])

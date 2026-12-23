@@ -27,7 +27,7 @@ actor AppStorePersistence {
         do {
             if FileManager.default.fileExists(atPath: file.path) {
                 let loaded = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: file))
-                try loaded.validate()
+                try loaded.validate(enforceMetadataBounds: false)
                 result.data = loaded
             }
         } catch {
@@ -47,7 +47,7 @@ actor AppStorePersistence {
 
     func recoverBackup() throws -> AppData {
         let restored = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: backup))
-        try restored.validate()
+        try restored.validate(enforceMetadataBounds: false)
         let preserved = file.deletingLastPathComponent().appending(path: "library-damaged-\(UUID()).json")
         try FileManager.default.copyItem(at: file, to: preserved)
         try JSONCoding.compactEncoder().encode(restored).write(to: file, options: [.atomic, .completeFileProtection])
@@ -206,7 +206,7 @@ actor AppStorePersistence {
     private func commit(_ next: AppData, undoable: Bool = false, reason: String = "修改课表") throws {
         guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
         guard !loadFailed else { throw AppFailure("请先恢复本地数据。") }
-        try next.validate()
+        try next.validate(enforceMetadataBounds: false)
         let previousData = data
         var archiveToPersist: AssistantArchive?
         if next.timetables != previousData.timetables || next.timeProfile != previousData.timeProfile {
@@ -305,6 +305,7 @@ actor AppStorePersistence {
     func create(name: String) throws {
         var next = data
         let created = table.emptyCopy(name: name)
+        try created.validate(profile: next.timeProfile, enforceMetadataBounds: true)
         next.timetables.append(created); next.selectedID = created.id; try commit(next)
     }
     func deleteTable(_ id: UUID) throws {
@@ -316,6 +317,14 @@ actor AppStorePersistence {
     func updateTable(_ table: Timetable) throws {
         var next = data
         guard let index = next.timetables.firstIndex(where: { $0.id == table.id }) else { throw AppFailure("课表已删除。") }
+        let existing = next.timetables[index]
+        if table.name != existing.name {
+            try Timetable.validateNameBounds(table.name)
+        }
+        let existingCourses = Dictionary(existing.courses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for course in table.courses where existingCourses[course.id] != course {
+            try course.validate(profile: next.timeProfile, totalWeeks: table.totalWeeks, enforceMetadataBounds: true)
+        }
         next.timetables[index] = table; try commit(next)
     }
     func updateProfile(_ profile: TimeProfile) throws {
@@ -323,6 +332,7 @@ actor AppStorePersistence {
     }
     func saveCourse(_ course: Course, tableID: UUID) throws {
         guard table.id == tableID else { throw AppFailure("当前课表已切换，请重新打开课程。") }
+        try course.validate(profile: profile, totalWeeks: table.totalWeeks, enforceMetadataBounds: true)
         var changed = table
         if let index = changed.courses.firstIndex(where: { $0.id == course.id }) { changed.courses[index] = course }
         else { changed.courses.append(course) }
