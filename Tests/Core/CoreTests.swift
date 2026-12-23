@@ -833,3 +833,45 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     }
     #expect(coveredCount >= 20)
 }
+
+@Test func pdfTimetableRejectsOversizedGridDocumentsBeforeParsing() {
+    let validColumn = "高等数学(1-2节)1-16周/场地:致明楼_501/教师:张老师/教学班:高等数学-0001"
+    var oversizedColumns = Array(repeating: "", count: 7)
+    oversizedColumns[0] = validColumn + String(repeating: "课", count: PDFTimetableImporter.maxSourceCharacters)
+    let bigColumnDoc = PDFGridDocument(columns: oversizedColumns, otherCourses: "")
+    #expect(throws: AppFailure.self) {
+        _ = try PDFTimetableImporter.parse(bigColumnDoc, template: Timetable(), profile: .standard)
+    }
+
+    var normalColumns = Array(repeating: "", count: 7)
+    normalColumns[0] = validColumn
+    let bigOtherDoc = PDFGridDocument(columns: normalColumns, otherCourses: String(repeating: "a", count: PDFTimetableImporter.maxSourceCharacters))
+    #expect(throws: AppFailure.self) {
+        _ = try PDFTimetableImporter.parse(bigOtherDoc, template: Timetable(), profile: .standard)
+    }
+
+    // Combined source length (including headers) exceeding maxSourceCharacters is also rejected.
+    let headerOverhead = PDFGridDocument(columns: Array(repeating: "", count: 7), otherCourses: "").source.count
+    let exactRawPadding = PDFTimetableImporter.maxSourceCharacters - validColumn.count - (headerOverhead / 2)
+    let combinedDoc = PDFGridDocument(columns: normalColumns, otherCourses: String(repeating: "x", count: exactRawPadding))
+    #expect(combinedDoc.source.count > PDFTimetableImporter.maxSourceCharacters)
+    #expect(throws: AppFailure.self) {
+        _ = try PDFTimetableImporter.parse(combinedDoc, template: Timetable(), profile: .standard)
+    }
+}
+
+@Test func pdfTimetableHandlesMalformedOtherCoursesWithManySpacesInLinearTime() {
+    var columns = Array(repeating: "", count: 7)
+    columns[0] = "高等数学(1-2节)1-16周/场地:致明楼_501/教师:张老师/教学班:高等数学-0001"
+    let malformedOther = "课程名" + String(repeating: " ", count: 15_000) + "尾"
+    let document = PDFGridDocument(columns: columns, otherCourses: malformedOther)
+    #expect(document.source.count <= PDFTimetableImporter.maxSourceCharacters)
+
+    let elapsed = ContinuousClock().measure {
+        #expect(throws: AppFailure.self) {
+            _ = try PDFTimetableImporter.parse(document, template: Timetable(), profile: .standard)
+        }
+    }
+    #expect(elapsed < .seconds(1))
+}
+

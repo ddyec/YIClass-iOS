@@ -10,6 +10,7 @@ public struct PDFGridDocument: Codable, Sendable {
 }
 
 public enum PDFTimetableImporter {
+    public static let maxSourceCharacters = 18_000
     private static func matches(_ pattern: String, _ text: String) -> [NSTextCheckingResult] {
         (try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]))?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? []
     }
@@ -22,6 +23,10 @@ public enum PDFTimetableImporter {
     }
     public static func parse(_ document: PDFGridDocument, template: Timetable, profile: TimeProfile) throws -> Timetable {
         guard document.columns.count == 7 else { throw AppFailure("无法确定 PDF 的星期列，请使用 AI 识别。") }
+        let rawCharacters = document.columns.reduce(document.otherCourses.count) { $0 + $1.count }
+        guard rawCharacters <= maxSourceCharacters, document.source.count <= maxSourceCharacters else {
+            throw AppFailure("课表内容较长，请按页或分批导入，避免截断漏课。")
+        }
         var courses: [Course] = []
         let pattern = #"\((\d+)(?:[-~—](\d+))?节\)(第?\d+(?:[-~—]\d+)?周(?:\([单双]\))?)"#
         for (day, raw) in document.columns.enumerated() {
@@ -53,15 +58,20 @@ public enum PDFTimetableImporter {
         }
         guard !courses.isEmpty else { throw AppFailure("未找到可识别的 PDF 课程。") }
         let other = document.otherCourses.precomposedStringWithCompatibilityMapping
-            .replacingOccurrences(of: #"\s*([-/])\s*"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #" ?([-/]) ?"#, with: "$1", options: .regularExpression)
         let entries = other.split(separator: ";").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         for entry in entries {
-            guard let match = matches(#"^(.+?)\s+([^\s()]+)\(共\d+周\)/([\d\-]+)周/(.*)$"#, entry).first else {
+            guard let match = matches(#"(?<=\s)([^\s()]+)\(共\d+周\)/([\d\-]+)周/(.*)$"#, entry).first,
+                  let matchRange = Range(match.range, in: entry) else {
                 throw AppFailure("PDF 的未排课课程无法完整读取，请使用 AI 核对，避免漏课。")
             }
-            courses.append(Course(name: capture(match, 1, entry).trimmingCharacters(in: .whitespaces), location: capture(match, 4, entry).trimmingCharacters(in: .whitespaces),
-                teacher: capture(match, 2, entry), schedules: [], unscheduledWeeks: try parseWeeks(capture(match, 3, entry), totalWeeks: template.totalWeeks)))
+            let name = String(entry[..<matchRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else {
+                throw AppFailure("PDF 的未排课课程无法完整读取，请使用 AI 核对，避免漏课。")
+            }
+            courses.append(Course(name: name, location: capture(match, 3, entry).trimmingCharacters(in: .whitespaces),
+                teacher: capture(match, 1, entry), schedules: [], unscheduledWeeks: try parseWeeks(capture(match, 2, entry), totalWeeks: template.totalWeeks)))
         }
         var result = template.emptyCopy(name: "导入课表")
         result.courses = courses

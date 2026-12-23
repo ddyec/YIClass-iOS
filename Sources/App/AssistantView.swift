@@ -45,6 +45,8 @@ struct AssistantView: View {
     @State private var importTask: Task<Void, Never>?
     @State private var importTimeout: Task<Void, Never>?
     @State private var importID = UUID()
+    @State private var parsingDirectPreview = false
+    @State private var directPreviewTask: Task<Void, Never>?
     private var mode: AssistantMode { AssistantMode(rawValue: modeName) ?? .onDevice }
 
     var body: some View {
@@ -134,6 +136,7 @@ struct AssistantView: View {
                 AssistantHistoryView(onOpen: openConversation, onNew: { reset(); historyShowing = false }, onRestored: { reset(); historyShowing = false })
             }
             .sheet(isPresented: $sourceReview, onDismiss: {
+                directPreviewTask?.cancel(); directPreviewTask = nil; parsingDirectPreview = false
                 if let pendingImport { directImport = pendingImport; self.pendingImport = nil }
                 if let submission = pendingSubmission {
                     pendingSubmission = nil
@@ -197,6 +200,8 @@ struct AssistantView: View {
         importID = UUID()
         importTask?.cancel(); importTask = nil
         importTimeout?.cancel(); importTimeout = nil
+        directPreviewTask?.cancel(); directPreviewTask = nil
+        parsingDirectPreview = false
         reading = false
     }
     private func importChosenFile(_ url: URL) {
@@ -218,9 +223,14 @@ struct AssistantView: View {
                 try Task.checkCancellation()
                 guard token == importID else { return }
                 importStatus = file.type?.conforms(to: .pdf) == true ? "正在解析 PDF…" : "正在识别课表…"
-                let payload = try await Task.detached(priority: .userInitiated) {
+                let worker = Task.detached(priority: .userInitiated) {
                     try await ImportSource.read(file.data, type: file.type)
-                }.value
+                }
+                let payload = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
                 try Task.checkCancellation()
                 guard token == importID else { return }
                 review(payload)
@@ -381,16 +391,18 @@ struct AssistantView: View {
                 }
                 if !sourceChangesCurrent, let sourceGrid, sourceText == sourceGrid.source {
                     Section {
-                        Button("直接预览结构化课表") {
-                            do {
-                                let table = try PDFTimetableImporter.parse(sourceGrid, template: store.table, profile: store.profile)
-                                sourceReview = false
-                                pendingImport = ImportPreview(table: table, suggestedProfile: nil)
-                            } catch { sourceIssue = error.localizedDescription }
-                        }
+                        Button {
+                            parseDirectPreview(sourceGrid)
+                        } label: {
+                            if parsingDirectPreview {
+                                HStack(spacing: 8) { ProgressView(); Text("正在解析结构化课表…") }
+                            } else {
+                                Text("直接预览结构化课表")
+                            }
+                        }.disabled(parsingDirectPreview || sourceText.count > ImportSource.maxTextCharacters)
                     } footer: { Text("已识别星期列；可直接预览，或交给 AI 整理。") }
                 }
-                if sourceText.count > 18_000 { Text("内容超过 18,000 字，请分批导入，避免漏课。").font(.footnote).foregroundStyle(.orange) }
+                if sourceText.count > ImportSource.maxTextCharacters { Text("内容超过 18,000 字，请分批导入，避免漏课。").font(.footnote).foregroundStyle(.orange) }
                 Section("识别内容 · 可修正") { TextEditor(text: $sourceText).focused($sourceFocused).frame(height: 260) }
                 Section { Text(mode == .remote ? (sourceImages.isEmpty ? "文字将发送到已配置的 AI 接口。" : "原图与文字将发送到已配置的 AI 接口。") : "设备端使用本机识别的文字。")
                     .font(.footnote).foregroundStyle(.secondary) }
@@ -403,7 +415,12 @@ struct AssistantView: View {
                         Spacer()
                         Button("收起键盘", systemImage: "keyboard.chevron.compact.down") { sourceFocused = false }
                     }
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { sourceFocused = false; sourceReview = false } }
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") {
+                            directPreviewTask?.cancel(); directPreviewTask = nil; parsingDirectPreview = false
+                            sourceFocused = false; sourceReview = false
+                        }
+                    }
                     ToolbarItem(placement: .confirmationAction) {
                         Button(sourceChangesCurrent ? "调整课表" : "识别并生成") {
                             let purpose = sourceChangesCurrent
@@ -413,9 +430,40 @@ struct AssistantView: View {
                             pendingSubmission = AssistantSubmission(text: instruction, images: sourceImages, importing: !sourceChangesCurrent,
                                 display: sourceChangesCurrent ? "请按这份资料调整当前课表。" : "请识别这份资料，导入为新课表。")
                             sourceFocused = false; sourceReview = false
-                        }.disabled((sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sourceImages.isEmpty) || sourceText.count > 18_000)
+                        }.disabled((sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sourceImages.isEmpty) || sourceText.count > ImportSource.maxTextCharacters)
                     }
                 }
+        }
+    }
+    private func parseDirectPreview(_ grid: PDFGridDocument) {
+        guard !parsingDirectPreview, sourceText.count <= ImportSource.maxTextCharacters else { return }
+        directPreviewTask?.cancel()
+        parsingDirectPreview = true
+        let template = store.table
+        let profile = store.profile
+        directPreviewTask = Task {
+            do {
+                let worker = Task.detached(priority: .userInitiated) {
+                    try PDFTimetableImporter.parse(grid, template: template, profile: profile)
+                }
+                let table = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                try Task.checkCancellation()
+                parsingDirectPreview = false
+                directPreviewTask = nil
+                sourceReview = false
+                pendingImport = ImportPreview(table: table, suggestedProfile: nil)
+            } catch is CancellationError {
+                parsingDirectPreview = false
+                directPreviewTask = nil
+            } catch {
+                parsingDirectPreview = false
+                directPreviewTask = nil
+                sourceIssue = error.localizedDescription
+            }
         }
     }
 }
