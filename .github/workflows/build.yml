@@ -12,10 +12,10 @@ on:
       build_runner:
         description: 'Runner for 2 - Build IPA'
         type: choice
-        default: macos-15
+        default: macos-26
         options:
-          - macos-15
           - macos-26
+          - macos-15
   push:
     paths:
       - 'Sources/**'
@@ -61,7 +61,7 @@ jobs:
   build:
     name: 2 - Build IPA (iPhone and iPad)
     needs: test
-    runs-on: ${{ inputs.build_runner || 'macos-15' }}
+    runs-on: ${{ inputs.build_runner || 'macos-26' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
