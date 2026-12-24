@@ -33,8 +33,9 @@
 
 | 版本 | 说明 | 下载链接 |
 | --- | --- | --- |
-| **v3.3.1 (30)** | iPhone / iPad 待重签 IPA（含表格上传、识别失败直交 AI、导出标准 JSON、课表与待办小组件） | [Actions 构建页下载](https://github.com/ddyec/YIClass-iOS/actions/runs/51563393794) |
-| **v3.3.0 (29)** | 上一归档版本（`94fbf86`） | [Actions 构建页下载](https://github.com/ddyec/YIClass-iOS/actions/runs/44515443903) |
+| **v3.3.2 (31)** | iPhone / iPad 待重签 IPA（原生二进制 `.xls` 解析、DeepSeek Files API 适配、明确冲突明细、重构课程详情卡片） | [Actions 构建页下载](https://github.com/ddyec/YIClass-iOS/actions/runs/51576742845) |
+| **v3.3.1 (30)** | 上一归档版本 | [Actions 构建页下载](https://github.com/ddyec/YIClass-iOS/actions/runs/51563393794) |
+| **v3.3.0 (29)** | 历史归档版本（`94fbf86`） | [Actions 构建页下载](https://github.com/ddyec/YIClass-iOS/actions/runs/44515443903) |
 
 你也可以在 [Build Workflow](https://github.com/ddyec/YIClass-iOS/actions/workflows/build.yml) 中随时触发新的构建。
 
