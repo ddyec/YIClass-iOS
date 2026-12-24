@@ -7,6 +7,16 @@ public struct ChatImage: Equatable, Sendable {
     public var dataURL: String { "data:\(mimeType);base64," + data.base64EncodedString() }
 }
 
+public struct ChatFile: Equatable, Sendable {
+    public var filename: String
+    public var mimeType: String
+    public var data: Data
+    public init(filename: String, mimeType: String, data: Data) {
+        self.filename = filename; self.mimeType = mimeType; self.data = data
+    }
+    public var dataURL: String { "data:\(mimeType);base64," + data.base64EncodedString() }
+}
+
 public struct ChatToolCall: Codable, Sendable {
     public struct Function: Codable, Sendable { public var name: String; public var arguments: String }
     public var id: String
@@ -18,31 +28,36 @@ public struct ChatMessage: Codable, Sendable, Identifiable {
     public var role: String
     public var content: String
     public var images: [ChatImage]
+    public var files: [ChatFile]
     public var tool_calls: [ChatToolCall]?
     public var tool_call_id: String?
     public var id: String { role + content }
-    public init(role: String, content: String, images: [ChatImage] = [], toolCalls: [ChatToolCall]? = nil, toolCallID: String? = nil) {
-        self.role = role; self.content = content; self.images = images; tool_calls = toolCalls; tool_call_id = toolCallID
+    public init(role: String, content: String, images: [ChatImage] = [], files: [ChatFile] = [], toolCalls: [ChatToolCall]? = nil, toolCallID: String? = nil) {
+        self.role = role; self.content = content; self.images = images; self.files = files; tool_calls = toolCalls; tool_call_id = toolCallID
     }
     private enum Keys: String, CodingKey { case role, content, tool_calls, tool_call_id }
     private struct Part: Codable {
         struct ImageURL: Codable { var url: String; var detail: String = "high" }
+        struct FileData: Codable { var filename: String; var file_data: String }
         var type: String
         var text: String?
         var image_url: ImageURL?
+        var file: FileData?
     }
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: Keys.self)
         try container.encode(role, forKey: .role)
         try container.encodeIfPresent(tool_calls, forKey: .tool_calls)
         try container.encodeIfPresent(tool_call_id, forKey: .tool_call_id)
-        if images.isEmpty {
+        if images.isEmpty && files.isEmpty {
             if content.isEmpty && !(tool_calls ?? []).isEmpty { try container.encodeNil(forKey: .content) }
             else { try container.encode(content, forKey: .content) }
         }
         else {
-            guard role == "user" else { throw AppFailure("图片只能附在用户消息中。") }
-            let parts = [Part(type: "text", text: content)] + images.map { Part(type: "image_url", image_url: .init(url: $0.dataURL)) }
+            guard role == "user" else { throw AppFailure("图片或文件只能附在用户消息中。") }
+            let parts = [Part(type: "text", text: content)]
+                + images.map { Part(type: "image_url", image_url: .init(url: $0.dataURL)) }
+                + files.map { Part(type: "file", file: .init(filename: $0.filename, file_data: $0.dataURL)) }
             try container.encode(parts, forKey: .content)
         }
     }
@@ -50,6 +65,7 @@ public struct ChatMessage: Codable, Sendable, Identifiable {
         let container = try decoder.container(keyedBy: Keys.self)
         role = try container.decodeIfPresent(String.self, forKey: .role) ?? "assistant"
         images = []
+        files = []
         tool_calls = try container.decodeIfPresent([ChatToolCall].self, forKey: .tool_calls)
         tool_call_id = try container.decodeIfPresent(String.self, forKey: .tool_call_id)
         if !container.contains(.content), !(tool_calls ?? []).isEmpty { content = ""; return }
@@ -59,10 +75,17 @@ public struct ChatMessage: Codable, Sendable, Identifiable {
             let parts = try container.decode([Part].self, forKey: .content)
             content = parts.compactMap(\.text).joined(separator: "\n")
             for part in parts {
-                guard let url = part.image_url?.url, url.hasPrefix("data:image/"), let comma = url.firstIndex(of: ","),
-                      let data = Data(base64Encoded: String(url[url.index(after: comma)...])) else { continue }
-                let mime = String(url[url.index(url.startIndex, offsetBy: 5)..<comma]).replacingOccurrences(of: ";base64", with: "")
-                images.append(ChatImage(data: data, mimeType: mime))
+                if let url = part.image_url?.url, url.hasPrefix("data:image/"), let comma = url.firstIndex(of: ","),
+                   let data = Data(base64Encoded: String(url[url.index(after: comma)...])) {
+                    let mime = String(url[url.index(url.startIndex, offsetBy: 5)..<comma]).replacingOccurrences(of: ";base64", with: "")
+                    images.append(ChatImage(data: data, mimeType: mime))
+                } else if let filePart = part.file, filePart.file_data.hasPrefix("data:"),
+                          let comma = filePart.file_data.firstIndex(of: ","),
+                          let data = Data(base64Encoded: String(filePart.file_data[filePart.file_data.index(after: comma)...])) {
+                    let header = String(filePart.file_data[filePart.file_data.index(filePart.file_data.startIndex, offsetBy: 5)..<comma])
+                    let mime = header.replacingOccurrences(of: ";base64", with: "")
+                    files.append(ChatFile(filename: filePart.filename, mimeType: mime.isEmpty ? "application/octet-stream" : mime, data: data))
+                }
             }
         }
     }

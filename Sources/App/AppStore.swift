@@ -247,16 +247,22 @@ import YIClassCore
         archive = history; historyIssue = nil
     }
     func saveConversation(id: UUID, messages: [ChatMessage], modelHistory: [ChatMessage], importing: Bool, importTable: Timetable?) throws {
-        func withoutImages(_ messages: [ChatMessage]) -> [ChatMessage] {
+        func withoutAttachments(_ messages: [ChatMessage]) -> [ChatMessage] {
             messages.suffix(100).map { message in
-                ChatMessage(role: message.role, content: message.content + (message.images.isEmpty ? "" : "\n[曾附原图，原图不存入历史，重新识图需再附图。]"))
+                var note = ""
+                if !message.images.isEmpty { note += "\n[曾附原图，原图不存入历史，重新识图需再附图。]" }
+                if !message.files.isEmpty {
+                    let names = message.files.map(\.filename).joined(separator: "、")
+                    note += "\n[曾附文件：\(names)，原文件不存入历史，重新识别需再次上传。]"
+                }
+                return ChatMessage(role: message.role, content: message.content + note)
             }
         }
         var history = archive
         history.conversations.removeAll { $0.id == id }
         let title = String((messages.first { $0.role == "user" }?.content ?? "对话").prefix(40))
-        history.conversations.insert(ConversationRecord(id: id, title: title, date: Date(), messages: withoutImages(messages),
-            modelHistory: withoutImages(modelHistory), importing: importing, importTable: importTable), at: 0)
+        history.conversations.insert(ConversationRecord(id: id, title: title, date: Date(), messages: withoutAttachments(messages),
+            modelHistory: withoutAttachments(modelHistory), importing: importing, importTable: importTable), at: 0)
         history.conversations = Array(history.conversations.prefix(20))
         try persistArchive(history)
     }
