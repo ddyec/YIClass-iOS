@@ -356,6 +356,7 @@ public struct ConversationSnapshotKey: Equatable, Sendable {
         let role: String
         let content: String
         let hasImages: Bool
+        let hasFiles: Bool
         let toolCalls: [ChatToolCall]?
         let toolCallID: String?
     }
@@ -375,10 +376,10 @@ public struct ConversationSnapshotKey: Equatable, Sendable {
     ) {
         self.id = id
         self.messages = messages.map {
-            MessageSignature(id: $0.id, role: $0.role, content: $0.content, hasImages: !$0.images.isEmpty, toolCalls: $0.tool_calls, toolCallID: $0.tool_call_id)
+            MessageSignature(id: $0.id, role: $0.role, content: $0.content, hasImages: !$0.images.isEmpty, hasFiles: !$0.files.isEmpty, toolCalls: $0.tool_calls, toolCallID: $0.tool_call_id)
         }
         self.modelHistory = modelHistory.map {
-            MessageSignature(id: $0.id, role: $0.role, content: $0.content, hasImages: !$0.images.isEmpty, toolCalls: $0.tool_calls, toolCallID: $0.tool_call_id)
+            MessageSignature(id: $0.id, role: $0.role, content: $0.content, hasImages: !$0.images.isEmpty, hasFiles: !$0.files.isEmpty, toolCalls: $0.tool_calls, toolCallID: $0.tool_call_id)
         }
         self.importing = importing
         self.importTable = importTable

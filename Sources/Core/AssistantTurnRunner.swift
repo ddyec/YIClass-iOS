@@ -145,8 +145,10 @@ public enum AssistantTurnRunner {
             throw AppFailure("请配置完整的 HTTPS Chat Completions 地址和模型名。")
         }
         guard !key.isEmpty else { throw AppFailure("请先在设置中保存 API Key。") }
-        guard messages.flatMap(\.images).reduce(0, { $0 + $1.data.count }) <= 30_000_000 else {
-            throw AppFailure("本轮对话的原图合计过大，请开始新对话后重试。")
+        let imageBytes = messages.flatMap(\.images).reduce(0) { $0 + $1.data.count }
+        let fileBytes = messages.flatMap(\.files).reduce(0) { $0 + $1.data.count }
+        guard imageBytes + fileBytes <= 30_000_000 else {
+            throw AppFailure(fileBytes > 0 ? "本轮对话的附件合计过大，请开始新对话后重试。" : "本轮对话的原图合计过大，请开始新对话后重试。")
         }
         for attempt in 0..<2 {
             try Task.checkCancellation()
@@ -179,7 +181,8 @@ public enum AssistantTurnRunner {
                     statusCode: response.statusCode,
                     data: response.data,
                     apiKey: key,
-                    hasImages: messages.contains { !$0.images.isEmpty }
+                    hasImages: messages.contains { !$0.images.isEmpty },
+                    hasFiles: messages.contains { !$0.files.isEmpty }
                 )
             }
             guard response.data.count <= AIRemoteResponseReader.maxSuccessBytes else {

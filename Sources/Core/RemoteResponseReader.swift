@@ -81,7 +81,8 @@ public enum AIRemoteResponseReader {
         statusCode: Int,
         data: Data,
         apiKey: String,
-        hasImages: Bool
+        hasImages: Bool,
+        hasFiles: Bool = false
     ) -> AppFailure {
         struct ServiceError: Decodable {
             struct Detail: Decodable { var message: String? }
@@ -91,7 +92,8 @@ public enum AIRemoteResponseReader {
         let redacted = apiKey.isEmpty ? detail : detail.replacingOccurrences(of: apiKey, with: "[已隐藏]")
         let safeDetail = String(redacted.prefix(350))
         let imageHint = hasImages ? " 请确认所选模型支持图片；DeepSeek 官方可选 deepseek-flash。" : ""
-        return AppFailure("AI 请求失败（HTTP \(statusCode)）：\(safeDetail)" + imageHint)
+        let fileHint = hasFiles ? " 请确认所选模型支持直接读取文件（file 类型），或在 AI 配置中关闭“优先直传原始文件”改用页面图像。" : ""
+        return AppFailure("AI 请求失败（HTTP \(statusCode)）：\(safeDetail)" + imageHint + fileHint)
     }
 }
 

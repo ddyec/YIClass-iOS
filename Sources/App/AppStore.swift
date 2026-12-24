@@ -292,7 +292,16 @@ actor AppStorePersistence {
         guard isLoaded else { throw AppFailure("正在加载本地数据，请稍后再试。") }
         func withoutImages(_ messages: [ChatMessage]) -> [ChatMessage] {
             messages.suffix(100).map { message in
-                ChatMessage(role: message.role, content: message.content + (message.images.isEmpty ? "" : "\n[曾附原图，原图不存入历史，重新识图需再附图。]"))
+                var notes: [String] = []
+                if !message.images.isEmpty {
+                    notes.append("[曾附原图，原图不存入历史，重新识图需再附图。]")
+                }
+                if !message.files.isEmpty {
+                    let names = message.files.map(\.filename).joined(separator: "、")
+                    notes.append("[曾附文件：\(names)，原文件不存入历史，重新识别需再上传。]")
+                }
+                let suffix = notes.isEmpty ? "" : "\n" + notes.joined(separator: "\n")
+                return ChatMessage(role: message.role, content: message.content + suffix)
             }
         }
         let title = String((messages.first { $0.role == "user" }?.content ?? "对话").prefix(40))
