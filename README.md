@@ -19,7 +19,7 @@
   - **桌面与锁屏小组件**：展示当前/下一节课、上课地点、倒计时以及待办清单，当天课程结束后自动在晚间切换至明日预览。
   - **实时活动（Live Activities）**：在临近上课及上课期间自动开启锁屏与灵动岛实时活动，展示课程进度、教室与分段倒计时，无需配置远程推送服务器。
 - **AI 识表与对话改课**：
-  - 支持导入**教务系统 PDF、课表截图、图片、TXT / CSV**。结构化 PDF 可直接在本地解析，图片可结合本机 Vision OCR 或视觉大模型恢复表格结构，预览确认后再导入。
+  - 支持导入**表格（`.xlsx` / `.xls` / `.csv` / `.tsv`）、教务系统 PDF、课表截图、图片与标准 JSON**。结构化 PDF 可直接在本地解析；当本地解析失败或超时时，默认不卡死，直接将无损表格行列、高清页图或原文件交付给 AI 生成标准课表格式，支持预览确认导入或导出标准 JSON 文件。
   - 支持通过自然语言直接调课、增删课程或修改时间（例如“把这周五的课搬到周日”），支持一键撤销与最多 30 个历史恢复点。
 - **自由配色与统一作息时间**：
   - 支持自定义主题色、背景渐变与单门课程配色。
@@ -33,8 +33,8 @@
 
 | 版本 | 说明 | 下载链接 |
 | --- | --- | --- |
-| **v3.3.0 (29)** | iPhone / iPad 待重签 IPA（含课表与待办小组件） | [Actions 构建页下载](https://github.com/ddyec/YIClass-iOS/actions/runs/41827248978) |
-| **v3.1.13 (15)** | main 分支归档版本 | [Actions 构建页下载](https://github.com/ddyec/YIClass-iOS/actions/runs/39745484870) |
+| **v3.3.1 (30)** | iPhone / iPad 待重签 IPA（含表格上传、识别失败直交 AI、导出标准 JSON、课表与待办小组件） | [Actions 构建页下载](https://github.com/ddyec/YIClass-iOS/actions/runs/51563393794) |
+| **v3.3.0 (29)** | 上一归档版本（`94fbf86`） | [Actions 构建页下载](https://github.com/ddyec/YIClass-iOS/actions/runs/44515443903) |
 
 你也可以在 [Build Workflow](https://github.com/ddyec/YIClass-iOS/actions/workflows/build.yml) 中随时触发新的构建。
 
