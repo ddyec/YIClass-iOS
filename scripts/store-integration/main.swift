@@ -174,25 +174,58 @@ import UniformTypeIdentifiers
         try validLibraryBytes.write(to: file)
         transientlyFailed.reloadIfNeeded()
         precondition(!transientlyFailed.loadFailed && transientlyFailed.table.courses.first?.name == "英语")
-        // Verify EXIF & GPS metadata are stripped from JPEG attachments (PR #25)
+        // Verify EXIF, GPS, TIFF, IPTC metadata are stripped and orientation is baked from JPEG attachments (PR #25)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        if let ctx = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32, space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+        if let ctx = CGContext(data: nil, width: 16, height: 8, bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
            let cgImg = ctx.makeImage() {
             let jpegOut = NSMutableData()
             if let dest = CGImageDestinationCreateWithData(jpegOut, UTType.jpeg.identifier as CFString, 1, nil) {
                 let meta: [CFString: Any] = [
+                    kCGImagePropertyOrientation: 6,
                     kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 36.65, kCGImagePropertyGPSLongitude: 101.77],
-                    kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: "secret-exif"]
+                    kCGImagePropertyExifDictionary: [
+                        kCGImagePropertyExifDateTimeOriginal: "2026:09:01 08:30:00",
+                        kCGImagePropertyExifUserComment: "secret-exif"
+                    ],
+                    kCGImagePropertyTIFFDictionary: [
+                        kCGImagePropertyTIFFMake: "Apple",
+                        kCGImagePropertyTIFFModel: "iPhone 17 Pro"
+                    ],
+                    kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCCaptionAbstract: "private-caption"]
                 ]
                 CGImageDestinationAddImage(dest, cgImg, meta as CFDictionary)
                 precondition(CGImageDestinationFinalize(dest))
                 let stripped = try await ImageAttachment.read(jpegOut as Data)
-                precondition(stripped.mimeType == "image/jpeg")
+                precondition(stripped.mimeType == "image/jpeg" && stripped.data != (jpegOut as Data))
                 let src = CGImageSourceCreateWithData(stripped.data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)!
                 let props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any]) ?? [:]
-                precondition(props[kCGImagePropertyGPSDictionary as String] == nil)
-                precondition(props[kCGImagePropertyExifDictionary as String] == nil)
-                print("PASS: JPEG GPS and EXIF metadata are stripped before upload")
+                precondition(props[kCGImagePropertyGPSDictionary as String] == nil, "GPS metadata must be stripped")
+                precondition(props[kCGImagePropertyIPTCDictionary as String] == nil, "IPTC metadata must be stripped")
+                precondition(props[kCGImagePropertyMakerAppleDictionary as String] == nil, "MakerApple metadata must be stripped")
+                let benignExifKeys: Set<String> = [
+                    kCGImagePropertyExifColorSpace as String,
+                    kCGImagePropertyExifPixelXDimension as String,
+                    kCGImagePropertyExifPixelYDimension as String,
+                    kCGImagePropertyExifVersion as String,
+                    kCGImagePropertyExifComponentsConfiguration as String,
+                    "FlashpixVersion"
+                ]
+                if let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+                    precondition(exif[kCGImagePropertyExifUserComment as String] == nil && exif[kCGImagePropertyExifDateTimeOriginal as String] == nil,
+                                 "Sensitive EXIF metadata survived stripping: \(exif)")
+                    precondition(Set(exif.keys).isSubset(of: benignExifKeys), "Unexpected EXIF metadata survived stripping: \(exif)")
+                }
+                if let tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+                    precondition(tiff[kCGImagePropertyTIFFMake as String] == nil && tiff[kCGImagePropertyTIFFModel as String] == nil,
+                                 "Sensitive TIFF metadata survived stripping: \(tiff)")
+                }
+                for secret in ["secret-exif", "iPhone 17 Pro", "private-caption", "2026:09:01 08:30:00"] {
+                    precondition(stripped.data.range(of: Data(secret.utf8)) == nil, "Secret metadata string survived in encoded bytes: \(secret)")
+                }
+                let outWidth = (props[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue
+                let outHeight = (props[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue
+                precondition(outWidth == 8 && outHeight == 16, "Orientation 6 should bake 16x8 into 8x16, got \(String(describing: outWidth))x\(String(describing: outHeight))")
+                print("PASS: JPEG GPS, EXIF, TIFF, IPTC metadata are stripped and orientation is baked before upload")
             }
         }
         // Verify legacy oversized-metadata library loads and saves without breaking existing users (PR #23)
