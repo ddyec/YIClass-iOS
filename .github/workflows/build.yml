@@ -8,14 +8,18 @@ on:
         default: macos-26
         options:
           - macos-26
+          - macos-26-intel
           - macos-15
+          - macos-15-intel
       build_runner:
         description: 'Runner for 2 - Build IPA'
         type: choice
         default: macos-26
         options:
           - macos-26
+          - macos-26-intel
           - macos-15
+          - macos-15-intel
   push:
     paths:
       - 'Sources/**'
