@@ -42,10 +42,13 @@ private func verifyStrippedImage(_ data: Data, expectedWidth: Int, expectedHeigh
         fatalError("Failed to inspect sanitized image output")
     }
     precondition(properties[kCGImagePropertyGPSDictionary as String] == nil, "GPS metadata must be stripped")
-    precondition(properties[kCGImagePropertyExifDictionary as String] == nil, "EXIF metadata must be stripped")
-    precondition(properties[kCGImagePropertyTIFFDictionary as String] == nil, "TIFF metadata must be stripped")
     precondition(properties[kCGImagePropertyIPTCDictionary as String] == nil, "IPTC metadata must be stripped")
     precondition(properties[kCGImagePropertyMakerAppleDictionary as String] == nil, "MakerApple metadata must be stripped")
+    precondition(!ImageAttachment.hasSensitiveMetadata(in: properties), "Sensitive EXIF/TIFF/Maker metadata must be stripped, remaining: \(properties)")
+    let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
+    precondition(exif?[kCGImagePropertyExifDateTimeOriginal as String] == nil && exif?[kCGImagePropertyExifUserComment as String] == nil, "Sensitive EXIF fields must be stripped")
+    let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+    precondition(tiff?[kCGImagePropertyTIFFMake as String] == nil && tiff?[kCGImagePropertyTIFFModel as String] == nil, "Sensitive TIFF fields must be stripped")
     let orientation = (properties[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue
     precondition(orientation == nil || orientation == 1, "Orientation should be baked into pixels, got \(String(describing: orientation))")
     let width = (properties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue

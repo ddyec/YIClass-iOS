@@ -7,11 +7,9 @@ import UniformTypeIdentifiers
 import YIClassCore
 
 enum ImageAttachment {
-    private static let sensitiveMetadataKeys: [String] = [
+    private static let alwaysSensitiveMetadataKeys: [String] = [
         kCGImagePropertyGPSDictionary as String,
-        kCGImagePropertyExifDictionary as String,
         kCGImagePropertyExifAuxDictionary as String,
-        kCGImagePropertyTIFFDictionary as String,
         kCGImagePropertyIPTCDictionary as String,
         kCGImagePropertyMakerAppleDictionary as String,
         kCGImagePropertyMakerCanonDictionary as String,
@@ -23,6 +21,22 @@ enum ImageAttachment {
         kCGImageProperty8BIMDictionary as String,
         kCGImagePropertyDNGDictionary as String,
         kCGImagePropertyCIFFDictionary as String
+    ]
+    private static let benignExifKeys: Set<String> = [
+        kCGImagePropertyExifColorSpace as String,
+        kCGImagePropertyExifPixelXDimension as String,
+        kCGImagePropertyExifPixelYDimension as String,
+        kCGImagePropertyExifComponentsConfiguration as String,
+        kCGImagePropertyExifVersion as String,
+        kCGImagePropertyExifFlashPixVersion as String
+    ]
+    private static let benignTIFFKeys: Set<String> = [
+        kCGImagePropertyTIFFOrientation as String,
+        kCGImagePropertyTIFFXResolution as String,
+        kCGImagePropertyTIFFYResolution as String,
+        kCGImagePropertyTIFFResolutionUnit as String,
+        kCGImagePropertyTIFFTileWidth as String,
+        kCGImagePropertyTIFFTileLength as String
     ]
 
     static func read(_ data: Data) async throws -> ChatImage {
@@ -105,11 +119,27 @@ enum ImageAttachment {
         return (1...8).contains(raw) ? raw : 1
     }
 
-    private static func hasSensitiveMetadata(in properties: [String: Any]) -> Bool {
-        if sensitiveMetadataKeys.contains(where: { properties[$0] != nil }) {
+    static func hasSensitiveMetadata(in properties: [String: Any]) -> Bool {
+        for key in alwaysSensitiveMetadataKeys {
+            if let dict = properties[key] as? [String: Any] {
+                if !dict.isEmpty { return true }
+            } else if properties[key] != nil {
+                return true
+            }
+        }
+        if let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any],
+           exif.keys.contains(where: { !benignExifKeys.contains($0) }) {
             return true
         }
-        return properties.keys.contains { $0.hasPrefix("{Maker") }
+        if let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any],
+           tiff.keys.contains(where: { !benignTIFFKeys.contains($0) }) {
+            return true
+        }
+        return properties.keys.contains { key in
+            guard key.hasPrefix("{Maker") else { return false }
+            if let dict = properties[key] as? [String: Any] { return !dict.isEmpty }
+            return true
+        }
     }
 
     private static func decodeOrientedImage(
