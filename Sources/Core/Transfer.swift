@@ -105,7 +105,7 @@ public enum TimetableTransfer {
         }
         return result
     }
-    private static func parseDate(_ value: String, calendar: Calendar = .current) -> Date? {
+    internal static func parseDate(_ value: String, calendar: Calendar = .current) -> Date? {
         let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
         if let date = try? fractional.parse(value) { return date }
         let standard = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
