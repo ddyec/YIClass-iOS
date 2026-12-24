@@ -10,6 +10,10 @@ public struct WideLessonWindow: Codable, Hashable, Sendable, Identifiable {
     public let end: Date
     public var periods: [AgendaActivityPeriod]? = nil
     public func isVisible(at date: Date) -> Bool { visibleFrom <= date && date < end }
+    public func covers(_ lesson: ScheduledLesson, tableID: UUID, at date: Date) -> Bool {
+        self.tableID == tableID && courseID == lesson.course.id && start == lesson.start && end == lesson.end &&
+            name == lesson.course.name && location == lesson.course.location && isVisible(at: date)
+    }
     public var id: String { "\(tableID)-\(courseID)-\(start.timeIntervalSince1970)" }
 }
 

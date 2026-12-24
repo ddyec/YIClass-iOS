@@ -228,20 +228,33 @@ struct WeekGrid: View {
     @ScaledMetric(relativeTo: .body) private var minimumWidth: CGFloat = 44
     @ScaledMetric(relativeTo: .body) private var sessionGap: CGFloat = 20
     @State private var eveningExpanded: Bool?
-    private var showFullEvening: Bool { eveningExpanded ?? hasEveningCourses }
     private var days: Int { table.showWeekend ? 7 : 5 }
     private var daytimePeriodCount: Int { profile.counts[0] + profile.counts[1] }
-    private var hasEveningCourses: Bool { blocks.contains { $0.last > daytimePeriodCount } }
     private var canCollapseEvening: Bool { profile.counts[2] > 0 }
-    private var visiblePeriods: [PeriodTime] {
-        let count = showFullEvening ? profile.periods.count : max(1, daytimePeriodCount)
-        return Array(profile.periods.prefix(count))
-    }
-    private var blocks: [CourseBlock] { ScheduleEngine.blocks(table: table, week: week) }
 
     var body: some View {
+        let blocks = ScheduleEngine.blocks(table: table, week: week)
+        let blocksByDay = Dictionary(grouping: blocks, by: \.weekday)
+        let hasEveningCourses = blocks.contains { $0.last > daytimePeriodCount }
+        let showFullEvening = eveningExpanded ?? hasEveningCourses
+        let visibleCount = showFullEvening ? profile.periods.count : max(1, daytimePeriodCount)
+        let visiblePeriods = Array(profile.periods.prefix(visibleCount))
+        let allDayGroups: [Int: [[CourseBlock]]] = Dictionary(
+            uniqueKeysWithValues: (1...days).map { day in
+                (day, ScheduleEngine.overlapGroups(blocksByDay[day] ?? []))
+            }
+        )
+        let visibleDayGroups: [Int: [[CourseBlock]]] = showFullEvening
+            ? allDayGroups
+            : Dictionary(
+                uniqueKeysWithValues: (1...days).map { day in
+                    (day, ScheduleEngine.overlapGroups((blocksByDay[day] ?? []).filter { $0.first <= visibleCount }))
+                }
+            )
+        let computedMinimumLaneWidth = minimumLaneWidth(dayGroups: allDayGroups)
+
         GeometryReader { geometry in
-            let columnWidth = max(minimumWidth, minimumLaneWidth, (geometry.size.width - 44) / CGFloat(days))
+            let columnWidth = max(minimumWidth, computedMinimumLaneWidth, (geometry.size.width - 44) / CGFloat(days))
             let daytimeCount = min(visiblePeriods.count, max(1, profile.counts[0] + profile.counts[1]))
             let daytimeGaps = CGFloat(visiblePeriods.prefix(daytimeCount).filter { isSessionStart($0.period) }.count) * sessionGap
             let footerHeight: CGFloat = canCollapseEvening ? 44 : 0
@@ -273,28 +286,37 @@ struct WeekGrid: View {
                                         }
                                     }
                                     ForEach(1...days, id: \.self) { day in
-                                        dayColumn(day, width: columnWidth, rowHeight: rowHeight)
+                                        dayColumn(
+                                            day,
+                                            groups: visibleDayGroups[day] ?? [],
+                                            visiblePeriods: visiblePeriods,
+                                            width: columnWidth,
+                                            rowHeight: rowHeight
+                                        )
                                     }
                                 }.padding(.bottom, 4)
                                     .background { TabBarScrollConnection() }
-                                if canCollapseEvening && showFullEvening { eveningToggle }
+                                if canCollapseEvening && showFullEvening {
+                                    eveningToggle(hasEveningCourses: hasEveningCourses, showFullEvening: showFullEvening)
+                                }
                             }
                         }.scrollBounceBehavior(.always, axes: .vertical)
-
                             .contentMargins(.bottom, showFullEvening ? navigationOverlap + 8 : 8, for: .scrollContent)
                             .accessibilityIdentifier("week-grid-scroll")
                     }.frame(width: 44 + columnWidth * CGFloat(days), height: gridHeight)
                 }
                 .scrollIndicators(.automatic)
                 .frame(height: gridHeight)
-                if canCollapseEvening && !showFullEvening { eveningToggle }
+                if canCollapseEvening && !showFullEvening {
+                    eveningToggle(hasEveningCourses: hasEveningCourses, showFullEvening: showFullEvening)
+                }
             }
             .frame(height: geometry.size.height, alignment: .top)
         }
         .onChange(of: week) { _, _ in eveningExpanded = nil }
         .onChange(of: table.id) { _, _ in eveningExpanded = nil }
     }
-    private var eveningToggle: some View {
+    private func eveningToggle(hasEveningCourses: Bool, showFullEvening: Bool) -> some View {
         Button { eveningExpanded = !showFullEvening } label: {
             let status = hasEveningCourses ? "有课" : "无课"
             Label(showFullEvening ? "收起晚间 · \(status)" : "晚间\(status) · 展开", systemImage: showFullEvening ? "chevron.up" : "moon")
@@ -303,10 +325,8 @@ struct WeekGrid: View {
         .buttonStyle(.plain).foregroundStyle(.tint)
         .accessibilityIdentifier("evening-toggle")
     }
-    private var minimumLaneWidth: CGFloat {
-        let lanes = (1...days).flatMap { day in
-            ScheduleEngine.overlapGroups(blocks.filter { $0.weekday == day }).map(\.count)
-        }.max() ?? 1
+    private func minimumLaneWidth(dayGroups: [Int: [[CourseBlock]]]) -> CGFloat {
+        let lanes = dayGroups.values.flatMap { $0.map(\.count) }.max() ?? 1
         return lanes > 1 ? CGFloat(lanes) * (minimumWidth + 5) : minimumWidth
     }
     private func isSessionStart(_ period: Int) -> Bool {
@@ -326,9 +346,7 @@ struct WeekGrid: View {
                 .foregroundStyle(today ? Color.white : Color.primary)
         }.padding(.vertical, 6).accessibilityElement(children: .combine)
     }
-    private func dayColumn(_ day: Int, width: CGFloat, rowHeight: CGFloat) -> some View {
-        let dayBlocks = blocks.filter { $0.weekday == day && $0.first <= visiblePeriods.count }
-        let groups = ScheduleEngine.overlapGroups(dayBlocks)
+    private func dayColumn(_ day: Int, groups: [[CourseBlock]], visiblePeriods: [PeriodTime], width: CGFloat, rowHeight: CGFloat) -> some View {
         let date = ScheduleEngine.date(week: week, weekday: day, table: table)
         return ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
@@ -342,11 +360,13 @@ struct WeekGrid: View {
                 let group = groups[index]
                 ForEach(Array(group.enumerated()), id: \.element.id) { lane, block in
                     let laneWidth = width / CGFloat(group.count)
+                    let tileWidth = max(1, laneWidth - 5)
+                    let tileHeight = max(0, yPosition(min(block.last, visiblePeriods.count), rowHeight: rowHeight) - yPosition(block.first, rowHeight: rowHeight) + rowHeight - 8)
                     Button { onSelect(block) } label: {
-                        CourseTile(block: block, conflict: group.count > 1)
+                        CourseTile(block: block, conflict: group.count > 1, width: tileWidth, height: tileHeight)
                     }
                     .buttonStyle(.plain)
-                    .frame(width: max(1, laneWidth - 5), height: yPosition(min(block.last, visiblePeriods.count), rowHeight: rowHeight) - yPosition(block.first, rowHeight: rowHeight) + rowHeight - 8)
+                    .frame(width: tileWidth, height: tileHeight)
                     .offset(x: CGFloat(lane) * laneWidth + 2, y: yPosition(block.first, rowHeight: rowHeight) + 4)
                     .accessibilityLabel("\(block.course.name)，\(weekdayNames[day - 1])，第 \(block.first) 到 \(block.last) 节，\(block.course.location)\(group.count > 1 ? "，有时间冲突" : "")")
                 }
@@ -357,45 +377,90 @@ struct WeekGrid: View {
     }
 }
 
+@MainActor private enum CourseTileMetrics {
+    private struct FontKey: Hashable {
+        let sizeHalfPoints: Int
+        let weightRawValue: CGFloat
+    }
+    private struct HeightKey: Hashable {
+        let text: String
+        let widthHalfPoints: Int
+        let sizeHalfPoints: Int
+        let weightRawValue: CGFloat
+    }
+
+    private static var fonts: [FontKey: UIFont] = [:]
+    private static var heights: [HeightKey: CGFloat] = [:]
+    private static let maxHeightEntries = 512
+
+    static func font(size: CGFloat, weight: UIFont.Weight) -> UIFont {
+        let key = FontKey(sizeHalfPoints: Int((size * 2).rounded()), weightRawValue: weight.rawValue)
+        if let cached = fonts[key] { return cached }
+        let created = UIFont.systemFont(ofSize: size, weight: weight)
+        fonts[key] = created
+        return created
+    }
+
+    static func textHeight(for text: String, width: CGFloat, size: CGFloat, weight: UIFont.Weight) -> CGFloat {
+        let clampedWidth = max(1, width)
+        let key = HeightKey(
+            text: text,
+            widthHalfPoints: Int((clampedWidth * 2).rounded()),
+            sizeHalfPoints: Int((size * 2).rounded()),
+            weightRawValue: weight.rawValue
+        )
+        if let cached = heights[key] { return cached }
+        let measured = ceil((text as NSString).boundingRect(
+            with: CGSize(width: clampedWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font(size: size, weight: weight)],
+            context: nil
+        ).height)
+        if heights.count >= maxHeightEntries {
+            heights.removeAll(keepingCapacity: true)
+        }
+        heights[key] = measured
+        return measured
+    }
+}
+
 private struct CourseTile: View {
     let block: CourseBlock
     let conflict: Bool
+    let width: CGFloat
+    let height: CGFloat
     @Environment(\.colorScheme) private var scheme
     @ScaledMetric(relativeTo: .caption) private var titleSize: CGFloat = 11
     @ScaledMetric(relativeTo: .caption2) private var locationSize: CGFloat = 10
-    private func textHeight(_ text: String, size: CGFloat, width: CGFloat, weight: UIFont.Weight = .regular) -> CGFloat {
-        ceil((text as NSString).boundingRect(
-            with: CGSize(width: max(1, width), height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: UIFont.systemFont(ofSize: size, weight: weight)], context: nil).height)
-    }
     var body: some View {
-        GeometryReader { geometry in
-            let contentHeight = max(0, geometry.size.height - 8 - (conflict ? 18 : 0))
-            let titleLineHeight = UIFont.systemFont(ofSize: titleSize, weight: .semibold).lineHeight
-            let measuredTitle = textHeight(block.course.name, size: titleSize, width: geometry.size.width - 8, weight: .semibold)
-            let neededTitleLines = max(1, Int(ceil(measuredTitle / titleLineHeight)))
-            let locationLineHeight = UIFont.systemFont(ofSize: locationSize).lineHeight
-            let reservedLocationHeight = block.course.location.isEmpty ? 0 : min(2 * locationLineHeight, textHeight(block.course.location, size: locationSize, width: geometry.size.width - 8)) + 4
-            // Very long names use an excerpt; keep room for the classroom.
-            let titleLimit = neededTitleLines > 4 ? 3 : neededTitleLines
-            let titleLines = min(titleLimit, max(1, Int(max(0, contentHeight - reservedLocationHeight) / titleLineHeight)))
-            let titleHeight = min(contentHeight, CGFloat(titleLines) * titleLineHeight)
-            let locationBudget = max(0, contentHeight - titleHeight - 4)
-            let locationLines = Int(locationBudget / UIFont.systemFont(ofSize: locationSize).lineHeight)
-            VStack(alignment: .leading, spacing: 4) {
-                if conflict { Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange) }
-                Text(block.course.name).font(.system(size: titleSize, weight: .semibold))
-                    .foregroundStyle(Color.primary).lineLimit(titleLines)
-                    .fixedSize(horizontal: false, vertical: true).layoutPriority(2)
-                if !block.course.location.isEmpty && locationLines > 0 {
-                    Text(block.course.location).font(.system(size: locationSize)).foregroundStyle(Color.secondary)
-                        .lineLimit(locationLines).fixedSize(horizontal: false, vertical: true)
-                }
+        let textWidth = max(1, width - 8)
+        let contentHeight = max(0, height - 8 - (conflict ? 18 : 0))
+        let titleLineHeight = CourseTileMetrics.font(size: titleSize, weight: .semibold).lineHeight
+        let measuredTitle = CourseTileMetrics.textHeight(for: block.course.name, width: textWidth, size: titleSize, weight: .semibold)
+        let neededTitleLines = max(1, Int(ceil(measuredTitle / titleLineHeight)))
+        let locationLineHeight = CourseTileMetrics.font(size: locationSize, weight: .regular).lineHeight
+        let reservedLocationHeight = block.course.location.isEmpty ? 0 : min(
+            2 * locationLineHeight,
+            CourseTileMetrics.textHeight(for: block.course.location, width: textWidth, size: locationSize, weight: .regular)
+        ) + 4
+        // Very long names use an excerpt; keep room for the classroom.
+        let titleLimit = neededTitleLines > 4 ? 3 : neededTitleLines
+        let titleLines = min(titleLimit, max(1, Int(max(0, contentHeight - reservedLocationHeight) / titleLineHeight)))
+        let titleHeight = min(contentHeight, CGFloat(titleLines) * titleLineHeight)
+        let locationBudget = max(0, contentHeight - titleHeight - 4)
+        let locationLines = Int(locationBudget / locationLineHeight)
+        VStack(alignment: .leading, spacing: 4) {
+            if conflict { Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.orange) }
+            Text(block.course.name).font(.system(size: titleSize, weight: .semibold))
+                .foregroundStyle(Color.primary).lineLimit(titleLines)
+                .fixedSize(horizontal: false, vertical: true).layoutPriority(2)
+            if !block.course.location.isEmpty && locationLines > 0 {
+                Text(block.course.location).font(.system(size: locationSize)).foregroundStyle(Color.secondary)
+                    .lineLimit(locationLines).fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 4).padding(.vertical, 4)
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
         }
+        .padding(.horizontal, 4).padding(.vertical, 4)
+        .frame(width: width, height: height, alignment: .topLeading)
         .background(Color(argb: block.course.color).opacity(scheme == .dark ? 0.3 : 0.16), in: RoundedRectangle(cornerRadius: 9))
         .overlay(alignment: .top) { Capsule().fill(Color(argb: block.course.color)).frame(height: 3).padding(.horizontal, 6) }
         .clipShape(RoundedRectangle(cornerRadius: 9))

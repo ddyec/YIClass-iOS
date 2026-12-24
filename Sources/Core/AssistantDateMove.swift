@@ -10,10 +10,7 @@ public struct AssistantDateMove: Codable, Sendable {
 
 public enum AssistantDateEdits {
     public static func date(_ text: String, calendar: Calendar = .current) throws -> Date {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar; formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone; formatter.dateFormat = "yyyy-MM-dd"; formatter.isLenient = false
-        guard let result = formatter.date(from: text), formatter.string(from: result) == text else {
+        guard let result = DateFormatting.parseYearMonthDay(text, calendar: calendar) else {
             throw AppFailure("调课日期必须为有效的 yyyy-MM-dd。")
         }
         return result
@@ -84,19 +81,27 @@ public enum AssistantDateEdits {
 
     public static func summary(before: Timetable, after: Timetable, moves: [AssistantDateMove], calendar: Calendar = .current) -> String {
         if !moves.isEmpty {
+            let semesterMonday = ScheduleEngine.monday(of: before.startDate, calendar: calendar)
             return moves.map { move in
-                let names = before.courses.filter { course in
-                    guard let source = try? date(move.from, calendar: calendar) else { return false }
-                    let week = ScheduleEngine.week(on: source, table: before, calendar: calendar)
+                let names: [String]
+                if let source = try? date(move.from, calendar: calendar) {
+                    let week = ScheduleEngine.week(on: source, semesterMonday: semesterMonday, calendar: calendar)
                     let day = (calendar.component(.weekday, from: source) + 5) % 7 + 1
-                    return (move.courseIDs == nil || move.courseIDs!.contains(course.id)) && course.schedules.contains { $0.weekday == day && $0.weekPattern.contains(week) }
-                }.map(\.name)
+                    let allowedIDs = move.courseIDs.map(Set.init)
+                    names = before.courses.filter { course in
+                        (allowedIDs == nil || allowedIDs!.contains(course.id)) && course.schedules.contains { $0.weekday == day && $0.weekPattern.contains(week) }
+                    }.map(\.name)
+                } else {
+                    names = []
+                }
                 return "\(move.from) → \(move.to)：\(names.joined(separator: "、"))（\(names.count) 门）。" + (move.targetOriginal == "unschedule" ? "目标日原课程保留为未排时间。" : "")
             }.joined(separator: "\n")
         }
-        let added = after.courses.filter { item in !before.courses.contains { $0.id == item.id } }
-        let changed = after.courses.filter { item in before.courses.contains { $0.id == item.id && $0 != item } }
-        let removed = before.courses.filter { item in !after.courses.contains { $0.id == item.id } }
+        let beforeByID = Dictionary(uniqueKeysWithValues: before.courses.map { ($0.id, $0) })
+        let afterIDs = Set(after.courses.map(\.id))
+        let added = after.courses.filter { beforeByID[$0.id] == nil }
+        let changed = after.courses.filter { item in beforeByID[item.id].map { $0 != item } ?? false }
+        let removed = before.courses.filter { !afterIDs.contains($0.id) }
         let parts = [("新增", added), ("调整", changed), ("删除", removed)].filter { !$0.1.isEmpty }
         if parts.isEmpty { return "课表没有变化。" }
         return parts.map { "\($0.0)：\($0.1.map(\.name).joined(separator: "、"))。" }.joined(separator: "\n")

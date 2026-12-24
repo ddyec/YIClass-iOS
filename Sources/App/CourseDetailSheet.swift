@@ -119,29 +119,24 @@ struct CourseDetailSheet: View {
                 if !courseConflicts.isEmpty {
                     conflictCard
                 }
+                Button {
+                    editing = true
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                }
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
+                .padding(.top, 4)
             }
             .padding(.horizontal, 18)
             .padding(.top, 22)
-            .padding(.bottom, 16)
+            .padding(.bottom, 24)
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
-        .safeAreaInset(edge: .bottom) {
-            Button {
-                editing = true
-            } label: {
-                Label("编辑", systemImage: "pencil")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-            }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .padding(.horizontal, 18)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
-            .background(.ultraThinMaterial)
-        }
-        .presentationDetents([.medium, .large])
+        .scrollContentBackground(.hidden)
+        .presentationDetents([.fraction(0.75), .large])
         .presentationDragIndicator(.visible)
         .sheet(isPresented: $editing) {
             CourseEditor(tableID: tableID, course: course)
@@ -193,7 +188,7 @@ struct CourseDetailSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(accentColor.opacity(colorScheme == .dark ? 0.24 : 0.14))
+                .fill(accentColor.opacity(colorScheme == .dark ? 0.24 : 0.15))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -202,7 +197,7 @@ struct CourseDetailSheet: View {
     }
 
     private var detailCard: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 16) {
             detailRow(
                 icon: "calendar",
                 label: "上课周次",
@@ -225,11 +220,15 @@ struct CourseDetailSheet: View {
                 value: reminderText
             )
         }
-        .padding(20)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Color(.secondarySystemGroupedBackground).opacity(colorScheme == .dark ? 0.65 : 0.72))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.1 : 0.06), lineWidth: 0.75)
         )
     }
 

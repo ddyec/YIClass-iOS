@@ -93,12 +93,15 @@ public struct TimeProfile: Codable, Equatable, Sendable {
     }
 }
 
-public struct CourseSchedule: Codable, Equatable, Sendable {
+public struct CourseSchedule: Codable, Equatable, Hashable, Sendable {
     public var weekday: Int
     public var periods: [Int]
     public var weekPattern: [Int]
     public init(weekday: Int, periods: [Int], weekPattern: [Int]) {
         self.weekday = weekday; self.periods = periods; self.weekPattern = weekPattern
+    }
+    public func canonicalized() -> CourseSchedule {
+        CourseSchedule(weekday: weekday, periods: periods.sorted(), weekPattern: weekPattern.sorted())
     }
     private enum CodingKeys: String, CodingKey { case weekday, day, periods, weekPattern }
     public init(from decoder: any Decoder) throws {
@@ -116,6 +119,13 @@ public struct CourseSchedule: Codable, Equatable, Sendable {
 }
 
 public struct Course: Codable, Equatable, Identifiable, Sendable {
+    public static let maxNameLength = 120
+    public static let maxNameUTF8Bytes = 480
+    public static let maxLocationLength = 200
+    public static let maxLocationUTF8Bytes = 800
+    public static let maxTeacherLength = 200
+    public static let maxTeacherUTF8Bytes = 800
+
     public var id: UUID
     public var name: String
     public var location: String
@@ -133,9 +143,25 @@ public struct Course: Codable, Equatable, Identifiable, Sendable {
         let hash = name.utf8.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }
         return palette[Int(hash % UInt64(palette.count))]
     }
-    public func validate(profile: TimeProfile, totalWeeks: Int) throws {
-        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, name.count <= 120,
-              (!schedules.isEmpty || unscheduledWeeks != nil), schedules.count <= 100 else { throw AppFailure("课程名称或排课信息无效。") }
+    public func validateMetadataBounds() throws {
+        guard name.count <= Self.maxNameLength, name.utf8.count <= Self.maxNameUTF8Bytes else {
+            throw AppFailure("课程名称过长，请控制在 \(Self.maxNameLength) 字以内。")
+        }
+        guard location.count <= Self.maxLocationLength, location.utf8.count <= Self.maxLocationUTF8Bytes else {
+            throw AppFailure("上课地点过长，请控制在 \(Self.maxLocationLength) 字以内。")
+        }
+        guard teacher.count <= Self.maxTeacherLength, teacher.utf8.count <= Self.maxTeacherUTF8Bytes else {
+            throw AppFailure("任课教师过长，请控制在 \(Self.maxTeacherLength) 字以内。")
+        }
+    }
+    public func validate(profile: TimeProfile, totalWeeks: Int, enforceMetadataBounds: Bool = true) throws {
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              (!schedules.isEmpty || unscheduledWeeks != nil), schedules.count <= 100 else {
+            throw AppFailure("课程名称或排课信息无效。")
+        }
+        if enforceMetadataBounds {
+            try validateMetadataBounds()
+        }
         if let weeks = unscheduledWeeks {
             guard !weeks.isEmpty, Set(weeks).count == weeks.count,
                   weeks.allSatisfy({ (1...totalWeeks).contains($0) }) else { throw AppFailure("未排课课程的周次无效。") }
@@ -153,6 +179,11 @@ public struct Course: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct Timetable: Codable, Equatable, Identifiable, Sendable {
+    public static let maxNameLength = 120
+    public static let maxNameUTF8Bytes = 480
+    public static let maxHolidays = 420
+    public static let maxTotalSchedules = 5_000
+
     public var id: UUID
     public var name: String
     public var startDate: Date
@@ -165,12 +196,30 @@ public struct Timetable: Codable, Equatable, Identifiable, Sendable {
         self.id = id; self.name = name; self.startDate = startDate; self.totalWeeks = totalWeeks
         self.showWeekend = showWeekend; self.holidays = holidays; self.courses = courses
     }
-    public func validate(profile: TimeProfile) throws {
+    public static func validateNameBounds(_ name: String) throws {
+        guard name.count <= maxNameLength, name.utf8.count <= maxNameUTF8Bytes else {
+            throw AppFailure("课表名称过长，请控制在 \(maxNameLength) 字以内。")
+        }
+    }
+    public func validate(profile: TimeProfile, enforceMetadataBounds: Bool = true, enforceScheduleLimit: Bool = true) throws {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               (1...60).contains(totalWeeks), courses.count <= 500,
               Set(courses.map(\.id)).count == courses.count else { throw AppFailure("课表名称、周数或课程数量无效。") }
+        guard holidays.count <= Self.maxHolidays else {
+            throw AppFailure("停课日期过多，最多支持 \(Self.maxHolidays) 天。")
+        }
+        if enforceMetadataBounds {
+            try Self.validateNameBounds(name)
+        }
         try profile.validate()
-        for course in courses { try course.validate(profile: profile, totalWeeks: totalWeeks) }
+        var totalSchedules = 0
+        for course in courses {
+            try course.validate(profile: profile, totalWeeks: totalWeeks, enforceMetadataBounds: enforceMetadataBounds)
+            totalSchedules += course.schedules.count
+            if enforceScheduleLimit && totalSchedules > Self.maxTotalSchedules {
+                throw AppFailure("课表排课条目过多，最多支持 \(Self.maxTotalSchedules) 条排课。")
+            }
+        }
     }
     public func emptyCopy(name: String) -> Timetable {
         Timetable(name: name, startDate: startDate, totalWeeks: totalWeeks,
@@ -223,25 +272,34 @@ public struct AppData: Codable, Equatable, Sendable {
                 }
             }
         }
-        next.timeProfile = profile; try next.validate(); return next
+        next.timeProfile = profile
+        try next.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
+        return next
     }
-    public func validate() throws {
+    public func validate(enforceMetadataBounds: Bool = true, enforceScheduleLimit: Bool = true) throws {
         guard schemaVersion == 1 else { throw AppFailure("数据版本不受支持，请更新应用。") }
         guard !timetables.isEmpty, timetables.contains(where: { $0.id == selectedID }),
               Set(timetables.map(\.id)).count == timetables.count else { throw AppFailure("课表索引无效。") }
         try timeProfile.validate()
         guard Set(todos.map(\.id)).count == todos.count else { throw AppFailure("待办标识重复。") }
         for todo in todos { try todo.validate() }
-        for table in timetables { try table.validate(profile: timeProfile) }
+        for table in timetables {
+            try table.validate(profile: timeProfile, enforceMetadataBounds: enforceMetadataBounds, enforceScheduleLimit: enforceScheduleLimit)
+        }
     }
 }
 
 public enum JSONCoding {
     private static let utf8BOM = Data([0xEF, 0xBB, 0xBF])
 
-    public static func encoder() -> JSONEncoder {
+    public static func encoder(prettyPrinted: Bool = true) -> JSONEncoder {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; return encoder
+        encoder.outputFormatting = prettyPrinted ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        return encoder
+    }
+    public static func compactEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        return encoder
     }
     public static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()

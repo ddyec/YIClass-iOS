@@ -21,12 +21,16 @@ case "${1:-}" in
     codesign --force --sign - --entitlements "$WIDGET_BUNDLE/AppGroup.entitlements" --generate-entitlement-der "$WIDGET_BUNDLE"
     codesign --force --sign - --entitlements "$APP_BUNDLE/AppGroup.entitlements" --generate-entitlement-der "$APP_BUNDLE"
     codesign --verify --deep --strict "$APP_BUNDLE"
+    PACKAGE_SUFFIX="${YICLASS_PACKAGE_SUFFIX:-PASHF}"
+    APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Info.plist")
+    VERSION_LABEL="${APP_VERSION}${PACKAGE_SUFFIX:+-$PACKAGE_SUFFIX}"
+    IPA_NAME="YIClass-${VERSION_LABEL}.ipa"
     (
       cd build/device-package
-      ditto -c -k --keepParent Payload ../../dist/YIClass-iOS26-resign.ipa
+      ditto -c -k --keepParent Payload "../../dist/${IPA_NAME}"
     )
-    python3 scripts/verify_build.py device dist/YIClass-iOS26-resign.ipa dist/device-manifest.json
-    (cd dist && shasum -a 256 YIClass-iOS26-resign.ipa device-manifest.json > device-SHA256SUMS.txt)
+    YICLASS_PACKAGE_SUFFIX="$PACKAGE_SUFFIX" python3 scripts/verify_build.py device "dist/${IPA_NAME}" dist/device-manifest.json
+    (cd dist && shasum -a 256 "${IPA_NAME}" device-manifest.json > device-SHA256SUMS.txt)
     ;;
   simulator)
     xcodebuild -project YIClass.xcodeproj -scheme YIClass \

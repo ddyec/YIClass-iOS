@@ -16,31 +16,74 @@ public enum ScheduleEngine {
         return calendar.date(byAdding: .day, value: -offset, to: day)!
     }
     public static func week(on date: Date, table: Timetable, calendar: Calendar = .current) -> Int {
-        let days = calendar.dateComponents([.day], from: monday(of: table.startDate, calendar: calendar),
-                                          to: calendar.startOfDay(for: date)).day ?? 0
+        week(on: date, semesterMonday: monday(of: table.startDate, calendar: calendar), calendar: calendar)
+    }
+    internal static func week(on date: Date, semesterMonday: Date, calendar: Calendar = .current) -> Int {
+        let days = calendar.dateComponents([.day], from: semesterMonday, to: calendar.startOfDay(for: date)).day ?? 0
         return Int(floor(Double(days) / 7)) + 1
     }
     public static func date(week: Int, weekday: Int, table: Timetable, calendar: Calendar = .current) -> Date {
         calendar.date(byAdding: .day, value: (week - 1) * 7 + weekday - 1,
                       to: monday(of: table.startDate, calendar: calendar))!
     }
+    internal static func holidayDays(for table: Timetable, calendar: Calendar = .current) -> Set<Date> {
+        guard !table.holidays.isEmpty else { return [] }
+        var days = Set<Date>()
+        days.reserveCapacity(table.holidays.count)
+        for holiday in table.holidays {
+            days.insert(calendar.startOfDay(for: holiday))
+        }
+        return days
+    }
     public static func blocks(table: Timetable, week: Int, calendar: Calendar = .current) -> [CourseBlock] {
+        guard !table.courses.isEmpty else { return [] }
+        let semesterMonday = monday(of: table.startDate, calendar: calendar)
+        let holidayDays = holidayDays(for: table, calendar: calendar)
+        return blocks(table: table, week: week, semesterMonday: semesterMonday, holidayDays: holidayDays, calendar: calendar)
+    }
+    internal static func blocks(table: Timetable, week: Int, semesterMonday: Date, holidayDays: Set<Date>, calendar: Calendar = .current) -> [CourseBlock] {
+        guard !table.courses.isEmpty else { return [] }
+        var isHoliday = [Bool](repeating: false, count: 8)
+        var nonHolidayCount = 7
+        if !holidayDays.isEmpty {
+            let weekOffset = (week - 1) * 7
+            for day in 1...7 {
+                if let d = calendar.date(byAdding: .day, value: weekOffset + day - 1, to: semesterMonday),
+                   holidayDays.contains(calendar.startOfDay(for: d)) {
+                    isHoliday[day] = true
+                    nonHolidayCount -= 1
+                }
+            }
+            guard nonHolidayCount > 0 else { return [] }
+        }
         var blocks: [CourseBlock] = []
         for course in table.courses {
-            for day in 1...7 {
-                let date = date(week: week, weekday: day, table: table, calendar: calendar)
-                if table.holidays.contains(where: { calendar.isDate($0, inSameDayAs: date) }) { continue }
-                let periods = Set(course.schedules.filter { $0.weekday == day && $0.weekPattern.contains(week) }
-                    .flatMap(\.periods)).sorted()
-                var runs: [[Int]] = []
-                for period in periods {
-                    if let last = runs.last?.last, last + 1 == period { runs[runs.count - 1].append(period) }
-                    else { runs.append([period]) }
+            var periodsByDay = Array(repeating: [Int](), count: 8)
+            var activeDays = 0
+            for schedule in course.schedules {
+                let day = schedule.weekday
+                guard (1...7).contains(day), !isHoliday[day], schedule.weekPattern.contains(week) else { continue }
+                if periodsByDay[day].isEmpty { activeDays += 1 }
+                periodsByDay[day].append(contentsOf: schedule.periods)
+            }
+            guard activeDays > 0 else { continue }
+            for day in 1...7 where !periodsByDay[day].isEmpty {
+                let sortedPeriods = periodsByDay[day].sorted()
+                var runStart = sortedPeriods[0]
+                var runEnd = sortedPeriods[0]
+                for period in sortedPeriods.dropFirst() {
+                    if period == runEnd { continue }
+                    if period == runEnd + 1 {
+                        runEnd = period
+                    } else {
+                        blocks.append(CourseBlock(course: course, weekday: day, first: runStart, last: runEnd,
+                            key: "\(course.id)-\(day)-\(runStart)"))
+                        runStart = period
+                        runEnd = period
+                    }
                 }
-                for run in runs {
-                    blocks.append(CourseBlock(course: course, weekday: day, first: run[0], last: run.last!,
-                        key: "\(course.id)-\(day)-\(run[0])"))
-                }
+                blocks.append(CourseBlock(course: course, weekday: day, first: runStart, last: runEnd,
+                    key: "\(course.id)-\(day)-\(runStart)"))
             }
         }
         return blocks.sorted { ($0.weekday, $0.first, $0.course.name) < ($1.weekday, $1.first, $1.course.name) }
@@ -56,34 +99,77 @@ public enum ScheduleEngine {
         return groups
     }
     public static func conflicts(courses: [Course]) -> [CourseConflict] {
-        var result: [CourseConflict] = []
-        for left in courses.indices {
-            for right in courses.indices where right > left {
-                // Group by (weekday, sorted overlapping periods) and union overlapping weeks so split week segments merge cleanly.
-                var grouped: [ConflictPeriodKey: Set<Int>] = [:]
-                for a in courses[left].schedules {
-                    let aPeriods = Set(a.periods)
-                    let aWeeks = Set(a.weekPattern)
-                    for b in courses[right].schedules where a.weekday == b.weekday {
-                        let overlapPeriods = aPeriods.intersection(b.periods).sorted()
-                        guard !overlapPeriods.isEmpty else { continue }
-                        let overlapWeeks = aWeeks.intersection(b.weekPattern)
-                        guard !overlapWeeks.isEmpty else { continue }
-                        grouped[ConflictPeriodKey(weekday: a.weekday, periods: overlapPeriods), default: []].formUnion(overlapWeeks)
+        let count = courses.count
+        guard count > 1 else { return [] }
+
+        // Index (weekday, period, week) slots so non-colliding course pairs are never compared pairwise.
+        struct ConflictSlotKey: Hashable {
+            let weekday: Int
+            let period: Int
+            let week: Int
+        }
+        struct PairKey: Hashable {
+            let left: Int
+            let right: Int
+        }
+
+        var slotOwners: [ConflictSlotKey: [Int]] = [:]
+        var collidingPairs = Set<PairKey>()
+
+        for courseIndex in 0..<count {
+            let schedules = courses[courseIndex].schedules
+            guard !schedules.isEmpty else { continue }
+            var seenForCourse = Set<ConflictSlotKey>()
+            for schedule in schedules {
+                for period in schedule.periods {
+                    for week in schedule.weekPattern {
+                        let key = ConflictSlotKey(weekday: schedule.weekday, period: period, week: week)
+                        guard seenForCourse.insert(key).inserted else { continue }
+                        if let existing = slotOwners[key] {
+                            for other in existing {
+                                collidingPairs.insert(PairKey(left: other, right: courseIndex))
+                            }
+                            slotOwners[key]?.append(courseIndex)
+                        } else {
+                            slotOwners[key] = [courseIndex]
+                        }
                     }
                 }
-                guard !grouped.isEmpty else { continue }
-                let slots = grouped
-                    .map { CourseConflictSlot(weekday: $0.key.weekday, periods: $0.key.periods, weeks: $0.value.sorted()) }
-                    .sorted { ($0.weekday, $0.periods.first ?? 0, $0.weeks.first ?? 0) < ($1.weekday, $1.periods.first ?? 0, $1.weeks.first ?? 0) }
-                result.append(CourseConflict(
-                    firstCourseID: courses[left].id,
-                    firstCourseName: courses[left].name,
-                    secondCourseID: courses[right].id,
-                    secondCourseName: courses[right].name,
-                    slots: slots
-                ))
             }
+        }
+
+        guard !collidingPairs.isEmpty else { return [] }
+        let orderedPairs = collidingPairs.sorted { ($0.left, $0.right) < ($1.left, $1.right) }
+
+        var result: [CourseConflict] = []
+        result.reserveCapacity(orderedPairs.count)
+        for pair in orderedPairs {
+            let left = pair.left
+            let right = pair.right
+            // Group by (weekday, sorted overlapping periods) and union overlapping weeks so split week segments merge cleanly.
+            var grouped: [ConflictPeriodKey: Set<Int>] = [:]
+            for a in courses[left].schedules {
+                let aPeriods = Set(a.periods)
+                let aWeeks = Set(a.weekPattern)
+                for b in courses[right].schedules where a.weekday == b.weekday {
+                    let overlapPeriods = aPeriods.intersection(b.periods).sorted()
+                    guard !overlapPeriods.isEmpty else { continue }
+                    let overlapWeeks = aWeeks.intersection(b.weekPattern)
+                    guard !overlapWeeks.isEmpty else { continue }
+                    grouped[ConflictPeriodKey(weekday: a.weekday, periods: overlapPeriods), default: []].formUnion(overlapWeeks)
+                }
+            }
+            guard !grouped.isEmpty else { continue }
+            let slots = grouped
+                .map { CourseConflictSlot(weekday: $0.key.weekday, periods: $0.key.periods, weeks: $0.value.sorted()) }
+                .sorted { ($0.weekday, $0.periods.first ?? 0, $0.weeks.first ?? 0) < ($1.weekday, $1.periods.first ?? 0, $1.weeks.first ?? 0) }
+            result.append(CourseConflict(
+                firstCourseID: courses[left].id,
+                firstCourseName: courses[left].name,
+                secondCourseID: courses[right].id,
+                secondCourseName: courses[right].name,
+                slots: slots
+            ))
         }
         return result
     }

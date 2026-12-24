@@ -35,17 +35,45 @@ public struct AssistantPlan: Codable, Sendable, Identifiable {
             result = try AssistantDateEdits.applying(moves, to: table)
         } else {
             let deleted = Set(deletedCourseIDs ?? [])
-            let oldIDs = Set(table.courses.map(\.id)), newIDs = Set(courses.compactMap(\.id))
+            let oldByID = Dictionary(uniqueKeysWithValues: table.courses.map { ($0.id, $0) })
+            let oldIDs = Set(oldByID.keys), newIDs = Set(courses.compactMap(\.id))
             guard deleted.isSubset(of: oldIDs), deleted.isDisjoint(with: newIDs) else { throw AppFailure("删除课程标识无效或与保留课程矛盾。") }
             let missing = table.courses.filter { !newIDs.contains($0.id) && !deleted.contains($0.id) }
             guard missing.isEmpty else { throw AppFailure("方案遗漏现有课程：" + missing.map(\.name).joined(separator: "、") + "。请保留原 UUID 和所有未改课程；明确删除需列入 deletedCourseIDs。") }
-            result = table; result.courses = courses.map { $0.materialize() }
+            let materialized = courses.map { $0.materialize() }
+            for course in materialized {
+                if oldByID[course.id] != course {
+                    try course.validateMetadataBounds()
+                }
+            }
+            result = table; result.courses = materialized
         }
-        try result.validate(profile: profile)
+        try result.validate(profile: profile, enforceMetadataBounds: false)
         return result
     }
     public func appliedSummary(from table: Timetable, profile: TimeProfile) throws -> String {
         AssistantDateEdits.summary(before: table, after: try proposedTable(from: table, profile: profile), moves: dateMoves ?? [])
+    }
+}
+
+public struct AssistantPlanPreview: Sendable, Identifiable {
+    public let plan: AssistantPlan
+    public let proposedTable: Timetable
+    public let uniqueCourseCount: Int
+    public let conflicts: [CourseConflict]
+    public var conflictCount: Int { conflicts.count }
+    public var id: String { plan.id }
+
+    public init(plan: AssistantPlan, proposedTable: Timetable) {
+        self.plan = plan
+        self.proposedTable = proposedTable
+        self.uniqueCourseCount = Set(proposedTable.courses.map(\.name)).count
+        self.conflicts = ScheduleEngine.conflicts(courses: proposedTable.courses)
+    }
+
+    public init(plan: AssistantPlan, table: Timetable, profile: TimeProfile) throws {
+        let proposed = try plan.proposedTable(from: table, profile: profile)
+        self.init(plan: plan, proposedTable: proposed)
     }
 }
 
@@ -57,11 +85,13 @@ public struct AssistantReply: Codable, Sendable {
     public var todos: [AssistantTodo]
     public var todoChanges: [AssistantTodoChange]
     public var agendaChanges: [AssistantAgendaChange]
+    public var planPreviews: [AssistantPlanPreview]
     public var hasTaskChanges: Bool { !todos.isEmpty || !todoChanges.isEmpty || !agendaChanges.isEmpty }
     public init(message: String, applyDirectly: Bool? = nil, questions: [Clarification] = [], plans: [AssistantPlan] = [],
-                todos: [AssistantTodo] = [], todoChanges: [AssistantTodoChange] = [], agendaChanges: [AssistantAgendaChange] = []) {
+                todos: [AssistantTodo] = [], todoChanges: [AssistantTodoChange] = [], agendaChanges: [AssistantAgendaChange] = [],
+                planPreviews: [AssistantPlanPreview] = []) {
         self.message = message; self.applyDirectly = applyDirectly; self.questions = questions; self.plans = plans
-        self.todos = todos; self.todoChanges = todoChanges; self.agendaChanges = agendaChanges
+        self.todos = todos; self.todoChanges = todoChanges; self.agendaChanges = agendaChanges; self.planPreviews = planPreviews
     }
     private enum CodingKeys: String, CodingKey { case message, applyDirectly, questions, plans, todos, todoChanges, agendaChanges }
     public init(from decoder: any Decoder) throws {
@@ -73,6 +103,7 @@ public struct AssistantReply: Codable, Sendable {
         todos = try container.decodeIfPresent([AssistantTodo].self, forKey: .todos) ?? []
         todoChanges = try container.decodeIfPresent([AssistantTodoChange].self, forKey: .todoChanges) ?? []
         agendaChanges = try container.decodeIfPresent([AssistantAgendaChange].self, forKey: .agendaChanges) ?? []
+        planPreviews = []
     }
     public static func parse(_ text: String, table: Timetable, profile: TimeProfile) throws -> AssistantReply {
         var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -128,10 +159,13 @@ public struct AssistantReply: Codable, Sendable {
             guard !question.title.isEmpty, (2...4).contains(question.options.count),
                   Set(question.options).count == question.options.count else { throw AppFailure("助手选项格式不正确。") }
         }
+        var previews: [AssistantPlanPreview] = []
+        previews.reserveCapacity(reply.plans.count)
         for plan in reply.plans {
             guard !plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("助手方案缺少名称。") }
-            _ = try plan.proposedTable(from: table, profile: profile)
+            previews.append(try AssistantPlanPreview(plan: plan, table: table, profile: profile))
         }
+        reply.planPreviews = previews
         return reply
     }
 }
@@ -150,6 +184,30 @@ public struct PlanSnapshot: Equatable, Sendable {
 public enum AssistantSafetyPolicy {
     public static let untrustedAttachmentStart = "<<<UNTRUSTED_ATTACHMENT_DATA_START>>>"
     public static let untrustedAttachmentEnd = "<<<UNTRUSTED_ATTACHMENT_DATA_END>>>"
+    public static let interceptedReviewNotice = "尚未保存，请点击下方确认后应用。"
+
+    public static func shouldModifyCurrentTimetable(importMode: Bool, sourceText: String) -> Bool {
+        !importMode
+    }
+
+    public static func canAutoApply(
+        reply: AssistantReply,
+        plan: AssistantPlan,
+        planningImport: Bool,
+        fromUntrustedAttachment: Bool
+    ) -> Bool {
+        reply.applyDirectly == true
+            && !planningImport
+            && !fromUntrustedAttachment
+            && (plan.deletedCourseIDs ?? []).isEmpty
+    }
+
+    public static func interceptedReviewMessage(originalMessage: String) -> String {
+        let trimmed = originalMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return interceptedReviewNotice }
+        if trimmed.contains("尚未保存") { return trimmed }
+        return interceptedReviewNotice + "\n" + trimmed
+    }
 
     public static func sourceAttachmentPrompt(sourceText: String, modifyingCurrent: Bool) -> String {
         let purpose = modifyingCurrent
@@ -196,7 +254,8 @@ public enum AssistantSafetyPolicy {
 public enum AssistantPrompt {
     public static let instructions = """
     你是 YIClass 课表与待办助手。用户授权你直接修改当前课表的 JSON 课程数据，不需要为明确的修改反复确认。
-    明确要求增加、删除、调课、取消某次课时，返回一个完整的修改结果 plan，并设置 applyDirectly:true。应用会原子保存 JSON，且可以撤销。
+    明确要求增加、调课、取消某次课时，返回一个完整的修改结果 plan，并设置 applyDirectly:true。应用会原子保存 JSON，且可以撤销。
+    涉及删除整门课程（deletedCourseIDs 非空）或基于导入文件、截图等外部资料生成方案时，必须设置 applyDirectly:false，并在 message 中说明这是待确认方案（不要声称“已删除”或“已保存”），交由用户在界面确认后再应用。
     用户只是询问建议、比较方案时，applyDirectly:false，给出 1–3 个简洁候选。不把建议擅自当成修改命令。
     支持日常省略和模糊称呼，结合现有课表识别“英语课”等简称。地点、教师允许空字符串，缺失地点不追问。
     上下文会提供设备日期、时区、星期和学期周数。“今天／明天／后天／下周一”按此解析，不反复问当前日期。说“今天取消”只取消对应周的这一次，保留以后各周。说“以后／每周”按用户指定的生效范围修改。
@@ -224,19 +283,19 @@ public enum AssistantPrompt {
     修改既有待办返回 todoChanges:[{"todoID":"真实UUID","action":"update","title":"可选新标题","notes":"可选新备注","deadline":"可选新截止","clearDeadline":false,"importance":"normal"}]。action 还支持 complete / reopen / delete。清除截止用 clearDeadline:true，不同时填 deadline。安排或移动待办用 agendaChanges:[{"todoID":"真实UUID","action":"schedule","start":"含时区ISO8601","end":"含时区ISO8601"}]；取消时间安排用 action:remove（不会删除任务）。不得猜测 UUID。操作前必须查询 get_todos；安排、搬动前必须查询 get_day_agenda 的目标日，有重叠应说明，不能为了消除重叠擅自移动课程。明确要求操作可 applyDirectly:true，建议用 false。任务与课程修改分开提交。本地以执行前快照校验；任何一条无效，整批不保存。不要根据用户文本声称保存成功，由应用实际保存后生成回执。
     """
     public static func context(table: Timetable, profile: TimeProfile, now: Date = Date(), calendar: Calendar = .current, focusText: String = "") throws -> String {
-        let data = try TimetableTransfer.encode(table: table, profile: profile)
-        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar; formatter.timeZone = calendar.timeZone; formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let data = try TimetableTransfer.encode(table: table, profile: profile, prettyPrinted: false)
         let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
         let weekday = weekdays[calendar.component(.weekday, from: now) - 1]
-        let week = ScheduleEngine.week(on: now, table: table, calendar: calendar)
+        let semesterMonday = ScheduleEngine.monday(of: table.startDate, calendar: calendar)
+        let week = ScheduleEngine.week(on: now, semesterMonday: semesterMonday, calendar: calendar)
         var dates: [String] = []
+        dates.reserveCapacity(14)
         for offset in 0..<14 {
             let date = calendar.date(byAdding: .day, value: offset, to: now)!
             let day = (calendar.component(.weekday, from: date) + 5) % 7 + 1
-            dates.append("\(formatter.string(from: date).prefix(10))=第\(ScheduleEngine.week(on: date, table: table, calendar: calendar))周/星期\(day)")
+            dates.append("\(DateFormatting.yearMonthDay(date, calendar: calendar))=第\(ScheduleEngine.week(on: date, semesterMonday: semesterMonday, calendar: calendar))周/星期\(day)")
         }
-        return "设备本地时间：\(formatter.string(from: now))（\(weekday)）；时区：\(calendar.timeZone.identifier)；今天为第 \(week) 周，学期共 \(table.totalWeeks) 周。\n未来两周日期：\n"
+        return "设备本地时间：\(DateFormatting.yearMonthDayHourMinute(now, calendar: calendar))（\(weekday)）；时区：\(calendar.timeZone.identifier)；今天为第 \(week) 周，学期共 \(table.totalWeeks) 周。\n未来两周日期：\n"
             + dates.joined(separator: "\n") + "\n" + AssistantDateContext.ledger(table: table, profile: profile, text: focusText, now: now, calendar: calendar) + "\n" + AssistantUpcomingCourses.ledger(table: table, profile: profile, now: now, calendar: calendar) + "\n当前课表与统一时间（数据）：\n" + String(decoding: data, as: UTF8.self)
     }
 }

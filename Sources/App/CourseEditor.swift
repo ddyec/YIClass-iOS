@@ -8,6 +8,7 @@ struct CourseEditor: View {
     let course: Course?
     @State private var draft = Course(name: "", schedules: [])
     @State private var deleteConfirmation = false
+    @State private var cachedConflicts: [CourseConflict] = []
     private let palette: [UInt32] = [0xFF637EEA, 0xFF298F84, 0xFFB77938, 0xFFAE65A3, 0xFFD36D71, 0xFF658AAB]
 
     var body: some View {
@@ -57,11 +58,11 @@ struct CourseEditor: View {
                     draft.schedules.append(CourseSchedule(weekday: 1, periods: [1, 2].filter { $0 <= store.profile.periods.count },
                                                          weekPattern: weeks))
                 }
-                if !conflicts.isEmpty {
-                    Section("时间冲突明细（\(conflicts.count) 组）") {
-                        Label("有 \(conflicts.count) 组课程时间冲突，仍可保存并在周视图并排查看。", systemImage: "exclamationmark.triangle")
+                if !cachedConflicts.isEmpty {
+                    Section("时间冲突明细（\(cachedConflicts.count) 组）") {
+                        Label("有 \(cachedConflicts.count) 组课程时间冲突，仍可保存并在周视图并排查看。", systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange).font(.footnote)
-                        ForEach(conflicts) { conflict in
+                        ForEach(cachedConflicts) { conflict in
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(conflict.title).font(.subheadline.weight(.medium)).foregroundStyle(.orange)
                                 Text(conflict.detail).font(.caption).foregroundStyle(.secondary)
@@ -92,16 +93,30 @@ struct CourseEditor: View {
             .onAppear {
                 draft = course ?? Course(name: "", schedules: [CourseSchedule(weekday: 1,
                     periods: [1, 2].filter { $0 <= store.profile.periods.count }, weekPattern: Array(1...store.table.totalWeeks))])
+                recomputeConflicts()
+            }
+            .onChange(of: draft.schedules) { _, _ in recomputeConflicts() }
+            .onChange(of: store.table.courses) { _, _ in recomputeConflicts() }
+            .onChange(of: draft.name) { _, newName in
+                guard !cachedConflicts.isEmpty else { return }
+                let draftID = draft.id
+                cachedConflicts = cachedConflicts.map { item in
+                    var copy = item
+                    if copy.firstCourseID == draftID { copy.firstCourseName = newName }
+                    if copy.secondCourseID == draftID { copy.secondCourseName = newName }
+                    return copy
+                }
             }
         }
     }
-    private var conflicts: [CourseConflict] {
-        ScheduleEngine.conflicts(courses: store.table.courses.filter { $0.id != draft.id } + [draft])
+    private func recomputeConflicts() {
+        cachedConflicts = ScheduleEngine.conflicts(courses: store.table.courses.filter { $0.id != draft.id } + [draft])
     }
     private func choiceGrid(values: [Int], selection: Binding<[Int]>) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 42))], spacing: 8) {
+        let selectedValues = Set(selection.wrappedValue)
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 42))], spacing: 8) {
             ForEach(values, id: \.self) { value in
-                let selected = selection.wrappedValue.contains(value)
+                let selected = selectedValues.contains(value)
                 Button {
                     if selected { selection.wrappedValue.removeAll { $0 == value } }
                     else { selection.wrappedValue.append(value); selection.wrappedValue.sort() }

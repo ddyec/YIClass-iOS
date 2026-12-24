@@ -76,10 +76,15 @@ assert info.get('NSSupportsLiveActivities') is True, 'Live Activities not enable
 assert info['CFBundleIcons']['CFBundlePrimaryIcon']['CFBundleIconName'] == 'AppIconSlate', 'Wrong packaged app/notification icon'
 assert info['CFBundleIcons~ipad']['CFBundlePrimaryIcon']['CFBundleIconName'] == 'AppIconSlate', 'Wrong iPad app/notification icon'
 assert size > 100_000, 'Build artifact is unexpectedly small'
+suffix = os.environ.get('YICLASS_PACKAGE_SUFFIX', '').strip()
+version_label = f"{info['CFBundleShortVersionString']}-{suffix}" if suffix else info['CFBundleShortVersionString']
 manifest = {
     'platform': kind,
     'bundleIdentifier': info['CFBundleIdentifier'],
     'version': info['CFBundleShortVersionString'],
+    'versionLabel': version_label,
+    'packageSuffix': suffix,
+    'ipaFilename': target.name,
     'build': info['CFBundleVersion'],
     'minimumOS': info['MinimumOSVersion'],
     'supportedPlatforms': info['CFBundleSupportedPlatforms'],

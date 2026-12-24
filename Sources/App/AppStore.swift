@@ -75,7 +75,7 @@ import YIClassCore
     private func encodeVerified(_ value: AppData) throws -> Data {
         let bytes = try JSONCoding.encoder().encode(value)
         let verified = try JSONCoding.decode(AppData.self, from: bytes)
-        try verified.validate()
+        try verified.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
         return bytes
     }
     private func encodeVerified(_ value: DayAgendaDocument) throws -> Data {
@@ -99,7 +99,7 @@ import YIClassCore
         do {
             if FileManager.default.fileExists(atPath: file.path) {
                 let loaded = try JSONCoding.decode(AppData.self, from: Data(contentsOf: file))
-                try loaded.validate()
+                try loaded.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
                 data = loaded
                 relaxFileProtection(at: file)
                 relaxFileProtection(at: backup)
@@ -152,7 +152,9 @@ import YIClassCore
             if !data.todos.isEmpty, FileManager.default.fileExists(atPath: file.path) {
                 // The new document is durable; retain the original as a backup,
                 // then remove the legacy task copy from the timetable file.
-                writeBackupIfValid(from: file, to: backup) { try JSONCoding.decode(AppData.self, from: $0).validate() }
+                writeBackupIfValid(from: file, to: backup) {
+                    try JSONCoding.decode(AppData.self, from: $0).validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
+                }
                 var timetableOnly = data; timetableOnly.todos = []
                 try encodeVerified(timetableOnly).write(to: file, options: Self.writeOptions)
             }
@@ -181,7 +183,7 @@ import YIClassCore
     func recoverBackup() {
         do {
             let restored = try JSONCoding.decode(AppData.self, from: Data(contentsOf: backup))
-            try restored.validate()
+            try restored.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
             let bytes = try encodeVerified(restored)
             if FileManager.default.fileExists(atPath: file.path) {
                 let preserved = file.deletingLastPathComponent().appending(path: "library-damaged-\(UUID()).json")
@@ -193,7 +195,7 @@ import YIClassCore
     }
     private func commit(_ next: AppData, undoable: Bool = false, reason: String = "修改课表", dayAgenda: DayAgendaDocument? = nil) throws {
         guard !loadFailed else { throw AppFailure("请先恢复本地数据。") }
-        try next.validate()
+        try next.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
         var nextAgenda = dayAgenda ?? agenda
         nextAgenda.todos = next.todos
         let ids = Set(next.todos.map(\.id))
@@ -220,7 +222,9 @@ import YIClassCore
             try persistArchive(history)
         }
         if let libraryBytes {
-            writeBackupIfValid(from: file, to: backup) { try JSONCoding.decode(AppData.self, from: $0).validate() }
+            writeBackupIfValid(from: file, to: backup) {
+                try JSONCoding.decode(AppData.self, from: $0).validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
+            }
             try libraryBytes.write(to: file, options: Self.writeOptions)
         }
         if let agendaBytes {
@@ -272,17 +276,34 @@ import YIClassCore
         restored.todos = data.todos
         try commit(restored, undoable: true, reason: "恢复历史记录")
     }
-    func syncWidgets() {
+    @ObservationIgnored private var lastSyncedWidgetData: AppData?
+    func syncWidgets(force: Bool = false, includeReminders: Bool = true) {
         #if DEBUG
         if CommandLine.arguments.contains("--ui-testing-demo") { return }
         #endif
         guard !loadFailed else { return }
         #if os(iOS)
-        LessonReminderManager.shared.refresh(data: data)
-        LastLessonActivityManager.shared.refresh(data: data, agenda: agenda)
+        if includeReminders {
+            LessonReminderManager.shared.refresh(data: data)
+        }
+        LastLessonActivityManager.shared.refresh(data: data, agenda: agenda, reloadWidgets: false)
         #endif
-        do { var snapshot = data; snapshot.todoSyncIssue = agendaIssue; try SharedLibrary.write(snapshot); widgetSyncIssue = nil; widgetLastSync = Date(); WidgetCenter.shared.reloadAllTimelines() }
-        catch { widgetSyncIssue = error.localizedDescription; widgetLastSync = nil }
+        var snapshot = data
+        snapshot.todoSyncIssue = agendaIssue
+        if !force, lastSyncedWidgetData == snapshot {
+            return
+        }
+        do {
+            try SharedLibrary.write(snapshot)
+            lastSyncedWidgetData = snapshot
+            widgetSyncIssue = nil
+            widgetLastSync = Date()
+            WidgetCenter.shared.reloadAllTimelines()
+        } catch {
+            lastSyncedWidgetData = nil
+            widgetSyncIssue = error.localizedDescription
+            widgetLastSync = nil
+        }
     }
     private(set) var widgetLastSync: Date?
     private(set) var widgetSyncIssue: String?
@@ -291,6 +312,7 @@ import YIClassCore
     }
     func select(_ id: UUID) throws { var next = data; next.selectedID = id; try commit(next) }
     func create(name: String) throws {
+        try Timetable.validateNameBounds(name)
         var next = data
         let created = table.emptyCopy(name: name)
         next.timetables.append(created); next.selectedID = created.id; try commit(next)
@@ -304,6 +326,15 @@ import YIClassCore
     func updateTable(_ table: Timetable) throws {
         var next = data
         guard let index = next.timetables.firstIndex(where: { $0.id == table.id }) else { throw AppFailure("课表已删除。") }
+        let existing = next.timetables[index]
+        if table.name != existing.name {
+            try Timetable.validateNameBounds(table.name)
+        }
+        let existingByID = Dictionary(uniqueKeysWithValues: existing.courses.map { ($0.id, $0) })
+        for course in table.courses where existingByID[course.id] != course {
+            try course.validateMetadataBounds()
+        }
+        try table.validate(profile: next.timeProfile, enforceMetadataBounds: false, enforceScheduleLimit: true)
         next.timetables[index] = table; try commit(next)
     }
     func updateProfile(_ profile: TimeProfile) throws {
@@ -311,6 +342,7 @@ import YIClassCore
     }
     func saveCourse(_ course: Course, tableID: UUID) throws {
         guard table.id == tableID else { throw AppFailure("当前课表已切换，请重新打开课程。") }
+        try course.validateMetadataBounds()
         var changed = table
         if let index = changed.courses.firstIndex(where: { $0.id == course.id }) { changed.courses[index] = course }
         else { changed.courses.append(course) }

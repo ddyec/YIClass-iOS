@@ -39,8 +39,8 @@ jobs:
     runs-on: ${{ inputs.test_runner || 'macos-26' }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: maxim-lobanov/setup-xcode@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: '26'
       - name: Validate project and assets
@@ -56,7 +56,7 @@ jobs:
       - name: Render production SwiftUI views for visual review
         run: bash scripts/render-visual-review.sh
       - name: Upload review images (not an app package)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Visual-review-images
           path: dist/visual-review/*.png
@@ -68,8 +68,8 @@ jobs:
     runs-on: ${{ inputs.build_runner || 'macos-26' }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: maxim-lobanov/setup-xcode@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: '26'
       - name: Prepare icon renditions
@@ -83,16 +83,17 @@ jobs:
           from pathlib import Path
           package = json.loads(Path('dist/device-manifest.json').read_text())
           with open(os.environ['GITHUB_ENV'], 'a') as output:
-              print('IPA_VERSION=' + package['version'], file=output)
+              print('IPA_VERSION=' + package.get('versionLabel', package['version']), file=output)
               print('IPA_BUILD=' + package['build'], file=output)
+              print('IPA_FILENAME=' + package.get('ipaFilename', 'YIClass-iOS26-resign.ipa'), file=output)
           PYVERSION
       - name: Download IPA here
         id: ipa
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: YIClass-${{ env.IPA_VERSION }}-iPhone-iPad-IPA
           path: |
-            dist/YIClass-iOS26-resign.ipa
+            dist/${{ env.IPA_FILENAME }}
             dist/device-manifest.json
             dist/device-SHA256SUMS.txt
           if-no-files-found: error
@@ -106,7 +107,7 @@ jobs:
           echo 'Tests finished before this build. This is the device package; re-sign before installation.' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload build logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Failed-device-build-logs
           path: dist/*-build.log

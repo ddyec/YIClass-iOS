@@ -36,12 +36,11 @@ struct AssistantView: View {
     @AppStorage("ai.model") private var model = ""
     @AppStorage("ai.fallbackToAI") private var fallbackToAI = true
     @AppStorage("ai.preferRawFile") private var preferRawFile = false
-    @State private var input = ""
+    @State private var composerSync = ComposerDraftSync()
     @State private var messages: [ChatMessage] = []
     @State private var modelHistory: [ChatMessage] = []
-    @State private var reply: AssistantReply?
+    @State private var pendingReply: PendingAssistantReply?
     @State private var agendaSnapshot = DayAgendaDocument()
-    @State private var snapshot: PlanSnapshot?
     @State private var selections: [String: String] = [:]
     @State private var busy = false
     @State private var requestTask: Task<Void, Never>?
@@ -49,8 +48,9 @@ struct AssistantView: View {
     @State private var selectedPlan: PlanSelection?
     @State private var photo: PhotosPickerItem?
     @State private var importing = false
-    @FocusState private var inputFocused: Bool
     @FocusState private var sourceFocused: Bool
+    @State private var parsingDirectPreview = false
+    @State private var directPreviewTask: Task<Void, Never>?
     @State private var importStatus = ""
     @State private var importFilename = ""
     @State private var importTask: Task<Void, Never>?
@@ -60,15 +60,19 @@ struct AssistantView: View {
     private var mode: AssistantMode { AssistantMode(rawValue: modeName) ?? .onDevice }
     private var canDirectFallbackToAI: Bool { fallbackToAI && mode == .remote }
 
+    private func syncComposer(text: String? = nil, focus: Bool? = nil) {
+        composerSync = ComposerDraftSync(text: text, focus: focus)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollViewReader { reader in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        ForEach(Array(messages.enumerated()), id: \.offset) { _, message in
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        ForEach(messages) { message in
                             VStack(alignment: .leading, spacing: 8) {
-                                if let image = message.images.first, let preview = UIImage(data: image.data) {
-                                    Image(uiImage: preview).resizable().scaledToFit().frame(maxHeight: 160)
+                                if let image = message.images.first {
+                                    AttachmentThumbnailView(image: image, maxHeight: 160)
                                     if message.images.count > 1 {
                                         Text("已附 \(message.images.count) 页图像").font(.caption).foregroundStyle(.secondary)
                                     }
@@ -87,8 +91,9 @@ struct AssistantView: View {
                                 .background(message.role == "user" ? Color.accentColor.opacity(0.1) : Color(.secondarySystemGroupedBackground),
                                             in: RoundedRectangle(cornerRadius: 18))
                         }
-                        if let reply {
-                            questionChoices(reply)
+                        if let pendingReply {
+                            let reply = pendingReply.reply
+                            questionChoices(pendingReply)
                             if reply.hasTaskChanges && reply.questions.isEmpty && !planningImport {
                                 VStack(alignment: .leading, spacing: 8) {
                                     ForEach(reply.todos.indices, id: \.self) { index in
@@ -103,22 +108,20 @@ struct AssistantView: View {
                                         do {
                                             let receipt = try store.applyTaskReply(reply, expected: agendaSnapshot)
                                             messages.append(ChatMessage(role: "assistant", content: receipt))
-                                            self.reply = nil; persistConversation()
+                                            self.pendingReply = nil; persistConversation()
                                         } catch { localError = error.localizedDescription }
                                     }.buttonStyle(.glassProminent)
                                 }
                             }
-                            ForEach(reply.plans) { plan in
+                            ForEach(pendingReply.previews) { preview in
                                 VStack(alignment: .leading, spacing: 10) {
-                                    Text(plan.title).font(.headline)
-                                    Text(plan.explanation).font(.subheadline).foregroundStyle(.secondary)
-                                    let courses = (try? plan.proposedTable(from: snapshot?.table ?? store.table, profile: snapshot?.profile ?? store.profile).courses) ?? []
-                                    let planConflicts = ScheduleEngine.conflicts(courses: courses)
-                                    Text("\(Set(courses.map(\.name)).count) 门课程 · \(planConflicts.count) 组冲突")
-                                        .font(.caption).foregroundStyle(planConflicts.isEmpty ? Color.secondary : Color.orange)
-                                    if !planConflicts.isEmpty {
+                                    Text(preview.plan.title).font(.headline)
+                                    Text(preview.plan.explanation).font(.subheadline).foregroundStyle(.secondary)
+                                    Text("\(preview.uniqueCourseCount) 门课程 · \(preview.conflictCount) 组冲突")
+                                        .font(.caption).foregroundStyle(preview.conflicts.isEmpty ? Color.secondary : Color.orange)
+                                    if !preview.conflicts.isEmpty {
                                         VStack(alignment: .leading, spacing: 4) {
-                                            ForEach(planConflicts) { conflict in
+                                            ForEach(preview.conflicts) { conflict in
                                                 Text("• \(conflict.title)：\(conflict.detail)")
                                                     .font(.caption)
                                                     .foregroundStyle(.orange)
@@ -126,7 +129,7 @@ struct AssistantView: View {
                                         }
                                     }
                                     Button("查看变更并选择") {
-                                        if let snapshot { selectedPlan = PlanSelection(plan: plan, snapshot: snapshot) }
+                                        selectedPlan = PlanSelection(preview: preview, snapshot: pendingReply.snapshot)
                                     }.buttonStyle(.glassProminent)
                                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
                                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
@@ -167,41 +170,57 @@ struct AssistantView: View {
                     }
                 }
                 .onChange(of: messages.count) { _, _ in reader.scrollTo("end", anchor: .bottom) }
-                .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    AssistantComposerView(
+                        draftSync: composerSync,
+                        busy: busy,
+                        reading: reading,
+                        pendingImages: $pendingImages,
+                        pendingFiles: $pendingFiles,
+                        pendingFallbackImages: $pendingFallbackImages,
+                        photo: $photo,
+                        onOpenFiles: {
+                            syncComposer(focus: false)
+                            importing = true
+                        },
+                        onSend: { text in
+                            send(text, images: pendingImages, files: pendingFiles, fallbackImages: pendingFallbackImages)
+                        }
+                    )
+                }
                 .navigationTitle("")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItemGroup(placement: .keyboard) {
-                        Spacer()
-                        Button("收起键盘", systemImage: "keyboard.chevron.compact.down") { inputFocused = false }
-                    }
                     ToolbarItem(placement: .topBarLeading) {
                         Button {
-                            inputFocused = false; cancel(); cancelImport(); persistConversation(); dismiss()
+                            syncComposer(focus: false); cancel(); cancelImport(); persistConversation(); dismiss()
                         } label: { Image(systemName: "xmark") }
                         .accessibilityLabel("关闭助手")
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button("新对话", systemImage: "square.and.pencil") {
-                            reset(); inputFocused = true
+                            reset(); syncComposer(text: "", focus: true)
                         }
                         .labelStyle(.iconOnly)
                         .accessibilityIdentifier("assistant-new-conversation")
-                        Button("历史记录", systemImage: "clock.arrow.circlepath") { persistConversation(); inputFocused = false; historyShowing = true }
+                        Button("历史记录", systemImage: "clock.arrow.circlepath") { persistConversation(); syncComposer(focus: false); historyShowing = true }
                             .disabled(busy || reading)
                     }
                 }
             }
-            .sheet(item: $selectedPlan) { PlanReviewView(plan: $0.plan, snapshot: $0.snapshot, importing: planningImport) {
-                let imported = planningImport
-                reply = nil; snapshot = nil; selectedPlan = nil
-                messages.append(ChatMessage(role: "assistant", content: imported ? "课表已导入，可在课表页切换查看。" : "方案已应用。"))
-                persistConversation()
-            } }
+            .sheet(item: $selectedPlan) { selection in
+                PlanReviewView(preview: selection.preview, snapshot: selection.snapshot, importing: planningImport) {
+                    let imported = planningImport
+                    pendingReply = nil; selectedPlan = nil
+                    messages.append(ChatMessage(role: "assistant", content: imported ? "课表已导入，可在课表页切换查看。" : "方案已应用。"))
+                    persistConversation()
+                }
+            }
             .sheet(isPresented: $historyShowing) {
                 AssistantHistoryView(onOpen: openConversation, onNew: { reset(); historyShowing = false }, onRestored: { reset(); historyShowing = false })
             }
             .sheet(isPresented: $sourceReview, onDismiss: {
+                directPreviewTask?.cancel(); directPreviewTask = nil; parsingDirectPreview = false
                 if let pendingImport { directImport = pendingImport; self.pendingImport = nil }
                 if let submission = pendingSubmission {
                     pendingSubmission = nil
@@ -253,7 +272,7 @@ struct AssistantView: View {
                 #endif
             }
             .onDisappear {
-                cancel(); cancelImport(); persistConversation()
+                cancel(); cancelImport(); directPreviewTask?.cancel(); directPreviewTask = nil; persistConversation()
             }
             .onChange(of: store.table.id) { _, _ in reset() }
             .onChange(of: store.table) { _, _ in invalidatePlans() }
@@ -263,7 +282,7 @@ struct AssistantView: View {
                 guard let value else { return }
                 cancelImport()
                 let token = UUID(); importID = token
-                inputFocused = false
+                syncComposer(focus: false)
                 importFilename = "课表截图"
                 importStatus = "正在识别图片…"
                 reading = true
@@ -272,10 +291,8 @@ struct AssistantView: View {
                 let template = store.table
                 let profile = store.profile
                 importTask = Task {
-                    var loadedData: Data?
                     do {
                         guard let data = try await value.loadTransferable(type: Data.self) else { throw AppFailure("图片读取失败。") }
-                        loadedData = data
                         let payload = try await ImportSource.read(
                             data,
                             type: .image,
@@ -297,12 +314,6 @@ struct AssistantView: View {
                     } catch is CancellationError { }
                     catch {
                         if token == importID {
-                            if allowFallback, let data = loadedData {
-                                photo = nil; reading = false; importTask = nil
-                                let fallback = ImportSource.rawFallbackPayload(data: data, type: .image, filename: "课表截图.jpg", preferRawFile: rawFile)
-                                deliverDirectlyToAI(fallback, filename: "课表截图")
-                                return
-                            }
                             localError = error.localizedDescription
                         }
                     }
@@ -328,7 +339,7 @@ struct AssistantView: View {
     }
     private func importChosenFile(_ url: URL) {
         cancelImport()
-        inputFocused = false
+        syncComposer(focus: false)
         let filename = url.lastPathComponent
         importFilename = filename
         importStatus = "正在读取文件…"
@@ -461,11 +472,12 @@ struct AssistantView: View {
     private func review(_ payload: ImportPayload) {
         sourceText = payload.text; sourceGrid = payload.grid; sourceDirectPreview = payload.directPreview
         sourceImages = payload.images; sourceFiles = payload.files; sourceFallbackImages = payload.fallbackImages
-        sourceChangesCurrent = !importMode || (payload.text.contains("通知") && (payload.text.contains("调整") || payload.text.contains("调课")))
+        sourceChangesCurrent = AssistantSafetyPolicy.shouldModifyCurrentTimetable(importMode: importMode, sourceText: payload.text)
         sourceReview = true
     }
-    private func questionChoices(_ reply: AssistantReply) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private func questionChoices(_ pending: PendingAssistantReply) -> some View {
+        let reply = pending.reply
+        return VStack(alignment: .leading, spacing: 14) {
             ForEach(reply.questions) { question in
                 Text(question.title).font(.headline)
                 ForEach(question.options, id: \.self) { option in
@@ -481,73 +493,11 @@ struct AssistantView: View {
             if !reply.questions.isEmpty {
                 Button("按所选继续生成") {
                     let answer = reply.questions.map { "\($0.title)：\(selections[$0.title] ?? "")" }.joined(separator: "\n")
-                    send(answer)
+                    send(answer, fromUntrustedAttachment: pending.fromUntrustedAttachment)
                 }.buttonStyle(.glassProminent)
                     .disabled(busy || reply.questions.contains { selections[$0.title] == nil })
             }
         }
-    }
-    private var composer: some View {
-        GlassPanel(inset: 8) {
-            VStack(alignment: .leading, spacing: 0) {
-                if !pendingImages.isEmpty || !pendingFiles.isEmpty {
-                    HStack {
-                        if let file = pendingFiles.first {
-                            Label(pendingFiles.count > 1 ? "\(file.filename) 等 \(pendingFiles.count) 个文件" : file.filename, systemImage: "doc.fill").font(.caption).lineLimit(1)
-                        } else {
-                            Label(pendingImages.count > 1 ? "已附 \(pendingImages.count) 页图像" : "已附原图", systemImage: "photo").font(.caption)
-                        }
-                        Spacer()
-                        Button("移除") {
-                            pendingImages = []
-                            pendingFiles = []
-                            pendingFallbackImages = []
-                        }.font(.caption)
-                    }.padding(.horizontal, 4)
-                }
-                TextField("说说你的安排…", text: $input, axis: .vertical).lineLimit(1...5)
-                    .focused($inputFocused)
-                    .padding(.horizontal, 4).padding(.top, 2).disabled(busy || reading)
-                HStack(alignment: .bottom, spacing: 8) {
-                    PhotosPicker(selection: $photo, matching: .images) {
-                        Label("截图", systemImage: "photo")
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 10).padding(.bottom, 6)
-                            .frame(minHeight: 44, alignment: .bottom)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).foregroundStyle(.tint)
-                        .accessibilityLabel("选择课表截图").disabled(busy || reading)
-                    Button { inputFocused = false; importing = true } label: {
-                        Label("文件", systemImage: "doc")
-                            .font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 10).padding(.bottom, 6)
-                            .frame(minHeight: 44, alignment: .bottom)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).foregroundStyle(.tint)
-                        .accessibilityLabel("导入课表表格或文件").disabled(busy || reading)
-                    Spacer(minLength: 0)
-                    if inputFocused {
-                        Button { inputFocused = false } label: {
-                            Image(systemName: "keyboard.chevron.compact.down")
-                                .font(.body)
-                                .padding(.bottom, 6)
-                                .frame(width: 44, height: 44, alignment: .bottom)
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain).foregroundStyle(.tint).accessibilityLabel("收起键盘")
-                    }
-                    Button { send(input, images: pendingImages, files: pendingFiles, fallbackImages: pendingFallbackImages) } label: {
-                        Image(systemName: "arrow.up").font(.body.weight(.semibold))
-                            .frame(width: 32, height: 32)
-                            .foregroundStyle(.white)
-                            .background(Color.accentColor, in: Circle())
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .opacity(busy || reading || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1)
-                        .accessibilityLabel("发送")
-                        .disabled(busy || reading || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }.padding(.horizontal, 16).padding(.bottom, inputFocused ? 2 : 8)
     }
     private func send(
         _ text: String,
@@ -564,13 +514,14 @@ struct AssistantView: View {
         guard modelHistory.reduce(0, { $0 + $1.content.count }) + text.count <= 80_000 else {
             store.error = "这段对话过长，请开始新对话，并简要说明需求。"; return
         }
-        if let importing, importing != planningImport {
-            planningImport = importing; importTable = nil; modelHistory = []
-        }
         let deliveredImages = mode == .remote ? images : []
         let deliveredFiles = mode == .remote ? files : []
         let deliveredBytes = deliveredImages.reduce(0, { $0 + $1.data.count }) + deliveredFiles.reduce(0, { $0 + $1.data.count })
         guard deliveredBytes <= 25_000_000 else { localError = "附件过大，请减少图片或文件后重试。"; return }
+        if let importing, importing != planningImport {
+            planningImport = importing; importTable = nil; modelHistory = []
+        }
+        let submissionHasUntrustedAttachment = fromUntrustedAttachment || !images.isEmpty || !files.isEmpty
         let submission = AssistantSubmission(
             text: text,
             images: images,
@@ -578,17 +529,16 @@ struct AssistantView: View {
             fallbackImages: fallbackImages,
             importing: planningImport,
             display: display ?? text,
-            fromUntrustedAttachment: fromUntrustedAttachment
+            fromUntrustedAttachment: submissionHasUntrustedAttachment
         )
         retrySubmission = nil
-        inputFocused = false
-        input = ""; pendingImages = []; pendingFiles = []; pendingFallbackImages = []; busy = true; reply = nil; selections = [:]
+        syncComposer(text: "", focus: false)
+        pendingImages = []; pendingFiles = []; pendingFallbackImages = []; busy = true; pendingReply = nil; selections = [:]
         messages.append(ChatMessage(role: "user", content: submission.display, images: images, files: files))
         modelHistory.append(ChatMessage(role: "user", content: text, images: deliveredImages, files: deliveredFiles))
         persistConversation()
         if planningImport && importTable == nil { importTable = store.table.emptyCopy(name: "导入课表") }
         let captured = PlanSnapshot(table: planningImport ? importTable! : store.table, profile: store.profile)
-        snapshot = captured
         let capturedAgenda = store.agenda
         agendaSnapshot = capturedAgenda
         let history = modelHistory
@@ -625,18 +575,37 @@ struct AssistantView: View {
                 try captured.check(current: planningImport ? (importTable ?? store.table) : store.table, profile: store.profile)
                 // Keep the full structured answer in model history, but display human-readable text only.
                 if planningImport && result.hasTaskChanges { throw AppFailure("当前正在导入课表，请在待办页或普通助手对话中添加待办。") }
-                if result.applyDirectly == true && !planningImport && !fromUntrustedAttachment && result.hasTaskChanges {
+                if result.applyDirectly == true && !planningImport && !submissionHasUntrustedAttachment && result.hasTaskChanges {
                     result.message = try store.applyTaskReply(result, expected: capturedAgenda)
-                    reply = nil; snapshot = nil
+                    pendingReply = nil
                     messages.append(ChatMessage(role: "assistant", content: result.message))
-                } else if result.applyDirectly == true && !planningImport && !fromUntrustedAttachment, let plan = result.plans.first {
-                    let receipt = try plan.appliedSummary(from: captured.table, profile: captured.profile)
+                } else if let plan = result.plans.first,
+                          AssistantSafetyPolicy.canAutoApply(
+                              reply: result,
+                              plan: plan,
+                              planningImport: planningImport,
+                              fromUntrustedAttachment: submissionHasUntrustedAttachment
+                          ) {
+                    let receipt: String
+                    if let preview = result.planPreviews.first {
+                        receipt = AssistantDateEdits.summary(before: captured.table, after: preview.proposedTable, moves: plan.dateMoves ?? [])
+                    } else {
+                        receipt = try plan.appliedSummary(from: captured.table, profile: captured.profile)
+                    }
                     try store.apply(plan, snapshot: captured)
                     result.message = receipt
-                    reply = nil; snapshot = nil
+                    pendingReply = nil
                     messages.append(ChatMessage(role: "assistant", content: "已保存。\n" + receipt))
                 } else {
-                    reply = result
+                    if result.applyDirectly == true {
+                        result.applyDirectly = false
+                        result.message = AssistantSafetyPolicy.interceptedReviewMessage(originalMessage: result.message)
+                    }
+                    pendingReply = PendingAssistantReply(
+                        reply: result,
+                        snapshot: captured,
+                        fromUntrustedAttachment: submissionHasUntrustedAttachment
+                    )
                     messages.append(ChatMessage(role: "assistant", content: result.message))
                 }
                 let structured = try JSONEncoder().encode(result)
@@ -646,7 +615,8 @@ struct AssistantView: View {
                 if token == requestID {
                     localError = error.localizedDescription
                     retrySubmission = submission
-                    input = submission.display; pendingImages = images; pendingFiles = files; pendingFallbackImages = fallbackImages
+                    syncComposer(text: submission.display)
+                    pendingImages = images; pendingFiles = files; pendingFallbackImages = fallbackImages
                     modelHistory = Array(history.dropLast())
                     if messages.last?.role == "user" { messages.removeLast() }
                 }
@@ -659,14 +629,14 @@ struct AssistantView: View {
         if busy, modelHistory.last?.role == "user" {
             let canceled = modelHistory.removeLast()
             if messages.last?.role == "user" {
-                input = messages.removeLast().content
+                syncComposer(text: messages.removeLast().content)
                 pendingImages = canceled.images
                 pendingFiles = canceled.files
             }
         }
         busy = false
     }
-    private func invalidatePlans() { cancel(); reply = nil; snapshot = nil; selectedPlan = nil; selections = [:] }
+    private func invalidatePlans() { cancel(); pendingReply = nil; selectedPlan = nil; selections = [:] }
     @discardableResult private func persistConversation() -> Bool {
         guard !messages.isEmpty else { return true }
         do {
@@ -683,12 +653,12 @@ struct AssistantView: View {
         invalidatePlans()
         conversationID = conversation.id; messages = conversation.messages; modelHistory = conversation.modelHistory
         planningImport = conversation.importing; importTable = conversation.importTable
-        input = ""; pendingImages = []; pendingFiles = []; pendingFallbackImages = []; retrySubmission = nil; historyShowing = false
+        syncComposer(text: ""); pendingImages = []; pendingFiles = []; pendingFallbackImages = []; retrySubmission = nil; historyShowing = false
     }
     private func reset() {
         guard persistConversation() else { invalidatePlans(); cancelImport(); return }
-        invalidatePlans(); messages = []; modelHistory = []; input = ""; importTable = nil
-        cancelImport(); photo = nil
+        invalidatePlans(); messages = []; modelHistory = []; syncComposer(text: ""); importTable = nil
+        cancelImport(); directPreviewTask?.cancel(); directPreviewTask = nil; parsingDirectPreview = false; photo = nil
         conversationID = UUID(); activeConversation = ""; planningImport = importMode
         pendingImages = []; pendingFiles = []; pendingFallbackImages = []; retrySubmission = nil
         sourceChangesCurrent = !importMode
@@ -697,16 +667,57 @@ struct AssistantView: View {
         sourceReview = false; sourceIssue = nil; localError = nil
         importStatus = ""; importFilename = ""; agendaSnapshot = store.agenda
     }
+    private func parseDirectPreview(from grid: PDFGridDocument) {
+        if let cached = sourceDirectPreview {
+            sourceReview = false
+            pendingImport = cached
+            return
+        }
+        guard !parsingDirectPreview else { return }
+        parsingDirectPreview = true
+        let template = store.table
+        let profile = store.profile
+        directPreviewTask?.cancel()
+        directPreviewTask = Task {
+            let worker = Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try PDFTimetableImporter.parse(grid, template: template, profile: profile)
+            }
+            do {
+                let table = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                try Task.checkCancellation()
+                parsingDirectPreview = false
+                directPreviewTask = nil
+                sourceReview = false
+                pendingImport = ImportPreview(table: table, suggestedProfile: nil)
+            } catch is CancellationError {
+                parsingDirectPreview = false
+                directPreviewTask = nil
+            } catch {
+                parsingDirectPreview = false
+                directPreviewTask = nil
+                sourceIssue = error.localizedDescription
+            }
+        }
+    }
     private var sourceReviewView: some View {
         NavigationStack {
+            let canDirectPreview = !sourceChangesCurrent && sourceGrid != nil && sourceText == sourceGrid?.source
             Form {
-                Picker("用途", selection: $sourceChangesCurrent) {
-                    Text("修改当前课表").tag(true)
-                    Text("导入新课表").tag(false)
-                }.pickerStyle(.segmented)
-                if let image = sourceImages.first, let preview = UIImage(data: image.data) {
+                if !importMode {
+                    Picker("用途", selection: $sourceChangesCurrent) {
+                        Text("修改当前课表").tag(true)
+                        Text("导入新课表").tag(false)
+                    }.pickerStyle(.segmented)
+                }
+                if let image = sourceImages.first {
                     Section(sourceImages.count > 1 ? "页面图像（共 \(sourceImages.count) 页）" : "原图") {
-                        Image(uiImage: preview).resizable().scaledToFit().frame(maxHeight: 220).frame(maxWidth: .infinity)
+                        AttachmentThumbnailView(image: image, maxHeight: 220)
+                            .frame(maxWidth: .infinity)
                     }
                 }
                 if !sourceFiles.isEmpty {
@@ -716,23 +727,23 @@ struct AssistantView: View {
                         }
                     }
                 }
-                if !sourceChangesCurrent, let sourceGrid, sourceText == sourceGrid.source {
+                if canDirectPreview, let sourceGrid {
                     Section {
-                        Button("直接预览结构化课表") {
-                            if let cached = sourceDirectPreview {
-                                sourceReview = false
-                                pendingImport = cached
-                            } else {
-                                do {
-                                    let table = try PDFTimetableImporter.parse(sourceGrid, template: store.table, profile: store.profile)
-                                    sourceReview = false
-                                    pendingImport = ImportPreview(table: table, suggestedProfile: nil)
-                                } catch { sourceIssue = error.localizedDescription }
+                        Button {
+                            parseDirectPreview(from: sourceGrid)
+                        } label: {
+                            HStack {
+                                Text(parsingDirectPreview ? "正在解析结构化课表…" : "直接预览结构化课表")
+                                if parsingDirectPreview { Spacer(); ProgressView() }
                             }
                         }
+                        .disabled(parsingDirectPreview)
                     } footer: { Text("已识别星期列；可直接预览，或交给 AI 整理。") }
                 }
-                if sourceText.count > 18_000 { Text("内容超过 18,000 字，请分批导入，避免漏课。").font(.footnote).foregroundStyle(.orange) }
+                if sourceText.count > 18_000 {
+                    Text(canDirectPreview ? "内容超过 18,000 字，可直接预览结构化课表，或分批交给 AI 处理。" : "内容超过 18,000 字，请分批导入，避免漏课。")
+                        .font(.footnote).foregroundStyle(.orange)
+                }
                 Section("识别内容 · 可修正") { TextEditor(text: $sourceText).focused($sourceFocused).frame(height: 260) }
             }.scrollDismissesKeyboard(.interactively).alert("无法直接导入", isPresented: Binding(get: { sourceIssue != nil }, set: { if !$0 { sourceIssue = nil } })) {
                 if mode == .remote {
@@ -765,7 +776,7 @@ struct AssistantView: View {
                         Spacer()
                         Button("收起键盘", systemImage: "keyboard.chevron.compact.down") { sourceFocused = false }
                     }
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { sourceFocused = false; sourceReview = false } }
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { directPreviewTask?.cancel(); sourceFocused = false; sourceReview = false } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button(sourceChangesCurrent ? "调整课表" : "识别并生成") {
                             let instruction = AssistantSafetyPolicy.sourceAttachmentPrompt(sourceText: sourceText, modifyingCurrent: sourceChangesCurrent)
@@ -779,9 +790,133 @@ struct AssistantView: View {
                                 fromUntrustedAttachment: true
                             )
                             sourceFocused = false; sourceReview = false
-                        }.disabled((sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sourceImages.isEmpty && sourceFiles.isEmpty) || sourceText.count > 18_000)
+                        }.disabled(parsingDirectPreview || (sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sourceImages.isEmpty && sourceFiles.isEmpty) || sourceText.count > 18_000)
                     }
                 }
+        }
+    }
+}
+
+private struct ComposerDraftSync: Equatable {
+    let token: UUID
+    let text: String?
+    let focus: Bool?
+
+    init(token: UUID = UUID(), text: String? = nil, focus: Bool? = nil) {
+        self.token = token
+        self.text = text
+        self.focus = focus
+    }
+}
+
+private struct AssistantComposerView: View {
+    let draftSync: ComposerDraftSync
+    let busy: Bool
+    let reading: Bool
+    @Binding var pendingImages: [ChatImage]
+    @Binding var pendingFiles: [ChatFile]
+    @Binding var pendingFallbackImages: [ChatImage]
+    @Binding var photo: PhotosPickerItem?
+    let onOpenFiles: () -> Void
+    let onSend: (String) -> Void
+    @State private var input = ""
+    @FocusState private var inputFocused: Bool
+
+    var body: some View {
+        GlassPanel(inset: 8) {
+            VStack(alignment: .leading, spacing: 0) {
+                if !pendingImages.isEmpty || !pendingFiles.isEmpty {
+                    HStack {
+                        if let file = pendingFiles.first {
+                            Label(pendingFiles.count > 1 ? "\(file.filename) 等 \(pendingFiles.count) 个文件" : file.filename, systemImage: "doc.fill").font(.caption).lineLimit(1)
+                        } else {
+                            Label(pendingImages.count > 1 ? "已附 \(pendingImages.count) 页图像" : "已附原图", systemImage: "photo").font(.caption)
+                        }
+                        Spacer()
+                        Button("移除") {
+                            pendingImages = []
+                            pendingFiles = []
+                            pendingFallbackImages = []
+                        }.font(.caption)
+                    }.padding(.horizontal, 4)
+                }
+                TextField("说说你的安排…", text: $input, axis: .vertical).lineLimit(1...5)
+                    .focused($inputFocused)
+                    .padding(.horizontal, 4).padding(.top, 2).disabled(busy || reading)
+                HStack(alignment: .bottom, spacing: 8) {
+                    PhotosPicker(selection: $photo, matching: .images) {
+                        Label("截图", systemImage: "photo")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 10).padding(.bottom, 6)
+                            .frame(minHeight: 44, alignment: .bottom)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(.tint)
+                        .accessibilityLabel("选择课表截图").disabled(busy || reading)
+                    Button { inputFocused = false; onOpenFiles() } label: {
+                        Label("文件", systemImage: "doc")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 10).padding(.bottom, 6)
+                            .frame(minHeight: 44, alignment: .bottom)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(.tint)
+                        .accessibilityLabel("导入课表表格或文件").disabled(busy || reading)
+                    Spacer(minLength: 0)
+                    if inputFocused {
+                        Button { inputFocused = false } label: {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.body)
+                                .padding(.bottom, 6)
+                                .frame(width: 44, height: 44, alignment: .bottom)
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).foregroundStyle(.tint).accessibilityLabel("收起键盘")
+                    }
+                    Button {
+                        let text = input
+                        onSend(text)
+                    } label: {
+                        Image(systemName: "arrow.up").font(.body.weight(.semibold))
+                            .frame(width: 32, height: 32)
+                            .foregroundStyle(.white)
+                            .background(Color.accentColor, in: Circle())
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .opacity(busy || reading || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1)
+                        .accessibilityLabel("发送")
+                        .disabled(busy || reading || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, inputFocused ? 2 : 8)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("收起键盘", systemImage: "keyboard.chevron.compact.down") { inputFocused = false }
+            }
+        }
+        .onChange(of: draftSync) { _, sync in
+            if let text = sync.text { input = text }
+            if let focus = sync.focus { inputFocused = focus }
+        }
+    }
+}
+
+private struct PendingAssistantReply {
+    let reply: AssistantReply
+    let snapshot: PlanSnapshot
+    let previews: [AssistantPlanPreview]
+    let fromUntrustedAttachment: Bool
+
+    init(reply: AssistantReply, snapshot: PlanSnapshot, fromUntrustedAttachment: Bool) {
+        self.reply = reply
+        self.snapshot = snapshot
+        self.fromUntrustedAttachment = fromUntrustedAttachment
+        if reply.planPreviews.count == reply.plans.count {
+            self.previews = reply.planPreviews
+        } else {
+            self.previews = reply.plans.compactMap { plan in
+                try? AssistantPlanPreview(plan: plan, table: snapshot.table, profile: snapshot.profile)
+            }
         }
     }
 }
@@ -797,27 +932,54 @@ private struct AssistantSubmission {
 }
 
 private struct PlanSelection: Identifiable {
-    let id = UUID(); let plan: AssistantPlan; let snapshot: PlanSnapshot
+    let id = UUID()
+    let preview: AssistantPlanPreview
+    let snapshot: PlanSnapshot
 }
 
 struct PlanReviewView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    let plan: AssistantPlan
+    let preview: AssistantPlanPreview
     let snapshot: PlanSnapshot
-    var importing = false
+    let importing: Bool
     let onApply: () -> Void
+    private let proposed: [Course]
+    private let removed: [Course]
+    private let existingByID: [UUID: Course]
+    private let conflicts: [CourseConflict]
+    private let conflictsByCourseID: [UUID: [CourseConflict]]
     @State private var issue: String?
     @State private var removedConfirmation = false
-    @State private var semesterStart = Date()
+    @State private var semesterStart: Date
     @State private var exportingJSON = false
     @State private var exportDocument = JSONDocument(data: Data())
-    private var proposed: [Course] { (try? plan.proposedTable(from: snapshot.table, profile: snapshot.profile).courses) ?? [] }
-    private var removed: [Course] { snapshot.table.courses.filter { old in !proposed.contains { $0.id == old.id } } }
+
+    init(preview: AssistantPlanPreview, snapshot: PlanSnapshot, importing: Bool = false, onApply: @escaping () -> Void) {
+        self.preview = preview
+        self.snapshot = snapshot
+        self.importing = importing
+        self.onApply = onApply
+        let proposedCourses = preview.proposedTable.courses
+        self.proposed = proposedCourses
+        let proposedIDs = Set(proposedCourses.map(\.id))
+        self.removed = snapshot.table.courses.filter { !proposedIDs.contains($0.id) }
+        self.existingByID = Dictionary(uniqueKeysWithValues: snapshot.table.courses.map { ($0.id, $0) })
+        self.conflicts = preview.conflicts
+        var byCourse: [UUID: [CourseConflict]] = [:]
+        for conflict in preview.conflicts {
+            byCourse[conflict.firstCourseID, default: []].append(conflict)
+            byCourse[conflict.secondCourseID, default: []].append(conflict)
+        }
+        self.conflictsByCourseID = byCourse
+        _semesterStart = State(initialValue: snapshot.table.startDate)
+    }
+
+    private var plan: AssistantPlan { preview.plan }
+
     var body: some View {
         NavigationStack {
             List {
-                let conflicts = ScheduleEngine.conflicts(courses: proposed)
                 Section {
                     Text(plan.explanation)
                     if importing { DatePicker("开学日期", selection: $semesterStart, displayedComponents: .date) }
@@ -827,7 +989,7 @@ struct PlanReviewView: View {
                         .foregroundStyle(conflicts.isEmpty ? Color.green : Color.orange)
                     Button("导出标准 JSON 课表文件", systemImage: "square.and.arrow.up") {
                         do {
-                            var table = try plan.proposedTable(from: snapshot.table, profile: snapshot.profile)
+                            var table = preview.proposedTable
                             if importing {
                                 table.startDate = semesterStart
                                 if table.courses.flatMap(\.schedules).contains(where: { $0.weekday >= 6 }) { table.showWeekend = true }
@@ -853,8 +1015,8 @@ struct PlanReviewView: View {
                 }
                 Section("应用后的课程记录（\(proposed.count) 条）") {
                     ForEach(Array(proposed.enumerated()), id: \.offset) { _, course in
-                        let old = snapshot.table.courses.first { $0.id == course.id }
-                        let relatedConflicts = conflicts.filter { $0.firstCourseID == course.id || $0.secondCourseID == course.id }
+                        let old = existingByID[course.id]
+                        let relatedConflicts = conflictsByCourseID[course.id] ?? []
                         VStack(alignment: .leading, spacing: 6) {
                             Text(course.name).font(.headline)
                             Text(old == nil ? "新增" : (old == course ? "保留" : "已调整"))
@@ -887,7 +1049,6 @@ struct PlanReviewView: View {
                 }
             }
             .navigationTitle(plan.title).navigationBarTitleDisplayMode(.inline)
-            .onAppear { semesterStart = snapshot.table.startDate }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("返回") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -909,7 +1070,7 @@ struct PlanReviewView: View {
         do {
             if importing {
                 guard store.profile == snapshot.profile else { throw AppFailure("课节时间已变化，请重新识别。") }
-                var table = try plan.proposedTable(from: snapshot.table, profile: store.profile)
+                var table = preview.proposedTable
                 table.startDate = semesterStart
                 if table.courses.flatMap(\.schedules).contains(where: { $0.weekday >= 6 }) { table.showWeekend = true }
                 try store.importTable(ImportPreview(table: table, suggestedProfile: nil), adoptTimes: false)
@@ -934,6 +1095,9 @@ struct AISettingsView: View {
     @State private var preferRawFile = false
     @State private var availability = ""
     @State private var testing = false
+    @State private var loadingKey = true
+    @State private var keyLoadFailed = false
+    @State private var saving = false
     @State private var testResult: String?
     @State private var testTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
@@ -957,7 +1121,7 @@ struct AISettingsView: View {
                     }
                     if let testResult { Text(testResult).font(.footnote).textSelection(.enabled) }
                 }
-            }.disabled(testing)
+            }.disabled(testing || saving)
             Section {
                 Toggle("本地识别失败时直接交由 AI", isOn: $fallbackToAI)
                 if mode == .remote && fallbackToAI {
@@ -975,7 +1139,7 @@ struct AISettingsView: View {
                 } else {
                     Text("支持上传表格（.xlsx/.xls/.csv）与文本；直接交付原始 PDF/图片文件需切换到「自定义 AI 接口」。")
                 }
-            }.disabled(testing)
+            }.disabled(testing || saving)
             if mode == .remote {
                 Section("快捷配置") {
                     Button("DeepSeek · 支持原图") {
@@ -985,7 +1149,8 @@ struct AISettingsView: View {
                 Section("OpenAI 兼容接口") {
                     TextField("Chat Completions HTTPS 地址", text: $endpoint).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     TextField("模型名称", text: $model).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("API Key", text: $apiKey).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField(loadingKey ? "正在读取 API Key…" : "API Key", text: $apiKey)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(loadingKey)
                     Button {
                         testing = true; testResult = nil
                         let capturedEndpoint = endpoint, capturedModel = model, capturedKey = apiKey
@@ -996,31 +1161,54 @@ struct AISettingsView: View {
                         }
                     } label: {
                         HStack { Text(testing ? "测试中…" : "测试 API"); if testing { ProgressView() } }
-                    }.disabled(testing || endpoint.isEmpty || model.isEmpty || apiKey.isEmpty)
+                    }.disabled(testing || saving || loadingKey || endpoint.isEmpty || model.isEmpty || apiKey.isEmpty)
                     if let testResult { Text(testResult).font(.footnote).textSelection(.enabled) }
-                }.disabled(testing)
+                }.disabled(testing || saving)
             }
         }.navigationTitle("AI 配置").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        do {
-                            try APIKeyStore.save(apiKey)
-                            savedMode = mode.rawValue; savedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-                            savedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-                            savedFallbackToAI = fallbackToAI
-                            savedPreferRawFile = preferRawFile
-                            dismiss()
-                        } catch { store.error = error.localizedDescription }
-                    }.disabled(testing)
+                    Button(saving ? "保存中…" : "保存") {
+                        saving = true
+                        let capturedKey = apiKey
+                        let capturedMode = mode
+                        let capturedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let capturedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let capturedFallback = fallbackToAI
+                        let capturedPreferRaw = preferRawFile
+                        let skipKeyOverwrite = keyLoadFailed && capturedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Task {
+                            defer { saving = false }
+                            do {
+                                if !skipKeyOverwrite {
+                                    try await APIKeyStore.save(capturedKey)
+                                    keyLoadFailed = false
+                                }
+                                savedMode = capturedMode.rawValue
+                                savedEndpoint = capturedEndpoint
+                                savedModel = capturedModel
+                                savedFallbackToAI = capturedFallback
+                                savedPreferRawFile = capturedPreferRaw
+                                dismiss()
+                            } catch { store.error = error.localizedDescription }
+                        }
+                    }.disabled(testing || loadingKey || saving)
                 }
-            }.onAppear {
+            }.task {
                 mode = AssistantMode(rawValue: savedMode) ?? .onDevice; endpoint = savedEndpoint
                 model = URL(string: savedEndpoint).map { AIChatRequest.resolvedModel(savedModel, endpoint: $0) } ?? savedModel
                 fallbackToAI = savedFallbackToAI
                 preferRawFile = savedPreferRawFile
                 if mode == .onDevice { availability = AIService.availability }
-                do { apiKey = try APIKeyStore.read() } catch { store.error = error.localizedDescription }
+                loadingKey = true
+                do {
+                    apiKey = try await APIKeyStore.read()
+                    keyLoadFailed = false
+                } catch {
+                    keyLoadFailed = true
+                    store.error = error.localizedDescription
+                }
+                loadingKey = false
             }.onChange(of: mode) { _, value in
                 testTask?.cancel(); testResult = nil
                 if value == .onDevice { availability = AIService.availability }

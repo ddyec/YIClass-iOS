@@ -3,6 +3,7 @@ import YIClassCore
 
 @main struct YIClassApp: App {
     @State private var store = AppStore()
+    @State private var launchSync = LaunchSyncCoordinator()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("theme.accent") private var accent = 0xFF637EEA
     @AppStorage("appearance") private var appearance = AppearanceMode.system.rawValue
@@ -26,8 +27,10 @@ import YIClassCore
                 if CommandLine.arguments.contains("--ui-testing-demo") { return }
                 #endif
                 store.reloadIfNeeded()
-                if !store.loadFailed { await LessonReminderManager.shared.start(data: store.data) }
-                if !store.loadFailed { LastLessonActivityManager.shared.refresh(data: store.data, agenda: store.agenda) }
+                if launchSync.handleLaunchTask(loadFailed: store.loadFailed) == .initialLaunch {
+                    store.syncWidgets(includeReminders: false)
+                    await LessonReminderManager.shared.start(data: store.data)
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
                 store.reloadIfNeeded()
@@ -39,6 +42,14 @@ import YIClassCore
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     store.reloadIfNeeded()
+                }
+                let mapped: AppScenePhase = switch phase {
+                case .active: .active
+                case .inactive: .inactive
+                case .background: .background
+                @unknown default: .inactive
+                }
+                if launchSync.handleScenePhaseChange(mapped, loadFailed: store.loadFailed) == .foregroundRefresh {
                     store.syncWidgets()
                 }
             }

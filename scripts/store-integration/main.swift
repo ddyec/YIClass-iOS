@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import CoreGraphics
 import YIClassCore
 import UniformTypeIdentifiers
 
@@ -172,6 +174,44 @@ import UniformTypeIdentifiers
         try validLibraryBytes.write(to: file)
         transientlyFailed.reloadIfNeeded()
         precondition(!transientlyFailed.loadFailed && transientlyFailed.table.courses.first?.name == "英语")
+        // Verify EXIF & GPS metadata are stripped from JPEG attachments (PR #25)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        if let ctx = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32, space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+           let cgImg = ctx.makeImage() {
+            let jpegOut = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(jpegOut, UTType.jpeg.identifier as CFString, 1, nil) {
+                let meta: [CFString: Any] = [
+                    kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 36.65, kCGImagePropertyGPSLongitude: 101.77],
+                    kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: "secret-exif"]
+                ]
+                CGImageDestinationAddImage(dest, cgImg, meta as CFDictionary)
+                precondition(CGImageDestinationFinalize(dest))
+                let stripped = try await ImageAttachment.read(jpegOut as Data)
+                precondition(stripped.mimeType == "image/jpeg")
+                let src = CGImageSourceCreateWithData(stripped.data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)!
+                let props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any]) ?? [:]
+                precondition(props[kCGImagePropertyGPSDictionary as String] == nil)
+                precondition(props[kCGImagePropertyExifDictionary as String] == nil)
+                print("PASS: JPEG GPS and EXIF metadata are stripped before upload")
+            }
+        }
+        // Verify legacy oversized-metadata library loads and saves without breaking existing users (PR #23)
+        let legacyMetaDir = directory.appendingPathComponent("legacy-meta")
+        try FileManager.default.createDirectory(at: legacyMetaDir, withIntermediateDirectories: true)
+        let legacyMetaFile = legacyMetaDir.appendingPathComponent("library.json")
+        let legacyCourse = Course(name: "旧课", location: String(repeating: "楼", count: Course.maxLocationLength + 20),
+                                  schedules: [CourseSchedule(weekday: 1, periods: [1], weekPattern: [1])])
+        let legacyTable = Timetable(name: "旧课表", courses: [legacyCourse])
+        let legacyMetaData = AppData(timetables: [legacyTable], selectedID: legacyTable.id)
+        try JSONCoding.encoder().encode(legacyMetaData).write(to: legacyMetaFile)
+        let legacyMetaStore = AppStore(storageURL: legacyMetaFile)
+        precondition(!legacyMetaStore.loadFailed && legacyMetaStore.table.courses.count == 1)
+        do {
+            try legacyMetaStore.saveCourse(Course(name: "超长地点新课", location: String(repeating: "楼", count: Course.maxLocationLength + 5),
+                                                  schedules: [CourseSchedule(weekday: 2, periods: [1], weekPattern: [1])]), tableID: legacyTable.id)
+            fatalError("Oversized metadata accepted on manual edit")
+        } catch is AppFailure { }
+        print("PASS: legacy oversized metadata loads cleanly while new edits enforce metadata bounds")
         print("PASS: conversations persist across reopen without original image storage; historical restore preserves current state and can be reversed after restart")
         print("PASS: actual AppStore direct AI edit → atomic library.json save → reopen → undo → stale edit rejected without file mutation; empty location and global time preserved")
         print("PASS: AppStore.reloadIfNeeded recovers cleanly when library.json becomes readable again without forcing backup rollback")

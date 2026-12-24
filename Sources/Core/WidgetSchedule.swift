@@ -7,7 +7,7 @@ public struct ScheduledLesson: Identifiable, Equatable, Sendable {
     public var id: String { "\(course.id)-\(start.timeIntervalSince1970)" }
 }
 
-public struct WidgetDaySchedule: Sendable {
+public struct WidgetDaySchedule: Equatable, Sendable {
     public let day: Date
     public let lessons: [ScheduledLesson]
     public let isTomorrow: Bool
@@ -34,6 +34,53 @@ public enum WidgetSchedule {
         let day = displayDay(profile: data.timeProfile, at: date, calendar: calendar)
         let selected = lessons(data: data, from: day, days: 1, calendar: calendar).filter { $0.end > date }
         return WidgetDaySchedule(day: day, lessons: selected, isTomorrow: !calendar.isDate(day, inSameDayAs: date))
+    }
+    public static func daySchedules(data: AppData, for dates: [Date], calendar: Calendar = .current) -> [WidgetDaySchedule] {
+        daySchedules(data: data, for: dates, calendar: calendar) { table, week, semesterMonday, holidayDays in
+            ScheduleEngine.blocks(table: table, week: week, semesterMonday: semesterMonday, holidayDays: holidayDays, calendar: calendar)
+        }
+    }
+    internal static func daySchedules(
+        data: AppData,
+        for dates: [Date],
+        calendar: Calendar = .current,
+        blocksForWeek: (Timetable, Int, Date, Set<Date>) -> [CourseBlock]
+    ) -> [WidgetDaySchedule] {
+        guard !dates.isEmpty else { return [] }
+        let table = data.timetables.first(where: { $0.id == data.selectedID })
+        let periodByNumber = Dictionary(uniqueKeysWithValues: data.timeProfile.periods.map { ($0.period, $0) })
+        let semesterMonday = table.map { ScheduleEngine.monday(of: $0.startDate, calendar: calendar) }
+        let holidayDays = table.map { ScheduleEngine.holidayDays(for: $0, calendar: calendar) } ?? []
+        var blocksByWeek: [Int: [CourseBlock]] = [:]
+        var lessonsByDay: [Date: [ScheduledLesson]] = [:]
+
+        return dates.map { date in
+            let day = displayDay(profile: data.timeProfile, at: date, calendar: calendar)
+            let dayLessonsList: [ScheduledLesson]
+            if let cached = lessonsByDay[day] {
+                dayLessonsList = cached
+            } else if let table, let semesterMonday, !table.courses.isEmpty {
+                let week = ScheduleEngine.week(on: day, semesterMonday: semesterMonday, calendar: calendar)
+                if (1...table.totalWeeks).contains(week) {
+                    let weekBlocks: [CourseBlock]
+                    if let cachedWeek = blocksByWeek[week] {
+                        weekBlocks = cachedWeek
+                    } else {
+                        let computed = blocksForWeek(table, week, semesterMonday, holidayDays)
+                        blocksByWeek[week] = computed
+                        weekBlocks = computed
+                    }
+                    dayLessonsList = dayLessons(on: day, from: day, weekBlocks: weekBlocks, periodByNumber: periodByNumber, calendar: calendar)
+                } else {
+                    dayLessonsList = []
+                }
+                lessonsByDay[day] = dayLessonsList
+            } else {
+                dayLessonsList = []
+            }
+            let selected = dayLessonsList.filter { $0.end > date }
+            return WidgetDaySchedule(day: day, lessons: selected, isTomorrow: !calendar.isDate(day, inSameDayAs: date))
+        }
     }
     public static func displayTimelineDates(data: AppData, from now: Date, until horizon: Date,
                                              calendar: Calendar = .current) -> [Date] {
@@ -69,21 +116,58 @@ public enum WidgetSchedule {
         return dates.sorted()
     }
     public static func lessons(data: AppData, from now: Date, days: Int = 14, calendar: Calendar = .current) -> [ScheduledLesson] {
-        guard let table = data.timetables.first(where: { $0.id == data.selectedID }) else { return [] }
+        lessons(data: data, from: now, days: days, calendar: calendar) { table, week, semesterMonday, holidayDays in
+            ScheduleEngine.blocks(table: table, week: week, semesterMonday: semesterMonday, holidayDays: holidayDays, calendar: calendar)
+        }
+    }
+    internal static func lessons(
+        data: AppData,
+        from now: Date,
+        days: Int = 14,
+        calendar: Calendar = .current,
+        blocksForWeek: (Timetable, Int, Date, Set<Date>) -> [CourseBlock]
+    ) -> [ScheduledLesson] {
+        guard days > 0,
+              let table = data.timetables.first(where: { $0.id == data.selectedID }),
+              !table.courses.isEmpty else { return [] }
+        let periodByNumber = Dictionary(uniqueKeysWithValues: data.timeProfile.periods.map { ($0.period, $0) })
+        let startDay = calendar.startOfDay(for: now)
+        let semesterMonday = ScheduleEngine.monday(of: table.startDate, calendar: calendar)
+        let holidayDays = ScheduleEngine.holidayDays(for: table, calendar: calendar)
+        var cachedWeek: Int?
+        var cachedBlocks: [CourseBlock] = []
         var result: [ScheduledLesson] = []
         for offset in 0..<days {
-            guard let day = calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: now)) else { continue }
-            let week = ScheduleEngine.week(on: day, table: table, calendar: calendar)
-            guard (1...table.totalWeeks).contains(week) else { continue }
-            let weekday = (calendar.component(.weekday, from: day) + 5) % 7 + 1
-            for block in ScheduleEngine.blocks(table: table, week: week, calendar: calendar) where block.weekday == weekday {
-                guard let first = data.timeProfile.periods.first(where: { $0.period == block.first }),
-                      let last = data.timeProfile.periods.first(where: { $0.period == block.last }),
-                      let start = calendar.date(bySettingHour: first.start / 60, minute: first.start % 60, second: 0, of: day),
-                      let end = calendar.date(bySettingHour: last.end / 60, minute: last.end % 60, second: 0, of: day), end > now else { continue }
-                result.append(ScheduledLesson(course: block.course, start: start, end: end))
+            guard let day = calendar.date(byAdding: .day, value: offset, to: startDay) else { continue }
+            let week = ScheduleEngine.week(on: day, semesterMonday: semesterMonday, calendar: calendar)
+            if week > table.totalWeeks { break }
+            guard week >= 1 else { continue }
+            if cachedWeek != week {
+                cachedWeek = week
+                cachedBlocks = blocksForWeek(table, week, semesterMonday, holidayDays)
             }
+            guard !cachedBlocks.isEmpty else { continue }
+            result.append(contentsOf: dayLessons(on: day, from: now, weekBlocks: cachedBlocks, periodByNumber: periodByNumber, calendar: calendar))
         }
         return result.sorted { $0.start == $1.start ? $0.course.name < $1.course.name : $0.start < $1.start }
+    }
+    internal static func dayLessons(
+        on day: Date,
+        from now: Date,
+        weekBlocks: [CourseBlock],
+        periodByNumber: [Int: PeriodTime],
+        calendar: Calendar
+    ) -> [ScheduledLesson] {
+        let weekday = (calendar.component(.weekday, from: day) + 5) % 7 + 1
+        var lessons: [ScheduledLesson] = []
+        for block in weekBlocks where block.weekday == weekday {
+            guard let first = periodByNumber[block.first],
+                  let last = periodByNumber[block.last],
+                  let start = calendar.date(bySettingHour: first.start / 60, minute: first.start % 60, second: 0, of: day),
+                  let end = calendar.date(bySettingHour: last.end / 60, minute: last.end % 60, second: 0, of: day),
+                  end > now else { continue }
+            lessons.append(ScheduledLesson(course: block.course, start: start, end: end))
+        }
+        return lessons.sorted { $0.start == $1.start ? $0.course.name < $1.course.name : $0.start < $1.start }
     }
 }

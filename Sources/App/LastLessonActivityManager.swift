@@ -15,6 +15,7 @@ import YIClassCore
     private var boundary: Task<Void, Never>?
     private var generation = 0
     private var expiryObservers: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var lastWrittenRecords: [WideLessonBridge.Record]?
     func setEnabled(_ value: Bool, data: AppData) {
         enabled = value
         UserDefaults.standard.set(value, forKey: "wideLastLesson.enabled")
@@ -30,7 +31,7 @@ import YIClassCore
         UserDefaults.standard.set(value, forKey: "lessonActivity.scheduledTasks")
         refresh(data: data)
     }
-    func refresh(data: AppData, agenda: DayAgendaDocument? = nil) {
+    func refresh(data: AppData, agenda: DayAgendaDocument? = nil, reloadWidgets: Bool = true) {
         if let agenda { self.agenda = agenda }
         guard UIApplication.shared.applicationState == .active else { return }
         generation += 1
@@ -40,7 +41,7 @@ import YIClassCore
         worker = Task {
             await previous?.value
             guard revision == generation else { return }
-            await reconcile(data: data)
+            await reconcile(data: data, reloadWidgets: reloadWidgets)
         }
     }
     private struct Request {
@@ -48,7 +49,7 @@ import YIClassCore
         let state: LastLessonActivityAttributes.ContentState
         var start: Date { state.window.visibleFrom }
     }
-    private func reconcile(data: AppData) async {
+    private func reconcile(data: AppData, reloadWidgets: Bool) async {
         boundary?.cancel()
         let now = Date()
         let allowed = ActivityAuthorizationInfo().areActivitiesEnabled
@@ -101,12 +102,22 @@ import YIClassCore
             expiryObservers.removeValue(forKey: id)?.cancel()
         }
         for id in retainedIDs { observeExpiry(id) }
-        do {
-            try WideLessonBridge.write(retained.map { .init(activityID: $0.id, window: $0.content.state.window) })
-        } catch { issue = error.localizedDescription }
+        let records = retained.map { WideLessonBridge.Record(activityID: $0.id, window: $0.content.state.window) }
+        let recordsChanged = lastWrittenRecords != records
+        if recordsChanged {
+            do {
+                try WideLessonBridge.write(records)
+                lastWrittenRecords = records
+            } catch {
+                lastWrittenRecords = nil
+                issue = error.localizedDescription
+            }
+        }
         let taskItems = enabled && allowed && scheduledTasks ? AgendaActivityPlanner.tasks(agenda: agenda, at: now) : []
         await reconcileTasks(taskItems, at: now)
-        WidgetCenter.shared.reloadAllTimelines()
+        if reloadWidgets || recordsChanged {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
         var dates = windows.flatMap { [$0.visibleFrom, $0.start, $0.end] }
         dates += taskItems.flatMap { [$0.visibleFrom, $0.end.addingTimeInterval(-300), $0.end] }
         dates += windows.map { $0.end.addingTimeInterval(-300) }

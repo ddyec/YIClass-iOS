@@ -20,7 +20,9 @@ struct LessonProvider: TimelineProvider {
         LessonEntry(date: Date(), displayDay: Date(), tableName: "我的课表", lessons: [], configured: false, syncIssue: nil)
     }
     func getSnapshot(in context: Context, completion: @escaping (LessonEntry) -> Void) {
-        completion(entry(at: Date(), result: SharedLibrary.readResult()))
+        let now = Date(), result = SharedLibrary.readResult()
+        let wideSnapshot = WideLessonBridge.snapshot()
+        completion(entry(at: now, result: result, schedule: nil, wideSnapshot: wideSnapshot))
     }
     func getTimeline(in context: Context, completion: @escaping (Timeline<LessonEntry>) -> Void) {
         let now = Date(), result = SharedLibrary.readResult()
@@ -31,19 +33,28 @@ struct LessonProvider: TimelineProvider {
             dates += WideLessonBridge.timelineDates(tableID: data.selectedID, from: now, until: horizon)
             dates = Array(Set(dates)).sorted()
         }
-        let entries = dates.map { entry(at: $0, result: result) }
+        let schedules = data.map { WidgetSchedule.daySchedules(data: $0, for: dates) }
+        let wideSnapshot = WideLessonBridge.snapshot()
+        let entries = dates.enumerated().map { index, date in
+            entry(at: date, result: result, schedule: schedules?[index], wideSnapshot: wideSnapshot)
+        }
         completion(Timeline(entries: entries, policy: .after(data == nil ? now.addingTimeInterval(15 * 60) : horizon)))
     }
-    private func entry(at date: Date, result: Result<AppData, AppFailure>) -> LessonEntry {
+    private func entry(
+        at date: Date,
+        result: Result<AppData, AppFailure>,
+        schedule precomputedSchedule: WidgetDaySchedule?,
+        wideSnapshot: WideLessonBridge.Snapshot
+    ) -> LessonEntry {
         let data = try? result.get()
         let issue: String?
         if case .failure(let error) = result { issue = error.localizedDescription } else { issue = nil }
-        let schedule = data.map { WidgetSchedule.daySchedule(data: $0, at: date) }
+        let schedule = precomputedSchedule ?? data.map { WidgetSchedule.daySchedule(data: $0, at: date) }
         return LessonEntry(date: date, displayDay: schedule?.day ?? date, tableName: data?.timetables.first { $0.id == data?.selectedID }?.name ?? "YIClass",
                     lessons: schedule?.lessons ?? [], configured: data != nil, syncIssue: issue,
                     usesWideLastLesson: data.map { library in
                         guard let lessons = schedule?.lessons, lessons.count == 1 else { return false }
-                        return WideLessonBridge.covers(lessons[0], tableID: library.selectedID, at: date)
+                        return wideSnapshot.covers(lessons[0], tableID: library.selectedID, at: date)
                     } ?? false)
     }
 }
@@ -111,10 +122,7 @@ struct LessonWidgetView: View {
         }.accessibilityLabel("\(lesson.course.name)，\(ongoing ? "下课" : "上课")时间 \(target.formatted(date: .abbreviated, time: .shortened))，\(lesson.course.location)")
     }
     private func clockRange(_ lesson: ScheduledLesson) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: lesson.start) + "–" + formatter.string(from: lesson.end)
+        DateFormatting.clockRange(start: lesson.start, end: lesson.end)
     }
     private func courseEmphasis(_ lesson: ScheduledLesson) -> Double {
         if lesson.end <= entry.date { return 0.38 }

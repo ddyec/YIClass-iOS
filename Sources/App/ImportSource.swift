@@ -47,13 +47,16 @@ enum ImportSource {
 
         // 2. Images
         if type?.conforms(to: .image) == true {
-            let attachment = try await ImageAttachment.read(data)
-            let recognizedText: String
-            if allowDirectAIFallback {
-                recognizedText = await recognizeImageWithShortTimeout(data) ?? ""
-            } else {
-                recognizedText = (try? await ImageTextRecognition.recognize(data)) ?? ""
-            }
+            async let attachmentTask = ImageAttachment.read(data)
+            async let recognizedTextTask: String = {
+                if allowDirectAIFallback {
+                    return await recognizeImageWithShortTimeout(data) ?? ""
+                } else {
+                    return (try? await ImageTextRecognition.recognize(data)) ?? ""
+                }
+            }()
+            let attachment = try await attachmentTask
+            let recognizedText = await recognizedTextTask
             let plain = ImageAttachment.plainText(recognizedText)
             if allowDirectAIFallback && plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return ImportPayload(
@@ -198,7 +201,7 @@ enum ImportSource {
             throw AppFailure("请选择 20 页以内的 PDF。")
         }
 
-        if let grid = PDFGridReader.read(document) {
+        if let grid = try PDFGridReader.read(document, maxCharacters: PDFTimetableImporter.maxSourceCharacters) {
             if let table = try? PDFTimetableImporter.parse(grid, template: template, profile: profile),
                !table.courses.isEmpty {
                 return ImportPayload(
@@ -231,19 +234,26 @@ enum ImportSource {
             )
         }
 
-        var pages: [String] = []
-        for index in 0..<document.pageCount {
-            try Task.checkCancellation()
-            guard let page = document.page(at: index) else { continue }
-            if let content = page.string, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                pages.append("第 \(index + 1) 页：\n" + content)
-            } else {
+        let text = try await ImportConcurrency.extractPDFPages(
+            pageCount: document.pageCount,
+            maxConcurrentOCR: 3,
+            inspectPage: { index in
+                guard let page = document.page(at: index) else { return .skip }
+                if let content = page.string, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return .text(content)
+                }
+                return .needsOCR
+            },
+            renderPage: { index -> CGImage in
+                guard let page = document.page(at: index) else { throw AppFailure("PDF 页面无法读取。") }
                 let image = page.thumbnail(of: CGSize(width: 2200, height: 3000), for: .mediaBox)
-                guard let bytes = image.pngData() else { throw AppFailure("PDF 页面无法读取。") }
-                pages.append("第 \(index + 1) 页：\n" + (try await ImageTextRecognition.recognize(bytes)))
+                guard let cgImage = image.cgImage else { throw AppFailure("PDF 页面无法读取。") }
+                return cgImage
+            },
+            recognize: { cgImage in
+                try await ImageTextRecognition.recognize(cgImage: cgImage)
             }
-        }
-        let text = pages.joined(separator: "\n")
+        )
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("文件中没有可识别的内容。") }
         guard text.count <= maxTextCharacters else { throw AppFailure("课表内容较长，请按页或分批导入，避免截断漏课。") }
         return ImportPayload(text: text)

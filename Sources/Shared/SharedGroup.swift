@@ -20,13 +20,29 @@ enum SharedGroup {
         return identifiers.filter { $0.hasPrefix("group.") && !$0.contains("*") && seen.insert($0).inserted }
     }
 
-    static func containers() -> [(identifier: String, url: URL)] {
-        let profile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
-            .flatMap { try? Data(contentsOf: $0) }
-        return candidates(configured: Bundle.main.object(forInfoDictionaryKey: "YIClassAppGroup") as? String, profile: profile)
+    private static let cachedContainers: [(identifier: String, url: URL)] = resolveContainers(
+        configured: Bundle.main.object(forInfoDictionaryKey: "YIClassAppGroup") as? String,
+        profileProvider: {
+            Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+                .flatMap { try? Data(contentsOf: $0) }
+        },
+        containerURL: { identifier in
+            FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)
+        }
+    )
+
+    static func resolveContainers(
+        configured: String?,
+        profileProvider: () -> Data?,
+        containerURL: (String) -> URL?
+    ) -> [(identifier: String, url: URL)] {
+        candidates(configured: configured, profile: profileProvider())
             .compactMap { identifier in
-                FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)
-                    .map { (identifier, $0) }
+                containerURL(identifier).map { (identifier, $0) }
             }
+    }
+
+    static func containers() -> [(identifier: String, url: URL)] {
+        cachedContainers
     }
 }

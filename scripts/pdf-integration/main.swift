@@ -3,7 +3,7 @@ import PDFKit
 import YIClassCore
 
 let path = CommandLine.arguments[1]
-guard let pdf = PDFDocument(url: URL(fileURLWithPath: path)), let grid = PDFGridReader.read(pdf) else { fatalError("PDF columns were not detected") }
+guard let pdf = PDFDocument(url: URL(fileURLWithPath: path)), let grid = try PDFGridReader.read(pdf) else { fatalError("PDF columns were not detected") }
 let table = try PDFTimetableImporter.parse(grid, template: Timetable(), profile: .standard)
 let expected = try JSONDecoder().decode([PDFExpectedRow].self, from: Data(contentsOf: URL(fileURLWithPath: "Tests/Core/Fixtures/timetable-grid-expected.json"))).sorted { $0.key < $1.key }
 let actual = PDFExpectedRow.rows(table)
