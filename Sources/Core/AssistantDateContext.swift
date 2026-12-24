@@ -3,6 +3,7 @@ import Foundation
 public enum AssistantDateContext {
     public static func ledger(table: Timetable, profile: TimeProfile, text: String, now: Date,
                                calendar: Calendar = .current) -> String {
+        let calendar = DateFormatting.gregorianCalendar(from: calendar)
         let semesterMonday = ScheduleEngine.monday(of: table.startDate, calendar: calendar)
         let holidayDays = ScheduleEngine.holidayDays(for: table, calendar: calendar)
         let periodByNumber = Dictionary(uniqueKeysWithValues: profile.periods.map { ($0.period, $0) })
