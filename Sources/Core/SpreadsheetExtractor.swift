@@ -1302,6 +1302,7 @@ public enum SpreadsheetExtractor {
     private static func decodeCodepageBytes(_ data: Data, codepage: UInt16) -> String? {
         if codepage == 65001, let s = String(data: data, encoding: .utf8) { return s }
         if codepage == 1200, let s = String(data: data, encoding: .utf16LittleEndian) { return s }
+        if codepage == 1252, let s = String(data: data, encoding: .windowsCP1252) { return s }
         #if canImport(CoreFoundation)
         let cfEncoding: CFStringEncoding?
         switch codepage {
@@ -1309,7 +1310,6 @@ public enum SpreadsheetExtractor {
         case 950: cfEncoding = CFStringEncoding(CFStringEncodings.big5.rawValue)
         case 932: cfEncoding = CFStringEncoding(CFStringEncodings.shiftJIS.rawValue)
         case 949: cfEncoding = CFStringEncoding(CFStringEncodings.EUC_KR.rawValue)
-        case 1252: cfEncoding = CFStringEncoding(CFStringEncodings.windowsLatin1.rawValue)
         default: cfEncoding = nil
         }
         if let cfEncoding {
