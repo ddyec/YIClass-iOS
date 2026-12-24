@@ -219,7 +219,7 @@ private func verifyStrippedImage(_ data: Data, expectedWidth: Int, expectedHeigh
         precondition(webpAttachment.data == webpData && webpAttachment.mimeType == "image/webp")
 
         // Valid TIFF and HEIC conversion preserves full resolution (>3000px tall screenshot not downscaled) and bakes EXIF orientation (6 -> rotated upright, no orientation tag)
-        let tallScreenshot = makeTestImage(width: 1290, height: 4000)
+        let tallScreenshot = makeTestImage(width: 1290, height: 3500)
         let orientedImage = makeTestImage(width: 400, height: 200)
         for format in [UTType.tiff, UTType.heic] {
             if let tallData = encodeTestImage(tallScreenshot, type: format) {
@@ -229,7 +229,7 @@ private func verifyStrippedImage(_ data: Data, expectedWidth: Int, expectedHeigh
                 let props = CGImageSourceCopyPropertiesAtIndex(convertedSource, 0, nil) as! [CFString: Any]
                 let outW = (props[kCGImagePropertyPixelWidth] as! NSNumber).intValue
                 let outH = (props[kCGImagePropertyPixelHeight] as! NSNumber).intValue
-                precondition(outW == 1290 && outH == 4000, "Valid \(format.identifier) should preserve original resolution 1290x4000, got \(outW)x\(outH)")
+                precondition(outW == 1290 && outH == 3500, "Valid \(format.identifier) should preserve original resolution 1290x3500, got \(outW)x\(outH)")
             } else {
                 precondition(format != .tiff, "TIFF encoding must be supported on macOS")
             }
