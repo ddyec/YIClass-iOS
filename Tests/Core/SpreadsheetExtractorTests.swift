@@ -265,3 +265,233 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     #expect(prompt.contains(AssistantSafetyPolicy.untrustedAttachmentEnd))
     #expect(prompt.contains("一/二/三/四/五"))
 }
+
+@Test func extractsBinaryOLE2BIFF8XLS() throws {
+    func u16(_ v: UInt16) -> Data { Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)]) }
+    func u32(_ v: UInt32) -> Data {
+        Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)])
+    }
+    func biffRecord(_ id: UInt16, _ payload: Data) -> Data {
+        var d = Data()
+        d.append(u16(id))
+        d.append(u16(UInt16(payload.count)))
+        d.append(payload)
+        return d
+    }
+    func utf16LE(_ s: String) -> Data {
+        var d = Data()
+        for unit in s.utf16 { d.append(u16(unit)) }
+        return d
+    }
+    func biff8SSTString(_ s: String) -> Data {
+        var d = Data()
+        d.append(u16(UInt16(s.utf16.count)))
+        d.append(0x01) // UTF-16LE
+        d.append(utf16LE(s))
+        return d
+    }
+
+    // Build BIFF8 Workbook stream:
+    // Globals: BOF + BOUNDSHEET + SST (with CONTINUE mid-string split!) + EOF
+    // Sheet 1: BOF + LABELSST cells + RK integer cell + EOF
+    var globalsPrefix = Data()
+    var bofGlobal = Data()
+    bofGlobal.append(u16(0x0600)) // BIFF8
+    bofGlobal.append(u16(0x0005)) // Workbook globals
+    bofGlobal.append(Data(count: 12))
+    globalsPrefix.append(biffRecord(0x0809, bofGlobal))
+
+    // SST with 3 strings; split the 3rd string across SST -> CONTINUE to verify CONTINUE handling
+    let s0 = "星期一"
+    let s1 = "动物解剖与组织胚胎学"
+    let s2Part1 = "启真楼_"
+    let s2Part2 = "201"
+    let s2Full = s2Part1 + s2Part2
+
+    var sstPayload = Data()
+    sstPayload.append(u32(3)) // total
+    sstPayload.append(u32(3)) // unique
+    sstPayload.append(biff8SSTString(s0))
+    sstPayload.append(biff8SSTString(s1))
+    // Start of string 2 in SST: length = full length, flag = UTF-16LE, first part bytes
+    sstPayload.append(u16(UInt16(s2Full.utf16.count)))
+    sstPayload.append(0x01)
+    sstPayload.append(utf16LE(s2Part1))
+
+    var contPayload = Data()
+    contPayload.append(0x00) // Compressed Latin-1 for remaining "201"
+    contPayload.append(Data(s2Part2.utf8))
+
+    let sstRec = biffRecord(0x00FC, sstPayload)
+    let contRec = biffRecord(0x003C, contPayload)
+    let eofRec = biffRecord(0x000A, Data())
+
+    // Sheet name in BOUNDSHEET ("课表")
+    let sheetName = "课表"
+    var bsBody = Data()
+    bsBody.append(u32(0)) // placeholder for sheet offset
+    bsBody.append(0x00) // visible
+    bsBody.append(0x00) // worksheet
+    bsBody.append(UInt8(sheetName.utf16.count))
+    bsBody.append(0x01) // UTF-16LE
+    bsBody.append(utf16LE(sheetName))
+    let bsRecSize = 4 + bsBody.count
+
+    let sheetOffset = UInt32(globalsPrefix.count + bsRecSize + sstRec.count + contRec.count + eofRec.count)
+    bsBody.replaceSubrange(0..<4, with: u32(sheetOffset))
+
+    var workbook = Data()
+    workbook.append(globalsPrefix)
+    workbook.append(biffRecord(0x0085, bsBody))
+    workbook.append(sstRec)
+    workbook.append(contRec)
+    workbook.append(eofRec)
+
+    // Worksheet substream
+    var bofSheet = Data()
+    bofSheet.append(u16(0x0600))
+    bofSheet.append(u16(0x0010)) // Worksheet
+    bofSheet.append(Data(count: 12))
+    workbook.append(biffRecord(0x0809, bofSheet))
+
+    func labelSST(row: UInt16, col: UInt16, idx: UInt32) -> Data {
+        var p = Data()
+        p.append(u16(row)); p.append(u16(col)); p.append(u16(0)); p.append(u32(idx))
+        return biffRecord(0x00FD, p)
+    }
+    workbook.append(labelSST(row: 0, col: 1, idx: 0)) // B1 = 星期一
+    workbook.append(labelSST(row: 1, col: 1, idx: 1)) // B2 = 动物解剖与组织胚胎学
+    workbook.append(labelSST(row: 1, col: 2, idx: 2)) // C2 = 启真楼_201
+    // RK integer value 12 at A2 (row 1, col 0): (12 << 2) | 0x02
+    var rkPayload = Data()
+    rkPayload.append(u16(1)); rkPayload.append(u16(0)); rkPayload.append(u16(0)); rkPayload.append(u32((12 << 2) | 0x02))
+    workbook.append(biffRecord(0x027E, rkPayload))
+    workbook.append(eofRec)
+
+    // Wrap Workbook stream in a valid 512-byte-sector OLE2 (CFBF) container:
+    // Sector 0 = FAT, Sector 1 = Directory, Sectors 2..N = Workbook (padded >= 4096 bytes so it uses regular FAT)
+    let sectorSize = 512
+    let wbPaddedSize = max(4096, ((workbook.count + sectorSize - 1) / sectorSize) * sectorSize)
+    let wbSectorCount = wbPaddedSize / sectorSize
+
+    var header = Data(count: sectorSize)
+    let magic: [UInt8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+    header.replaceSubrange(0..<8, with: magic)
+    header.replaceSubrange(24..<26, with: u16(0x003E))
+    header.replaceSubrange(26..<28, with: u16(0x0003))
+    header.replaceSubrange(28..<30, with: u16(0xFFFE))
+    header.replaceSubrange(30..<32, with: u16(9)) // 512-byte sectors
+    header.replaceSubrange(32..<34, with: u16(6)) // 64-byte mini-sectors
+    header.replaceSubrange(44..<48, with: u32(1)) // 1 FAT sector
+    header.replaceSubrange(48..<52, with: u32(1)) // first dir sector = 1
+    header.replaceSubrange(56..<60, with: u32(4096)) // mini stream cutoff
+    header.replaceSubrange(60..<64, with: u32(0xFFFFFFFE)) // no miniFAT
+    header.replaceSubrange(64..<68, with: u32(0))
+    header.replaceSubrange(68..<72, with: u32(0xFFFFFFFE)) // no DIFAT
+    header.replaceSubrange(72..<76, with: u32(0))
+    for i in 0..<109 {
+        header.replaceSubrange((76 + i * 4)..<(80 + i * 4), with: u32(i == 0 ? 0 : 0xFFFFFFFF))
+    }
+
+    var fatSector = Data(count: sectorSize)
+    for i in 0..<(sectorSize / 4) {
+        let entry: UInt32
+        if i == 0 { entry = 0xFFFFFFFD } // FATSECT
+        else if i == 1 { entry = 0xFFFFFFFE } // Directory EOC
+        else if i >= 2 && i < 2 + wbSectorCount - 1 { entry = UInt32(i + 1) }
+        else if i == 2 + wbSectorCount - 1 { entry = 0xFFFFFFFE } // Workbook EOC
+        else { entry = 0xFFFFFFFF }
+        fatSector.replaceSubrange((i * 4)..<(i * 4 + 4), with: u32(entry))
+    }
+
+    var dirSector = Data(count: sectorSize)
+    func writeDirEntry(slot: Int, name: String, objectType: UInt8, startSector: UInt32, size: UInt32) {
+        let off = slot * 128
+        let nameBytes = utf16LE(name) + Data([0, 0])
+        dirSector.replaceSubrange(off..<(off + nameBytes.count), with: nameBytes)
+        dirSector.replaceSubrange((off + 64)..<(off + 66), with: u16(UInt16(nameBytes.count)))
+        dirSector[off + 66] = objectType
+        dirSector.replaceSubrange((off + 116)..<(off + 120), with: u32(startSector))
+        dirSector.replaceSubrange((off + 120)..<(off + 124), with: u32(size))
+    }
+    writeDirEntry(slot: 0, name: "Root Entry", objectType: 5, startSector: 0xFFFFFFFE, size: 0)
+    writeDirEntry(slot: 1, name: "Workbook", objectType: 2, startSector: 2, size: UInt32(workbook.count))
+
+    var wbSectors = workbook
+    wbSectors.append(Data(count: wbPaddedSize - workbook.count))
+
+    var oleFile = Data()
+    oleFile.append(header)
+    oleFile.append(fatSector)
+    oleFile.append(dirSector)
+    oleFile.append(wbSectors)
+
+    let extracted = SpreadsheetExtractor.extract(oleFile, filename: "2026级动物医学2班课表.xls")
+    #expect(extracted != nil)
+    #expect(extracted!.contains("[工作表: 课表]"))
+    #expect(extracted!.contains("B=星期一"))
+    #expect(extracted!.contains("A=12"))
+    #expect(extracted!.contains("B=动物解剖与组织胚胎学"))
+    #expect(extracted!.contains("C=启真楼_201"))
+}
+
+@Test func encodesDeepSeekFlatFileIDAndSelectsPurpose() throws {
+    let uploaded = ChatFile(filename: "课表.xls", mimeType: "application/vnd.ms-excel", data: Data(), fileID: "file-api-test123")
+    let msg = ChatMessage(role: "user", content: "请识别表格", files: [uploaded])
+
+    let encoder = JSONEncoder()
+    encoder.userInfo[ChatMessage.flatFilePartKey] = true
+    let encoded = try encoder.encode(msg)
+    let jsonObj = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+    let parts = jsonObj["content"] as! [[String: Any]]
+    #expect(parts.count == 2)
+    #expect(parts[1]["type"] as? String == "file")
+    #expect(parts[1]["file_id"] as? String == "file-api-test123")
+    #expect(parts[1]["file"] == nil)
+    #expect(parts[1]["filename"] == nil)
+
+    let decoded = try JSONDecoder().decode(ChatMessage.self, from: encoded)
+    #expect(decoded.files.first?.fileID == "file-api-test123")
+
+    #expect(ChatFile.deepSeekFilesPurpose(filename: "2026课表.pdf", mimeType: "application/pdf") == "rich_layout_recognition")
+    #expect(ChatFile.deepSeekFilesPurpose(filename: "2026课表.docx", mimeType: "application/octet-stream") == "rich_layout_recognition")
+    #expect(ChatFile.deepSeekFilesPurpose(filename: "2026课表.xls", mimeType: "application/vnd.ms-excel") == "user_data")
+    #expect(ChatFile.deepSeekFilesPurpose(filename: "2026课表.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") == "user_data")
+    #expect(ChatFile.deepSeekFilesEndpoint(for: URL(string: "https://api.deepseek.com/chat/completions")!)?.absoluteString == "https://api.deepseek.com/files")
+    #expect(ChatFile.deepSeekFilesEndpoint(for: URL(string: "https://api.openai.com/v1/chat/completions")!) == nil)
+}
+
+@Test func reportsMergedCourseConflictDetails() {
+    let courseA = Course(
+        name: "中华民族共同体概论",
+        schedules: [
+            CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: Array(1...8)),
+            CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: Array(9...16))
+        ]
+    )
+    let courseB = Course(
+        name: "大学英语（二）",
+        schedules: [
+            CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: Array(1...18))
+        ]
+    )
+    let courseC = Course(
+        name: "实验动物学",
+        schedules: [
+            CourseSchedule(weekday: 3, periods: [5, 6], weekPattern: [9, 11, 13, 15])
+        ]
+    )
+    let courseD = Course(
+        name: "无冲突双周课",
+        schedules: [
+            CourseSchedule(weekday: 3, periods: [5, 6], weekPattern: [10, 12, 14, 16])
+        ]
+    )
+
+    let conflicts = ScheduleEngine.conflicts(courses: [courseA, courseB, courseC, courseD])
+    #expect(conflicts.count == 1)
+    #expect(ScheduleEngine.conflictCount(courses: [courseA, courseB, courseC, courseD]) == 1)
+    #expect(conflicts[0].title == "中华民族共同体概论 × 大学英语（二）")
+    #expect(conflicts[0].detail == "周一 第1-2节（第1-16周）")
+}
+

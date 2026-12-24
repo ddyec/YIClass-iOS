@@ -55,8 +55,11 @@ public enum SpreadsheetExtractor {
             return nil
         }
 
-        // Reject legacy binary OLE2 .xls (let caller hand raw file to AI)
+        // 2. Legacy binary OLE2 .xls (BIFF8 / BIFF5)
         if data.starts(with: [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+            if let extracted = extractBinaryXLS(data) {
+                return truncate(extracted)
+            }
             return nil
         }
 
@@ -705,5 +708,647 @@ public enum SpreadsheetExtractor {
             }
         }
         return formatSheet(name: nil, rows: rows)
+    }
+
+    // MARK: - Legacy Binary OLE2 .xls (CFBF + BIFF8 / BIFF5)
+
+    private static let maxOLEStreamBytes = 32_000_000
+    private static let maxBIFFSharedStrings = 200_000
+    private static let cfbfEndOfChain: UInt32 = 0xFFFFFFFE
+    private static let cfbfFreeSect: UInt32 = 0xFFFFFFFF
+    private static let cfbfSpecialStart: UInt32 = 0xFFFFFFFC
+
+    private static func extractBinaryXLS(_ data: Data) -> String? {
+        let normalized = data.startIndex == 0 ? data : Data(data)
+        guard let workbook = extractOLEWorkbookStream(normalized) else { return nil }
+        return parseBIFFWorkbook(workbook)
+    }
+
+    private static func extractOLEWorkbookStream(_ data: Data) -> Data? {
+        guard data.count >= 512,
+              let sectorShift = readUInt16LE(data, at: 30),
+              let miniSectorShift = readUInt16LE(data, at: 32),
+              sectorShift >= 9, sectorShift <= 16,
+              miniSectorShift >= 4, miniSectorShift <= sectorShift,
+              let firstDirSector = readUInt32LE(data, at: 48),
+              let miniStreamCutoff = readUInt32LE(data, at: 56),
+              let firstMiniFATSector = readUInt32LE(data, at: 60),
+              let numMiniFATSectors = readUInt32LE(data, at: 64),
+              let firstDIFATSector = readUInt32LE(data, at: 68),
+              let numDIFATSectors = readUInt32LE(data, at: 72) else {
+            return nil
+        }
+
+        let sectorSize = 1 << Int(sectorShift)
+        let miniSectorSize = 1 << Int(miniSectorShift)
+        guard data.count >= sectorSize else { return nil }
+
+        // 1. Collect FAT sector indices from header DIFAT (109 entries) + chained DIFAT sectors.
+        var fatSectorIDs: [UInt32] = []
+        fatSectorIDs.reserveCapacity(128)
+        for i in 0..<109 {
+            guard let id = readUInt32LE(data, at: 76 + i * 4) else { break }
+            if id < cfbfSpecialStart {
+                fatSectorIDs.append(id)
+            }
+        }
+        var difatSector = firstDIFATSector
+        var difatVisited = Set<UInt32>()
+        let difatLimit = min(Int(numDIFATSectors), 256)
+        let entriesPerDIFAT = (sectorSize / 4) - 1
+        for _ in 0..<difatLimit {
+            guard difatSector < cfbfSpecialStart, !difatVisited.contains(difatSector) else { break }
+            difatVisited.insert(difatSector)
+            let base = (Int(difatSector) + 1) * sectorSize
+            guard base >= 0, base + sectorSize <= data.count else { break }
+            for i in 0..<entriesPerDIFAT {
+                if let id = readUInt32LE(data, at: base + i * 4), id < cfbfSpecialStart {
+                    fatSectorIDs.append(id)
+                }
+            }
+            guard let next = readUInt32LE(data, at: base + entriesPerDIFAT * 4) else { break }
+            difatSector = next
+        }
+        guard !fatSectorIDs.isEmpty else { return nil }
+
+        // 2. Build FAT table.
+        var fat: [UInt32] = []
+        fat.reserveCapacity(fatSectorIDs.count * (sectorSize / 4))
+        for sectorID in fatSectorIDs {
+            let base = (Int(sectorID) + 1) * sectorSize
+            guard base >= 0, base + sectorSize <= data.count else { continue }
+            for i in 0..<(sectorSize / 4) {
+                fat.append(readUInt32LE(data, at: base + i * 4) ?? cfbfFreeSect)
+            }
+        }
+        guard !fat.isEmpty else { return nil }
+
+        // 3. Read Directory stream.
+        guard let dirBytes = readCFBFChain(
+            startSector: firstDirSector,
+            table: fat,
+            sectorSize: sectorSize,
+            source: data,
+            baseOffset: sectorSize,
+            maxBytes: 8_000_000
+        ) else { return nil }
+
+        struct DirEntry {
+            let name: String
+            let objectType: UInt8
+            let startSector: UInt32
+            let size: Int
+        }
+        var rootEntry: DirEntry?
+        var workbookEntry: DirEntry?
+        let entryCount = dirBytes.count / 128
+        for i in 0..<entryCount {
+            let off = i * 128
+            let objectType = dirBytes[off + 66]
+            guard objectType == 2 || objectType == 5 else { continue }
+            let rawNameLen = Int(readUInt16LE(dirBytes, at: off + 64) ?? 0)
+            let clampedNameLen = min(max(rawNameLen, 0), 64)
+            let charBytesLen = clampedNameLen >= 2 ? clampedNameLen - 2 : clampedNameLen
+            let nameData = dirBytes.subdata(in: off..<(off + charBytesLen))
+            let name = String(data: nameData, encoding: .utf16LittleEndian) ?? ""
+            let startSector = readUInt32LE(dirBytes, at: off + 116) ?? cfbfEndOfChain
+            let sizeLow = UInt64(readUInt32LE(dirBytes, at: off + 120) ?? 0)
+            let sizeHigh = sectorSize >= 4096 ? UInt64(readUInt32LE(dirBytes, at: off + 124) ?? 0) : 0
+            let size64 = sizeLow | (sizeHigh << 32)
+            guard size64 <= UInt64(maxOLEStreamBytes) else { continue }
+            let entry = DirEntry(name: name, objectType: objectType, startSector: startSector, size: Int(size64))
+            if objectType == 5 && rootEntry == nil {
+                rootEntry = entry
+            } else if objectType == 2 {
+                let lower = name.lowercased()
+                if lower == "workbook" {
+                    workbookEntry = entry
+                } else if lower == "book" && workbookEntry == nil {
+                    workbookEntry = entry
+                }
+            }
+        }
+
+        guard let target = workbookEntry, target.size > 0 else { return nil }
+
+        // 4. Read Workbook stream from either MiniStream or regular FAT.
+        if UInt32(target.size) < miniStreamCutoff,
+           let root = rootEntry,
+           root.startSector < cfbfSpecialStart,
+           firstMiniFATSector < cfbfSpecialStart,
+           numMiniFATSectors > 0,
+           let miniStreamRaw = readCFBFChain(
+               startSector: root.startSector,
+               table: fat,
+               sectorSize: sectorSize,
+               source: data,
+               baseOffset: sectorSize,
+               maxBytes: min(max(root.size, sectorSize), maxOLEStreamBytes)
+           ),
+           let miniFATRaw = readCFBFChain(
+               startSector: firstMiniFATSector,
+               table: fat,
+               sectorSize: sectorSize,
+               source: data,
+               baseOffset: sectorSize,
+               maxBytes: min(Int(numMiniFATSectors) * sectorSize, 4_000_000)
+           ) {
+            let miniStream = miniStreamRaw.prefix(root.size)
+            var miniFAT: [UInt32] = []
+            miniFAT.reserveCapacity(miniFATRaw.count / 4)
+            for i in 0..<(miniFATRaw.count / 4) {
+                miniFAT.append(readUInt32LE(miniFATRaw, at: i * 4) ?? cfbfFreeSect)
+            }
+            if let stream = readCFBFChain(
+                startSector: target.startSector,
+                table: miniFAT,
+                sectorSize: miniSectorSize,
+                source: Data(miniStream),
+                baseOffset: 0,
+                maxBytes: target.size
+            ) {
+                return Data(stream.prefix(target.size))
+            }
+        }
+
+        guard let stream = readCFBFChain(
+            startSector: target.startSector,
+            table: fat,
+            sectorSize: sectorSize,
+            source: data,
+            baseOffset: sectorSize,
+            maxBytes: target.size
+        ) else { return nil }
+        return Data(stream.prefix(target.size))
+    }
+
+    private static func readCFBFChain(
+        startSector: UInt32,
+        table: [UInt32],
+        sectorSize: Int,
+        source: Data,
+        baseOffset: Int,
+        maxBytes: Int
+    ) -> Data? {
+        guard startSector < cfbfSpecialStart else { return nil }
+        var output = Data()
+        output.reserveCapacity(min(maxBytes, 65_536))
+        var sector = startSector
+        var visited = Set<UInt32>()
+        let maxSectors = (maxBytes / max(sectorSize, 1)) + 4
+
+        while sector < cfbfSpecialStart && visited.count < maxSectors {
+            guard !visited.contains(sector) else { break }
+            visited.insert(sector)
+            let offset = baseOffset + Int(sector) * sectorSize
+            guard offset >= 0, offset < source.count else { break }
+            let end = min(offset + sectorSize, source.count)
+            output.append(source[offset..<end])
+            if output.count >= maxBytes {
+                break
+            }
+            let idx = Int(sector)
+            guard idx >= 0, idx < table.count else { break }
+            sector = table[idx]
+        }
+        return output.isEmpty ? nil : output
+    }
+
+    private struct BIFFRecord {
+        let id: UInt16
+        let offset: Int
+        let payload: Data
+    }
+
+    private struct BIFFChunkReader {
+        let chunks: [Data]
+        var chunkIndex = 0
+        var offset = 0
+
+        var hasMore: Bool {
+            while chunkIndex < chunks.count {
+                if offset < chunks[chunkIndex].count { return true }
+                return chunkIndex + 1 < chunks.count
+            }
+            return false
+        }
+
+        mutating func advanceIfAtEnd() -> Bool {
+            while chunkIndex < chunks.count && offset >= chunks[chunkIndex].count {
+                chunkIndex += 1
+                offset = 0
+            }
+            return chunkIndex < chunks.count
+        }
+
+        mutating func readByte() -> UInt8? {
+            guard advanceIfAtEnd() else { return nil }
+            let b = chunks[chunkIndex][offset]
+            offset += 1
+            return b
+        }
+
+        mutating func readUInt16() -> UInt16? {
+            guard let lo = readByte(), let hi = readByte() else { return nil }
+            return UInt16(lo) | (UInt16(hi) << 8)
+        }
+
+        mutating func readUInt32() -> UInt32? {
+            guard let b0 = readByte(), let b1 = readByte(), let b2 = readByte(), let b3 = readByte() else { return nil }
+            return UInt32(b0) | (UInt32(b1) << 8) | (UInt32(b2) << 16) | (UInt32(b3) << 24)
+        }
+
+        mutating func skipBytes(_ count: Int) {
+            var remaining = count
+            while remaining > 0 {
+                guard advanceIfAtEnd() else { return }
+                let avail = chunks[chunkIndex].count - offset
+                let take = min(avail, remaining)
+                offset += take
+                remaining -= take
+            }
+        }
+
+        mutating func readBIFF8String() -> String? {
+            guard let charCount = readUInt16(), let flags = readByte() else { return nil }
+            var isUTF16 = (flags & 0x01) != 0
+            let hasRichText = (flags & 0x08) != 0
+            let hasPhonetic = (flags & 0x04) != 0
+            let rtRuns = hasRichText ? Int(readUInt16() ?? 0) : 0
+            let extSize = hasPhonetic ? Int(readUInt32() ?? 0) : 0
+
+            var utf16Units: [UInt16] = []
+            utf16Units.reserveCapacity(Int(charCount))
+            var remaining = Int(charCount)
+
+            while remaining > 0 {
+                if chunkIndex < chunks.count && offset >= chunks[chunkIndex].count {
+                    chunkIndex += 1
+                    offset = 0
+                    guard chunkIndex < chunks.count else { break }
+                    // Crossing into a CONTINUE record mid-string starts with a 1-byte compression flag.
+                    if offset < chunks[chunkIndex].count {
+                        let contFlags = chunks[chunkIndex][offset]
+                        offset += 1
+                        isUTF16 = (contFlags & 0x01) != 0
+                    }
+                }
+                guard chunkIndex < chunks.count else { break }
+                let avail = chunks[chunkIndex].count - offset
+                if avail <= 0 { continue }
+
+                if isUTF16 {
+                    let charsHere = min(remaining, avail / 2)
+                    if charsHere == 0 {
+                        // Odd trailing byte before CONTINUE boundary
+                        offset = chunks[chunkIndex].count
+                        continue
+                    }
+                    for _ in 0..<charsHere {
+                        let lo = UInt16(chunks[chunkIndex][offset])
+                        let hi = UInt16(chunks[chunkIndex][offset + 1])
+                        utf16Units.append(lo | (hi << 8))
+                        offset += 2
+                    }
+                    remaining -= charsHere
+                } else {
+                    let charsHere = min(remaining, avail)
+                    for _ in 0..<charsHere {
+                        utf16Units.append(UInt16(chunks[chunkIndex][offset]))
+                        offset += 1
+                    }
+                    remaining -= charsHere
+                }
+            }
+
+            if rtRuns > 0 { skipBytes(rtRuns * 4) }
+            if extSize > 0 { skipBytes(extSize) }
+            return String(decoding: utf16Units, as: UTF16.self)
+        }
+    }
+
+    private static func parseBIFFWorkbook(_ data: Data) -> String? {
+        var records: [BIFFRecord] = []
+        records.reserveCapacity(512)
+        var pos = 0
+        while pos + 4 <= data.count {
+            guard let id = readUInt16LE(data, at: pos),
+                  let len = readUInt16LE(data, at: pos + 2) else { break }
+            let payloadStart = pos + 4
+            let payloadEnd = payloadStart + Int(len)
+            guard payloadEnd <= data.count else { break }
+            records.append(BIFFRecord(id: id, offset: pos, payload: data.subdata(in: payloadStart..<payloadEnd)))
+            pos = payloadEnd
+        }
+        guard !records.isEmpty else { return nil }
+
+        // Parse workbook globals (first BOF..EOF).
+        var isBIFF8 = true
+        var codepage: UInt16 = 936
+        var sharedStrings: [String] = []
+        var boundSheets: [(name: String, offset: Int)] = []
+
+        var idx = 0
+        var inGlobals = false
+        while idx < records.count {
+            let rec = records[idx]
+            if rec.id == 0x0809 { // BOF
+                if inGlobals { break }
+                if let version = readUInt16LE(rec.payload, at: 0) {
+                    isBIFF8 = version >= 0x0600
+                }
+                inGlobals = true
+            } else if rec.id == 0x000A && inGlobals { // EOF
+                idx += 1
+                break
+            } else if rec.id == 0x0042, let cp = readUInt16LE(rec.payload, at: 0) { // CODEPAGE
+                codepage = cp
+            } else if rec.id == 0x0085, rec.payload.count >= 8 { // BOUNDSHEET
+                let sheetOffset = Int(readUInt32LE(rec.payload, at: 0) ?? 0)
+                let sheetType = rec.payload[5]
+                if sheetType == 0x00 { // Worksheet
+                    let name = readBIFFShortString(rec.payload, at: 6, isBIFF8: isBIFF8, codepage: codepage) ?? ""
+                    boundSheets.append((name: name, offset: sheetOffset))
+                }
+            } else if rec.id == 0x00FC { // SST
+                var chunks = [rec.payload]
+                var nextIdx = idx + 1
+                while nextIdx < records.count && records[nextIdx].id == 0x003C { // CONTINUE
+                    chunks.append(records[nextIdx].payload)
+                    nextIdx += 1
+                }
+                sharedStrings = parseBIFFSharedStrings(chunks: chunks)
+                idx = nextIdx - 1
+            }
+            idx += 1
+        }
+
+        // Map byte offset -> record index for BOUNDSHEET jumps.
+        var offsetToIndex: [Int: Int] = [:]
+        offsetToIndex.reserveCapacity(records.count)
+        for (i, rec) in records.enumerated() {
+            offsetToIndex[rec.offset] = i
+        }
+
+        var sheetStarts: [(name: String?, startIndex: Int)] = []
+        for sheet in boundSheets {
+            if let start = offsetToIndex[sheet.offset] {
+                sheetStarts.append((sheet.name.isEmpty ? nil : sheet.name, start))
+            }
+        }
+        if sheetStarts.isEmpty {
+            // Fallback: scan all worksheet BOF substreams (substream type 0x0010).
+            for i in idx..<records.count {
+                let rec = records[i]
+                if rec.id == 0x0809, let subType = readUInt16LE(rec.payload, at: 2), subType == 0x0010 {
+                    sheetStarts.append((nil, i))
+                }
+            }
+        }
+        guard !sheetStarts.isEmpty else { return nil }
+
+        var sections: [String] = []
+        for (sheetIndex, sheet) in sheetStarts.enumerated() {
+            let rows = parseBIFFWorksheet(
+                records: records,
+                startIndex: sheet.startIndex,
+                sharedStrings: sharedStrings,
+                isBIFF8: isBIFF8,
+                codepage: codepage
+            )
+            let sheetName = sheet.name ?? (sheetStarts.count > 1 ? "Sheet\(sheetIndex + 1)" : nil)
+            if let formatted = formatSheet(name: sheetName, rows: rows) {
+                sections.append(formatted)
+            }
+        }
+        guard !sections.isEmpty else { return nil }
+        return sections.joined(separator: "\n\n")
+    }
+
+    private static func parseBIFFSharedStrings(chunks: [Data]) -> [String] {
+        var reader = BIFFChunkReader(chunks: chunks)
+        guard reader.readUInt32() != nil,
+              let uniqueCount = reader.readUInt32() else { return [] }
+        let limit = min(Int(uniqueCount), maxBIFFSharedStrings)
+        var strings: [String] = []
+        strings.reserveCapacity(min(limit, 4096))
+        for _ in 0..<limit {
+            guard let s = reader.readBIFF8String() else { break }
+            strings.append(s)
+        }
+        return strings
+    }
+
+    private static func parseBIFFWorksheet(
+        records: [BIFFRecord],
+        startIndex: Int,
+        sharedStrings: [String],
+        isBIFF8: Bool,
+        codepage: UInt16
+    ) -> [(rowNumber: Int, cells: [(column: Int, value: String)])] {
+        var rowMap: [Int: [(Int, String)]] = [:]
+        var depth = 0
+        var i = startIndex
+        while i < records.count {
+            let rec = records[i]
+            if rec.id == 0x0809 { // BOF
+                depth += 1
+                i += 1
+                continue
+            }
+            if rec.id == 0x000A { // EOF
+                depth -= 1
+                if depth <= 0 { break }
+                i += 1
+                continue
+            }
+            // Skip nested substreams (e.g., embedded charts).
+            guard depth == 1 else { i += 1; continue }
+
+            switch rec.id {
+            case 0x00FD: // LABELSST
+                if rec.payload.count >= 10,
+                   let row = readUInt16LE(rec.payload, at: 0),
+                   let col = readUInt16LE(rec.payload, at: 2),
+                   let sstIdx = readUInt32LE(rec.payload, at: 6),
+                   Int(col) < maxColumnCount,
+                   Int(sstIdx) < sharedStrings.count {
+                    rowMap[Int(row) + 1, default: []].append((Int(col), sharedStrings[Int(sstIdx)]))
+                }
+            case 0x0204, 0x00D6: // LABEL / RSTRING
+                if rec.payload.count >= 8,
+                   let row = readUInt16LE(rec.payload, at: 0),
+                   let col = readUInt16LE(rec.payload, at: 2),
+                   Int(col) < maxColumnCount,
+                   let value = readBIFFLongString(rec.payload, at: 6, isBIFF8: isBIFF8, codepage: codepage) {
+                    rowMap[Int(row) + 1, default: []].append((Int(col), value))
+                }
+            case 0x0203: // NUMBER
+                if rec.payload.count >= 14,
+                   let row = readUInt16LE(rec.payload, at: 0),
+                   let col = readUInt16LE(rec.payload, at: 2),
+                   Int(col) < maxColumnCount,
+                   let num = readDoubleLE(rec.payload, at: 6) {
+                    rowMap[Int(row) + 1, default: []].append((Int(col), formatExcelNumber(num)))
+                }
+            case 0x027E: // RK
+                if rec.payload.count >= 10,
+                   let row = readUInt16LE(rec.payload, at: 0),
+                   let col = readUInt16LE(rec.payload, at: 2),
+                   let rk = readUInt32LE(rec.payload, at: 6),
+                   Int(col) < maxColumnCount {
+                    rowMap[Int(row) + 1, default: []].append((Int(col), formatExcelNumber(decodeRK(rk))))
+                }
+            case 0x00BD: // MULRK
+                if rec.payload.count >= 12,
+                   let row = readUInt16LE(rec.payload, at: 0),
+                   let firstCol = readUInt16LE(rec.payload, at: 2),
+                   let lastCol = readUInt16LE(rec.payload, at: rec.payload.count - 2),
+                   lastCol >= firstCol {
+                    let count = Int(lastCol - firstCol) + 1
+                    for k in 0..<count {
+                        let col = Int(firstCol) + k
+                        guard col < maxColumnCount else { break }
+                        let rkOffset = 4 + k * 6 + 2
+                        guard let rk = readUInt32LE(rec.payload, at: rkOffset) else { break }
+                        rowMap[Int(row) + 1, default: []].append((col, formatExcelNumber(decodeRK(rk))))
+                    }
+                }
+            case 0x0006: // FORMULA
+                if rec.payload.count >= 14,
+                   let row = readUInt16LE(rec.payload, at: 0),
+                   let col = readUInt16LE(rec.payload, at: 2),
+                   Int(col) < maxColumnCount {
+                    if rec.payload[12] == 0xFF && rec.payload[13] == 0xFF {
+                        let tag = rec.payload[6]
+                        if tag == 0x00 {
+                            // Cached string result lives in a subsequent STRING (0x0207) record.
+                            var lookahead = i + 1
+                            while lookahead < records.count && lookahead <= i + 3 {
+                                let nextRec = records[lookahead]
+                                if nextRec.id == 0x0207 { // STRING
+                                    if let value = readBIFFLongString(nextRec.payload, at: 0, isBIFF8: isBIFF8, codepage: codepage) {
+                                        rowMap[Int(row) + 1, default: []].append((Int(col), value))
+                                    }
+                                    i = lookahead
+                                    break
+                                } else if nextRec.id == 0x04BC || nextRec.id == 0x0221 || nextRec.id == 0x0236 {
+                                    // SHRFMLA / ARRAY / TABLE may sit between FORMULA and STRING
+                                    lookahead += 1
+                                } else {
+                                    break
+                                }
+                            }
+                        } else if tag == 0x01 {
+                            rowMap[Int(row) + 1, default: []].append((Int(col), rec.payload[8] != 0 ? "TRUE" : "FALSE"))
+                        }
+                    } else if let num = readDoubleLE(rec.payload, at: 6) {
+                        rowMap[Int(row) + 1, default: []].append((Int(col), formatExcelNumber(num)))
+                    }
+                }
+            default:
+                break
+            }
+            i += 1
+        }
+
+        return rowMap.keys.sorted().map { rowNumber in
+            (rowNumber, rowMap[rowNumber] ?? [])
+        }
+    }
+
+    private static func readBIFFShortString(_ data: Data, at offset: Int, isBIFF8: Bool, codepage: UInt16) -> String? {
+        guard offset < data.count else { return nil }
+        let charCount = Int(data[offset])
+        if isBIFF8 {
+            guard offset + 2 <= data.count else { return nil }
+            let isUTF16 = (data[offset + 1] & 0x01) != 0
+            let byteCount = charCount * (isUTF16 ? 2 : 1)
+            guard offset + 2 + byteCount <= data.count else { return nil }
+            let slice = data.subdata(in: (offset + 2)..<(offset + 2 + byteCount))
+            if isUTF16 {
+                return String(data: slice, encoding: .utf16LittleEndian)
+            }
+            return String(data: slice, encoding: .isoLatin1)
+        } else {
+            guard offset + 1 + charCount <= data.count else { return nil }
+            return decodeCodepageBytes(data.subdata(in: (offset + 1)..<(offset + 1 + charCount)), codepage: codepage)
+        }
+    }
+
+    private static func readBIFFLongString(_ data: Data, at offset: Int, isBIFF8: Bool, codepage: UInt16) -> String? {
+        guard let charCount16 = readUInt16LE(data, at: offset) else { return nil }
+        let charCount = Int(charCount16)
+        if isBIFF8 {
+            guard offset + 3 <= data.count else { return nil }
+            let flags = data[offset + 2]
+            let isUTF16 = (flags & 0x01) != 0
+            var cursor = offset + 3
+            if (flags & 0x08) != 0 { cursor += 2 }
+            if (flags & 0x04) != 0 { cursor += 4 }
+            let byteCount = charCount * (isUTF16 ? 2 : 1)
+            guard cursor + byteCount <= data.count else { return nil }
+            let slice = data.subdata(in: cursor..<(cursor + byteCount))
+            if isUTF16 {
+                return String(data: slice, encoding: .utf16LittleEndian)
+            }
+            return String(data: slice, encoding: .isoLatin1)
+        } else {
+            guard offset + 2 + charCount <= data.count else { return nil }
+            return decodeCodepageBytes(data.subdata(in: (offset + 2)..<(offset + 2 + charCount)), codepage: codepage)
+        }
+    }
+
+    private static func decodeCodepageBytes(_ data: Data, codepage: UInt16) -> String? {
+        if codepage == 65001, let s = String(data: data, encoding: .utf8) { return s }
+        if codepage == 1200, let s = String(data: data, encoding: .utf16LittleEndian) { return s }
+        #if canImport(CoreFoundation)
+        let cfEncoding: CFStringEncoding?
+        switch codepage {
+        case 936: cfEncoding = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        case 950: cfEncoding = CFStringEncoding(CFStringEncodings.big5.rawValue)
+        case 932: cfEncoding = CFStringEncoding(CFStringEncodings.shiftJIS.rawValue)
+        case 949: cfEncoding = CFStringEncoding(CFStringEncodings.EUC_KR.rawValue)
+        case 1252: cfEncoding = CFStringEncoding(CFStringEncodings.windowsLatin1.rawValue)
+        default: cfEncoding = nil
+        }
+        if let cfEncoding {
+            let nsEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
+            if let s = String(data: data, encoding: nsEnc) { return s }
+        }
+        #endif
+        return decodeText(data) ?? String(data: data, encoding: .isoLatin1)
+    }
+
+    private static func readDoubleLE(_ data: Data, at offset: Int) -> Double? {
+        guard offset >= 0, offset + 8 <= data.count else { return nil }
+        var bits: UInt64 = 0
+        for i in 0..<8 {
+            bits |= UInt64(data[offset + i]) << (UInt64(i) * 8)
+        }
+        return Double(bitPattern: bits)
+    }
+
+    private static func decodeRK(_ rk: UInt32) -> Double {
+        let isDiv100 = (rk & 0x01) != 0
+        let isInt = (rk & 0x02) != 0
+        var value: Double
+        if isInt {
+            let signed = Int32(bitPattern: rk) >> 2
+            value = Double(signed)
+        } else {
+            let bits = UInt64(rk & 0xFFFFFFFC) << 32
+            value = Double(bitPattern: bits)
+        }
+        if isDiv100 { value /= 100.0 }
+        return value
+    }
+
+    private static func formatExcelNumber(_ value: Double) -> String {
+        guard value.isFinite else { return "" }
+        if value.rounded(.towardZero) == value && abs(value) < 1e15 {
+            return String(Int64(value))
+        }
+        return String(value)
     }
 }

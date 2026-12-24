@@ -3,7 +3,12 @@ import UIKit
 import YIClassCore
 
 private enum ScheduleMode: String, CaseIterable { case week = "周", day = "日", list = "列表" }
-private struct CourseSelection: Identifiable { let course: Course; var id: UUID { course.id } }
+private struct CourseSelection: Identifiable {
+    let id = UUID()
+    let course: Course
+    var weekday: Int? = nil
+    var periods: [Int]? = nil
+}
 
 struct ScheduleView: View {
     var bottomNavigationInset: CGFloat = 0
@@ -26,7 +31,10 @@ struct ScheduleView: View {
                 VStack(spacing: 12) {
                     controls.padding(.horizontal, 16)
                     if mode == .day {
-                        DayTimelineView(date: selectedDate, bottomInset: bottomNavigationInset) { selection = CourseSelection(course: $0) }
+                        DayTimelineView(date: selectedDate, bottomInset: bottomNavigationInset) {
+                            let weekday = (Calendar.current.component(.weekday, from: selectedDate) + 5) % 7 + 1
+                            selection = CourseSelection(course: $0, weekday: weekday)
+                        }
                     } else if store.table.courses.isEmpty {
                         ScrollView {
                             ContentUnavailableView {
@@ -40,7 +48,9 @@ struct ScheduleView: View {
 
                             .contentMargins(.bottom, bottomNavigationInset, for: .scrollContent)
                     } else if mode == .week {
-                        WeekGrid(table: store.table, profile: store.profile, week: week, bottomNavigationInset: bottomNavigationInset, bottomNavigationTop: bottomNavigationTop) { selection = CourseSelection(course: $0) }
+                        WeekGrid(table: store.table, profile: store.profile, week: week, bottomNavigationInset: bottomNavigationInset, bottomNavigationTop: bottomNavigationTop) { block in
+                            selection = CourseSelection(course: block.course, weekday: block.weekday, periods: Array(block.first...block.last))
+                        }
                     } else {
                         agenda
                     }
@@ -66,7 +76,15 @@ struct ScheduleView: View {
             }
             .sheet(isPresented: $choosingDate) { dateCalendar }
             .sheet(isPresented: $newCourse) { CourseEditor(tableID: store.table.id, course: nil) }
-            .sheet(item: $selection) { CourseEditor(tableID: store.table.id, course: $0.course) }
+            .sheet(item: $selection) { item in
+                CourseDetailSheet(
+                    tableID: store.table.id,
+                    courseID: item.course.id,
+                    initialCourse: item.course,
+                    focusedWeekday: item.weekday,
+                    focusedPeriods: item.periods
+                )
+            }
             .alert("新建课表", isPresented: $newTable) {
                 TextField("课表名称", text: $tableName)
                 Button("取消", role: .cancel) {}
@@ -145,7 +163,9 @@ struct ScheduleView: View {
                     let courses = blocks.filter { $0.weekday == weekday }
                     if courses.isEmpty { Text("当天暂无课程").foregroundStyle(Color.secondary) }
                     ForEach(courses) { block in
-                        Button { selection = CourseSelection(course: block.course) } label: {
+                        Button {
+                            selection = CourseSelection(course: block.course, weekday: block.weekday, periods: Array(block.first...block.last))
+                        } label: {
                             HStack(spacing: 12) {
                                 RoundedRectangle(cornerRadius: 3).fill(Color(argb: block.course.color)).frame(width: 4)
                                 VStack(alignment: .leading, spacing: 5) {
@@ -168,7 +188,7 @@ struct ScheduleView: View {
                             Button { selection = CourseSelection(course: course) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(course.name).foregroundStyle(Color.primary)
-                                    Text("第 \((course.unscheduledWeeks ?? []).map(String.init).joined(separator: ",")) 周 · \(course.location)")
+                                    Text("第 \(CourseConflictSlot.formatRanges(course.unscheduledWeeks ?? [])) 周 · \(course.location)")
                                         .font(.caption).foregroundStyle(Color.secondary)
                                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain)
@@ -203,7 +223,7 @@ struct WeekGrid: View {
     let week: Int
     var bottomNavigationInset: CGFloat = 0
     var bottomNavigationTop: CGFloat?
-    let onSelect: (Course) -> Void
+    let onSelect: (CourseBlock) -> Void
     @ScaledMetric(relativeTo: .body) private var minimumRowHeight: CGFloat = 44
     @ScaledMetric(relativeTo: .body) private var minimumWidth: CGFloat = 44
     @ScaledMetric(relativeTo: .body) private var sessionGap: CGFloat = 20
@@ -322,7 +342,7 @@ struct WeekGrid: View {
                 let group = groups[index]
                 ForEach(Array(group.enumerated()), id: \.element.id) { lane, block in
                     let laneWidth = width / CGFloat(group.count)
-                    Button { onSelect(block.course) } label: {
+                    Button { onSelect(block) } label: {
                         CourseTile(block: block, conflict: group.count > 1)
                     }
                     .buttonStyle(.plain)

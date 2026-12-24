@@ -89,7 +89,20 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
             try Task.checkCancellation()
             return try AssistantReply.parse(response.content, table: table, profile: profile)
         case .remote:
+            let key = try APIKeyStore.read()
             var turns = [ChatMessage(role: "system", content: AssistantPrompt.instructions + "\n" + context)] + messages
+            if let url = URL(string: endpoint.trimmingCharacters(in: .whitespacesAndNewlines)),
+               let filesURL = ChatFile.deepSeekFilesEndpoint(for: url) {
+                let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                for msgIndex in turns.indices where !turns[msgIndex].files.isEmpty {
+                    for fileIndex in turns[msgIndex].files.indices where turns[msgIndex].files[fileIndex].fileID == nil {
+                        try Task.checkCancellation()
+                        guard !trimmedKey.isEmpty else { throw AppFailure("请先在设置中保存 API Key。") }
+                        let uploadedID = try await uploadDeepSeekFile(turns[msgIndex].files[fileIndex], filesURL: filesURL, key: trimmedKey)
+                        turns[msgIndex].files[fileIndex].fileID = uploadedID
+                    }
+                }
+            }
             var queriedDates = Set<String>()
             var queriedCourses = Set<UUID>()
             var queriedTodos = false
@@ -97,7 +110,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
             var repaired = false
             let requireLookup = AssistantTools.needsLookup(messages.last(where: { $0.role == "user" })?.content ?? "")
             for round in 0..<6 {
-                let turn = try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: APIKeyStore.read(), tools: AssistantTools.definitions, requireTool: round == 0 && requireLookup)
+                let turn = try await remoteTurn(messages: turns, endpoint: endpoint, model: model, key: key, tools: AssistantTools.definitions, requireTool: round == 0 && requireLookup)
                 try Task.checkCancellation()
                 if let calls = turn.tool_calls, !calls.isEmpty {
                     turns.append(turn)
@@ -162,6 +175,54 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
         guard !result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("接口返回空内容。") }
         return "连接成功 · \(model)"
     }
+    private static func uploadDeepSeekFile(_ file: ChatFile, filesURL: URL, key: String) async throws -> String {
+        let boundary = "YIClass-\(UUID().uuidString)"
+        let purpose = ChatFile.deepSeekFilesPurpose(filename: file.filename, mimeType: file.mimeType)
+        let safeFilename = file.filename
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        var body = Data()
+        func appendField(name: String, value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+        // DeepSeek requires `purpose` to appear before `file` in the multipart form body.
+        appendField(name: "purpose", value: purpose)
+        appendField(name: "expires_after[anchor]", value: "created_at")
+        appendField(name: "expires_after[seconds]", value: "3600")
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFilename)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(file.mimeType)\r\n\r\n".utf8))
+        body.append(file.data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 180
+        let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        var request = URLRequest(url: filesURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 180
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.httpBody = body
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            struct ServiceError: Decodable { struct Detail: Decodable { var message: String? }; var error: Detail? }
+            let detail = (try? JSONDecoder().decode(ServiceError.self, from: data))?.error?.message ?? "文件上传失败。"
+            let safeDetail = String(detail.replacingOccurrences(of: key, with: "[已隐藏]").prefix(350))
+            throw AppFailure("DeepSeek 文件上传失败（HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)）：\(safeDetail)")
+        }
+        struct UploadedFile: Decodable { var id: String }
+        guard let uploaded = try? JSONDecoder().decode(UploadedFile.self, from: data), !uploaded.id.isEmpty else {
+            throw AppFailure("DeepSeek 文件上传未返回有效 file_id。")
+        }
+        return uploaded.id
+    }
     private static func remoteTurn(messages: [ChatMessage], endpoint: String, model: String, key: String,
                                testing: Bool = false, tools: [AssistantToolDefinition]? = nil, requireTool: Bool = false) async throws -> ChatMessage {
             let endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -173,11 +234,12 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
                 throw AppFailure("请配置完整的 HTTPS Chat Completions 地址和模型名。")
             }
             guard !key.isEmpty else { throw AppFailure("请先在设置中保存 API Key。") }
-            let attachmentBytes = messages.flatMap(\.images).reduce(0, { $0 + $1.data.count })
-                + messages.flatMap(\.files).reduce(0, { $0 + $1.data.count })
+            let inlineFileBytes = messages.flatMap(\.files).filter { $0.fileID == nil }.reduce(0, { $0 + $1.data.count })
+            let attachmentBytes = messages.flatMap(\.images).reduce(0, { $0 + $1.data.count }) + inlineFileBytes
             guard attachmentBytes <= 30_000_000 else {
                 throw AppFailure("本轮对话的附件合计过大，请开始新对话后重试。")
             }
+            let officialDeepSeek = url.host?.lowercased() == "api.deepseek.com"
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForResource = 190
             let session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
@@ -190,7 +252,9 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
                 request.httpMethod = "POST"; request.timeoutInterval = 180
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-                request.httpBody = try JSONEncoder().encode(body)
+                let encoder = JSONEncoder()
+                encoder.userInfo[ChatMessage.flatFilePartKey] = officialDeepSeek
+                request.httpBody = try encoder.encode(body)
                 guard (request.httpBody?.count ?? 0) <= 45_000_000 else { throw AppFailure("附件与对话合计过大，请开始新对话或减少附件。") }
                 let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {

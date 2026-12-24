@@ -204,6 +204,17 @@ struct ImportReviewView: View {
                     LabeledContent("学期", value: "\(preview.table.totalWeeks) 周")
                     if let warning = preview.warning { Text(warning).font(.footnote).foregroundStyle(.secondary) }
                 }
+                let importConflicts = ScheduleEngine.conflicts(courses: preview.table.courses)
+                if !importConflicts.isEmpty {
+                    Section("课程冲突明细（\(importConflicts.count) 组）") {
+                        ForEach(importConflicts) { conflict in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(conflict.title).font(.subheadline.weight(.medium)).foregroundStyle(.orange)
+                                Text(conflict.detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 if let profile = preview.suggestedProfile {
                     Section {
                         Toggle("采用文件内的课节时间", isOn: $adoptTimes)

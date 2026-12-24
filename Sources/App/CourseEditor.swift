@@ -57,9 +57,17 @@ struct CourseEditor: View {
                     draft.schedules.append(CourseSchedule(weekday: 1, periods: [1, 2].filter { $0 <= store.profile.periods.count },
                                                          weekPattern: weeks))
                 }
-                if conflictCount > 0 {
-                    Label("有 \(conflictCount) 组课程时间冲突，仍可保存并在周视图并排查看。", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange).font(.footnote)
+                if !conflicts.isEmpty {
+                    Section("时间冲突明细（\(conflicts.count) 组）") {
+                        Label("有 \(conflicts.count) 组课程时间冲突，仍可保存并在周视图并排查看。", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange).font(.footnote)
+                        ForEach(conflicts) { conflict in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(conflict.title).font(.subheadline.weight(.medium)).foregroundStyle(.orange)
+                                Text(conflict.detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
                 if course != nil {
                     Button("删除课程", role: .destructive) { deleteConfirmation = true }
@@ -87,8 +95,8 @@ struct CourseEditor: View {
             }
         }
     }
-    private var conflictCount: Int {
-        ScheduleEngine.conflictCount(courses: store.table.courses.filter { $0.id != draft.id } + [draft])
+    private var conflicts: [CourseConflict] {
+        ScheduleEngine.conflicts(courses: store.table.courses.filter { $0.id != draft.id } + [draft])
     }
     private func choiceGrid(values: [Int], selection: Binding<[Int]>) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 42))], spacing: 8) {

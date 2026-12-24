@@ -113,8 +113,18 @@ struct AssistantView: View {
                                     Text(plan.title).font(.headline)
                                     Text(plan.explanation).font(.subheadline).foregroundStyle(.secondary)
                                     let courses = (try? plan.proposedTable(from: snapshot?.table ?? store.table, profile: snapshot?.profile ?? store.profile).courses) ?? []
-                                    Text("\(Set(courses.map(\.name)).count) 门课程 · \(ScheduleEngine.conflictCount(courses: courses)) 组冲突")
-                                        .font(.caption).foregroundStyle(.secondary)
+                                    let planConflicts = ScheduleEngine.conflicts(courses: courses)
+                                    Text("\(Set(courses.map(\.name)).count) 门课程 · \(planConflicts.count) 组冲突")
+                                        .font(.caption).foregroundStyle(planConflicts.isEmpty ? Color.secondary : Color.orange)
+                                    if !planConflicts.isEmpty {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            ForEach(planConflicts) { conflict in
+                                                Text("• \(conflict.title)：\(conflict.detail)")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.orange)
+                                            }
+                                        }
+                                    }
                                     Button("查看变更并选择") {
                                         if let snapshot { selectedPlan = PlanSelection(plan: plan, snapshot: snapshot) }
                                     }.buttonStyle(.glassProminent)
@@ -590,13 +600,14 @@ struct AssistantView: View {
                     result = try await AIService.reply(mode: mode, messages: history, table: captured.table,
                         profile: captured.profile, endpoint: endpoint, model: model, agenda: capturedAgenda)
                 } catch let failure as AppFailure
-                    where !deliveredFiles.isEmpty && !fallbackImages.isEmpty
+                    where !deliveredFiles.isEmpty
+                        && (!fallbackImages.isEmpty || text.contains(AssistantSafetyPolicy.untrustedAttachmentStart))
                         && (failure.message.contains("HTTP 400") || failure.message.contains("HTTP 422")) {
-                    // Remote provider does not accept OpenAI `file` parts; retry once with rendered page images.
+                    // Remote provider rejected the file part; retry once with rendered page images or extracted text.
                     var fallbackHistory = history
                     if var last = fallbackHistory.last, last.role == "user" {
                         last.files = []
-                        last.images = fallbackImages
+                        if !fallbackImages.isEmpty { last.images = fallbackImages }
                         fallbackHistory[fallbackHistory.count - 1] = last
                     }
                     result = try await AIService.reply(mode: mode, messages: fallbackHistory, table: captured.table,
@@ -605,7 +616,7 @@ struct AssistantView: View {
                         modelHistory = fallbackHistory
                         if let lastIdx = messages.indices.last, messages[lastIdx].role == "user" {
                             messages[lastIdx].files = []
-                            messages[lastIdx].images = fallbackImages
+                            if !fallbackImages.isEmpty { messages[lastIdx].images = fallbackImages }
                         }
                     }
                 }
@@ -806,14 +817,14 @@ struct PlanReviewView: View {
     var body: some View {
         NavigationStack {
             List {
+                let conflicts = ScheduleEngine.conflicts(courses: proposed)
                 Section {
                     Text(plan.explanation)
                     if importing { DatePicker("开学日期", selection: $semesterStart, displayedComponents: .date) }
                     Text(importing ? "导入为新课表，保留已有课表与统一时间。" : "应用到“\(snapshot.table.name)”。")
                         .font(.footnote).foregroundStyle(.secondary)
-                    let conflicts = ScheduleEngine.conflictCount(courses: proposed)
-                    Label("\(conflicts) 组课程冲突", systemImage: conflicts > 0 ? "exclamationmark.triangle" : "checkmark.circle")
-                        .foregroundStyle(conflicts > 0 ? Color.orange : Color.green)
+                    Label("\(conflicts.count) 组课程冲突", systemImage: conflicts.isEmpty ? "checkmark.circle" : "exclamationmark.triangle")
+                        .foregroundStyle(conflicts.isEmpty ? Color.green : Color.orange)
                     Button("导出标准 JSON 课表文件", systemImage: "square.and.arrow.up") {
                         do {
                             var table = try plan.proposedTable(from: snapshot.table, profile: snapshot.profile)
@@ -826,20 +837,44 @@ struct PlanReviewView: View {
                         } catch { issue = error.localizedDescription }
                     }
                 }
+                if !conflicts.isEmpty {
+                    Section("课程冲突明细（\(conflicts.count) 组）") {
+                        ForEach(conflicts) { conflict in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(conflict.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                Text(conflict.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 Section("应用后的课程记录（\(proposed.count) 条）") {
                     ForEach(Array(proposed.enumerated()), id: \.offset) { _, course in
                         let old = snapshot.table.courses.first { $0.id == course.id }
+                        let relatedConflicts = conflicts.filter { $0.firstCourseID == course.id || $0.secondCourseID == course.id }
                         VStack(alignment: .leading, spacing: 6) {
                             Text(course.name).font(.headline)
                             Text(old == nil ? "新增" : (old == course ? "保留" : "已调整"))
                                 .font(.caption).foregroundStyle(old == course ? Color.secondary : Color.accentColor)
-                            if let weeks = course.unscheduledWeeks {
-                                Text("未排时间 · 第 \(weeks.map(String.init).joined(separator: ",")) 周").font(.caption).foregroundStyle(.secondary)
+                            ForEach(relatedConflicts) { conflict in
+                                let other = conflict.firstCourseID == course.id ? conflict.secondCourseName : conflict.firstCourseName
+                                Label("与「\(other)」冲突 · \(conflict.detail)", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
                             }
-                            Text([course.location, course.teacher].filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                            if let weeks = course.unscheduledWeeks {
+                                Text("未排时间 · 第 \(CourseConflictSlot.formatRanges(weeks)) 周").font(.caption).foregroundStyle(.secondary)
+                            }
+                            let meta = [course.location, course.teacher].filter { !$0.isEmpty }.joined(separator: " · ")
+                            if !meta.isEmpty {
+                                Text(meta).font(.caption).foregroundStyle(.secondary)
+                            }
                             ForEach(course.schedules.indices, id: \.self) { index in
                                 let schedule = course.schedules[index]
-                                Text("\(weekdayNames[schedule.weekday - 1]) · 第 \(schedule.periods.map(String.init).joined(separator: ",")) 节 · 第 \(schedule.weekPattern.map(String.init).joined(separator: ",")) 周")
+                                Text("\(weekdayNames[schedule.weekday - 1]) · 第 \(CourseConflictSlot.formatRanges(schedule.periods)) 节 · 第 \(CourseConflictSlot.formatRanges(schedule.weekPattern)) 周")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }

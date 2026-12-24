@@ -11,10 +11,33 @@ public struct ChatFile: Equatable, Sendable {
     public var filename: String
     public var mimeType: String
     public var data: Data
-    public init(filename: String, mimeType: String, data: Data) {
-        self.filename = filename; self.mimeType = mimeType; self.data = data
+    public var fileID: String?
+    public init(filename: String, mimeType: String, data: Data, fileID: String? = nil) {
+        self.filename = filename; self.mimeType = mimeType; self.data = data; self.fileID = fileID
     }
     public var dataURL: String { "data:\(mimeType);base64," + data.base64EncodedString() }
+
+    /// Selects the required DeepSeek Files API `purpose` field (`purpose` must precede `file` in multipart form data).
+    /// Documents (PDF/Word/PowerPoint) require `rich_layout_recognition` or `text_recognition`;
+    /// spreadsheets (XLSX/XLS), plain text, ebooks, and images use `user_data`.
+    public static func deepSeekFilesPurpose(filename: String, mimeType: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        let mime = mimeType.lowercased()
+        if ext == "pdf" || mime == "application/pdf"
+            || ["doc", "docx", "ppt", "pptx"].contains(ext)
+            || mime.contains("msword")
+            || mime.contains("wordprocessingml")
+            || mime.contains("ms-powerpoint")
+            || mime.contains("presentationml") {
+            return "rich_layout_recognition"
+        }
+        return "user_data"
+    }
+
+    public static func deepSeekFilesEndpoint(for chatEndpoint: URL) -> URL? {
+        guard chatEndpoint.host?.lowercased() == "api.deepseek.com" else { return nil }
+        return URL(string: "https://api.deepseek.com/files")
+    }
 }
 
 public struct ChatToolCall: Codable, Sendable {
@@ -25,6 +48,11 @@ public struct ChatToolCall: Codable, Sendable {
 }
 
 public struct ChatMessage: Codable, Sendable, Identifiable {
+    /// Set `encoder.userInfo[ChatMessage.flatFilePartKey] = true` for DeepSeek Chat Completions,
+    /// which expects flat `{"type":"file","file_id":"..."}` or `{"type":"file","file_data":"...","filename":"..."}` parts
+    /// instead of OpenAI's nested `{"type":"file","file":{...}}` object.
+    public static let flatFilePartKey = CodingUserInfoKey(rawValue: "yiclass.chatMessage.flatFilePart")!
+
     public var role: String
     public var content: String
     public var images: [ChatImage]
@@ -38,11 +66,14 @@ public struct ChatMessage: Codable, Sendable, Identifiable {
     private enum Keys: String, CodingKey { case role, content, tool_calls, tool_call_id }
     private struct Part: Codable {
         struct ImageURL: Codable { var url: String; var detail: String = "high" }
-        struct FileData: Codable { var filename: String; var file_data: String }
+        struct FileData: Codable { var filename: String?; var file_data: String?; var file_id: String? }
         var type: String
         var text: String?
         var image_url: ImageURL?
         var file: FileData?
+        var file_id: String?
+        var file_data: String?
+        var filename: String?
     }
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: Keys.self)
@@ -55,9 +86,23 @@ public struct ChatMessage: Codable, Sendable, Identifiable {
         }
         else {
             guard role == "user" else { throw AppFailure("图片或文件只能附在用户消息中。") }
+            let useFlatFilePart = (encoder.userInfo[Self.flatFilePartKey] as? Bool) == true
+            let fileParts: [Part] = files.map { file in
+                if useFlatFilePart {
+                    if let fileID = file.fileID, !fileID.isEmpty {
+                        return Part(type: "file", file_id: fileID)
+                    }
+                    return Part(type: "file", file_data: file.dataURL, filename: file.filename)
+                } else {
+                    if let fileID = file.fileID, !fileID.isEmpty {
+                        return Part(type: "file", file: .init(file_id: fileID))
+                    }
+                    return Part(type: "file", file: .init(filename: file.filename, file_data: file.dataURL))
+                }
+            }
             let parts = [Part(type: "text", text: content)]
                 + images.map { Part(type: "image_url", image_url: .init(url: $0.dataURL)) }
-                + files.map { Part(type: "file", file: .init(filename: $0.filename, file_data: $0.dataURL)) }
+                + fileParts
             try container.encode(parts, forKey: .content)
         }
     }
@@ -79,12 +124,19 @@ public struct ChatMessage: Codable, Sendable, Identifiable {
                    let data = Data(base64Encoded: String(url[url.index(after: comma)...])) {
                     let mime = String(url[url.index(url.startIndex, offsetBy: 5)..<comma]).replacingOccurrences(of: ";base64", with: "")
                     images.append(ChatImage(data: data, mimeType: mime))
-                } else if let filePart = part.file, filePart.file_data.hasPrefix("data:"),
-                          let comma = filePart.file_data.firstIndex(of: ","),
-                          let data = Data(base64Encoded: String(filePart.file_data[filePart.file_data.index(after: comma)...])) {
-                    let header = String(filePart.file_data[filePart.file_data.index(filePart.file_data.startIndex, offsetBy: 5)..<comma])
-                    let mime = header.replacingOccurrences(of: ";base64", with: "")
-                    files.append(ChatFile(filename: filePart.filename, mimeType: mime.isEmpty ? "application/octet-stream" : mime, data: data))
+                } else if part.type == "file" {
+                    let resolvedFileID = part.file_id ?? part.file?.file_id
+                    let resolvedFileData = part.file_data ?? part.file?.file_data
+                    let resolvedFilename = part.filename ?? part.file?.filename ?? "课表文件"
+                    if let fileData = resolvedFileData, fileData.hasPrefix("data:"),
+                       let comma = fileData.firstIndex(of: ","),
+                       let data = Data(base64Encoded: String(fileData[fileData.index(after: comma)...])) {
+                        let header = String(fileData[fileData.index(fileData.startIndex, offsetBy: 5)..<comma])
+                        let mime = header.replacingOccurrences(of: ";base64", with: "")
+                        files.append(ChatFile(filename: resolvedFilename, mimeType: mime.isEmpty ? "application/octet-stream" : mime, data: data, fileID: resolvedFileID))
+                    } else if let fileID = resolvedFileID, !fileID.isEmpty {
+                        files.append(ChatFile(filename: resolvedFilename, mimeType: "application/octet-stream", data: Data(), fileID: fileID))
+                    }
                 }
             }
         }
