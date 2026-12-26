@@ -98,7 +98,7 @@ struct AssistantView: View {
                                 VStack(alignment: .leading, spacing: 8) {
                                     ForEach(reply.todos.indices, id: \.self) { index in
                                         Text(reply.todos[index].title)
-                                        let item = try? reply.todos[index].materialize(table: store.table, profile: store.profile)
+                                        let item = pendingReply.todoPreviews[index]
                                         Text(item?.deadline?.formatted(date: .abbreviated, time: .shortened) ?? "未设截止时间").font(.caption).foregroundStyle(.secondary)
                                         if let notes = item?.notes, !notes.isEmpty { Text(notes).font(.caption).foregroundStyle(.secondary) }
                                     }
@@ -924,6 +924,7 @@ private struct PendingAssistantReply {
     let reply: AssistantReply
     let snapshot: PlanSnapshot
     let previews: [AssistantPlanPreview]
+    let todoPreviews: [TodoItem?]
     let fromUntrustedAttachment: Bool
 
     init(reply: AssistantReply, snapshot: PlanSnapshot, fromUntrustedAttachment: Bool) {
@@ -936,6 +937,13 @@ private struct PendingAssistantReply {
             self.previews = reply.plans.compactMap { plan in
                 try? AssistantPlanPreview(plan: plan, table: snapshot.table, profile: snapshot.profile)
             }
+        }
+        let now = Date()
+        let upcomingLessons = reply.todos.contains(where: { $0.nextCourseID != nil })
+            ? AssistantUpcomingCourses.nextLessonsByCourseID(table: snapshot.table, profile: snapshot.profile, now: now)
+            : nil
+        self.todoPreviews = reply.todos.map { todo in
+            try? todo.materialize(now: now, table: snapshot.table, profile: snapshot.profile, upcomingLessons: upcomingLessons)
         }
     }
 }

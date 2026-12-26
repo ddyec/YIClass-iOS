@@ -88,9 +88,9 @@ public enum AssistantTools {
                 return id
             }
             struct Record: Encodable { var courseID: UUID; var name: String; var next: UpcomingCourseLesson? }
-            let lessons = AssistantUpcomingCourses.nextLessons(table: table, profile: profile, now: now, calendar: calendar)
+            let lessonsByCourseID = AssistantUpcomingCourses.nextLessonsByCourseID(table: table, profile: profile, now: now, calendar: calendar)
             let records = table.courses.filter { ids.contains($0.id) }.map { course in
-                Record(courseID: course.id, name: course.name, next: lessons.first { $0.courseID == course.id })
+                Record(courseID: course.id, name: course.name, next: lessonsByCourseID[course.id])
             }
             output = try JSONCoding.encoder().encode(records)
         case "get_course_records":
