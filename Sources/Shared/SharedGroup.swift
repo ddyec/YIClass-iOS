@@ -1,9 +1,11 @@
 import Foundation
+import YIClassCore
 
 // Ported from YIClass feat/ai-planner-ios-widget (9fd890b), ios/Shared/SharedGroup.swift.
 // Re-signers can replace the configured group with a provisioned group. The
 // operating system's container lookup, rather than a profile declaration, grants access.
 enum SharedGroup {
+    typealias ContainerCache = SharedContainerCache
     static let defaultIdentifier = "group.com.ddyec.YIClassNative"
 
     static func candidates(configured: String?, profile: Data?) -> [String] {
@@ -20,16 +22,18 @@ enum SharedGroup {
         return identifiers.filter { $0.hasPrefix("group.") && !$0.contains("*") && seen.insert($0).inserted }
     }
 
-    private static let cachedContainers: [(identifier: String, url: URL)] = resolveContainers(
-        configured: Bundle.main.object(forInfoDictionaryKey: "YIClassAppGroup") as? String,
-        profileProvider: {
-            Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
-                .flatMap { try? Data(contentsOf: $0) }
-        },
-        containerURL: { identifier in
-            FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)
-        }
-    )
+    private static let cache = ContainerCache {
+        resolveContainers(
+            configured: Bundle.main.object(forInfoDictionaryKey: "YIClassAppGroup") as? String,
+            profileProvider: {
+                Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+                    .flatMap { try? Data(contentsOf: $0) }
+            },
+            containerURL: { identifier in
+                FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)
+            }
+        )
+    }
 
     static func resolveContainers(
         configured: String?,
@@ -43,6 +47,6 @@ enum SharedGroup {
     }
 
     static func containers() -> [(identifier: String, url: URL)] {
-        cachedContainers
+        cache.containers()
     }
 }

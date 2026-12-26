@@ -126,6 +126,10 @@ import UniformTypeIdentifiers
         precondition(discovered == ["group.com.ddyec.YIClassNative", "group.signer.extra", "group.signer.shared"])
         precondition(SharedGroup.candidates(configured: "$(UNEXPANDED)", profile: Data("bad profile".utf8)) == [SharedGroup.defaultIdentifier])
         precondition(SharedGroup.candidates(configured: nil, profile: nil) == [SharedGroup.defaultIdentifier])
+        let mockCache = SharedGroup.ContainerCache {
+            [(identifier: SharedGroup.defaultIdentifier, url: directory)]
+        }
+        precondition(mockCache.containers().map(\.url) == [directory])
         print("PASS: legacy provisioned App Group discovery extracts signer-replaced groups, deduplicates candidates, rejects wildcards, tolerates missing/malformed profiles")
         let sharedFile = directory.appendingPathComponent("widget-library.json")
         if case .success = SharedLibrary.readResult(from: nil) { fatalError("Missing group was accepted") }

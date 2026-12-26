@@ -8,7 +8,7 @@ import YIClassCore
 struct RefreshLessonActivityIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "刷新课程活动"
     static let description = IntentDescription("从当前共享课表重新读取正在进行和后续课程。")
-    @MainActor func perform() async throws -> some IntentResult {
+    func perform() async throws -> some IntentResult {
         let data = try SharedLibrary.readResult().get()
         let now = Date()
         for activity in Activity<LastLessonActivityAttributes>.activities {

@@ -15,7 +15,10 @@ import YIClassCore
     private var boundary: Task<Void, Never>?
     private var generation = 0
     private var expiryObservers: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var lastWrittenRecords: [WideLessonBridge.Record]?
+    @ObservationIgnored private let bridgeSync: WideLessonBridgeSync<WideLessonBridge.Record>
+    init(bridgeWriter: WideLessonBridgeWriter<WideLessonBridge.Record> = WideLessonBridgeWriter { try WideLessonBridge.write($0) }) {
+        self.bridgeSync = WideLessonBridgeSync(writer: bridgeWriter)
+    }
     func setEnabled(_ value: Bool, data: AppData) {
         enabled = value
         UserDefaults.standard.set(value, forKey: "wideLastLesson.enabled")
@@ -103,15 +106,10 @@ import YIClassCore
         }
         for id in retainedIDs { observeExpiry(id) }
         let records = retained.map { WideLessonBridge.Record(activityID: $0.id, window: $0.content.state.window) }
-        let recordsChanged = lastWrittenRecords != records
-        if recordsChanged {
-            do {
-                try WideLessonBridge.write(records)
-                lastWrittenRecords = records
-            } catch {
-                lastWrittenRecords = nil
-                issue = error.localizedDescription
-            }
+        let bridgeResult = await bridgeSync.sync(records)
+        let recordsChanged = bridgeResult.changed
+        if let errorMessage = bridgeResult.errorMessage {
+            issue = errorMessage
         }
         let taskItems = enabled && allowed && scheduledTasks ? AgendaActivityPlanner.tasks(agenda: agenda, at: now) : []
         await reconcileTasks(taskItems, at: now)
