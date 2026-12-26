@@ -569,7 +569,30 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     #expect(extracted!.contains("行3: A=二 | B=截断末行无闭合"))
 }
 
-@Test func decodeTextPrefixHandlesMultibyteBoundariesAndBinaryData() {
+@Test func htmlTableScannerPreservesCoursesWithApostrophesUnquotedAttrsAndUnclosedLessThan() {
+    let html = """
+    <table>
+      <tr>
+        <td>x<y (don't)</td>
+        <td title=Teacher's>高等数学</td>
+        <td>a<b</td>
+        <td>c<d </td>
+      </tr>
+      <tr>
+        <td>x<y=1 (don't)</td>
+        <td>What<? don't know</td>
+        <td title=http://example.com/>大学物理</td>
+        <td>后续课程不丢失</td>
+      </tr>
+    </table>
+    """
+    let extracted = SpreadsheetExtractor.extract(Data(html.utf8), filename: "apostrophe-edge.xls")
+    #expect(extracted != nil)
+    #expect(extracted!.contains("行1: A=x<y (don't) | B=高等数学 | C=a<b | D=c<d"))
+    #expect(extracted!.contains("行2: A=x<y=1 (don't) | B=What<? don't know | C=大学物理 | D=后续课程不丢失"))
+}
+
+@Test func decodeTextPrefixHandlesMultibyteBoundariesSlicesAndEncodingConsistency() {
     // 3-byte CJK characters split at non-aligned byte boundary (10 bytes -> 3 chars = 9 bytes)
     let cjk = String(repeating: "课表", count: 500)
     let cjkData = Data(cjk.utf8)
@@ -582,9 +605,40 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     let bomPrefix = SpreadsheetExtractor.decodeTextPrefix(bomData, maxBytes: 10)
     #expect(bomPrefix == "课表课")
 
-    // Invalid binary payload returns nil
+    // Non-zero startIndex Data slices (both truncated and non-truncated, with and without BOM) must not trap
+    let paddedUTF8 = Data([0x00, 0x01, 0x02, 0x03]) + cjkData
+    let utf8Slice = paddedUTF8.dropFirst(4)
+    #expect(utf8Slice.startIndex == 4)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(utf8Slice, maxBytes: 10) == "课表课")
+    #expect(SpreadsheetExtractor.decodeTextPrefix(utf8Slice.prefix(12), maxBytes: 100) == "课表课表")
+
+    let paddedBOM = Data([0xAA, 0xBB]) + bomData
+    let bomSlice = paddedBOM.dropFirst(2)
+    #expect(bomSlice.startIndex == 2)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(bomSlice, maxBytes: 10) == "课表课")
+    #expect(SpreadsheetExtractor.decodeTextPrefix(bomSlice.prefix(9), maxBytes: 100) == "课表")
+
+    // UTF-16 with BOM in a non-zero startIndex slice
+    let utf16BOM = "课表测试".data(using: .utf16)!
+    let paddedUTF16 = Data([0x01, 0x02, 0x03]) + utf16BOM
+    let utf16Slice = paddedUTF16.dropFirst(3)
+    #expect(utf16Slice.startIndex == 3)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(utf16Slice, maxBytes: 6) == "课表")
+    #expect(SpreadsheetExtractor.decodeTextPrefix(utf16Slice, maxBytes: 100) == "课表测试")
+
+    // BOM-less UTF-16 behaves identically for <= maxBytes and > maxBytes
+    let bomlessUTF16 = String(repeating: "课表", count: 20).data(using: .utf16LittleEndian)!
+    let smallResult = SpreadsheetExtractor.decodeTextPrefix(bomlessUTF16, maxBytes: bomlessUTF16.count + 16)
+    let truncatedResult = SpreadsheetExtractor.decodeTextPrefix(bomlessUTF16, maxBytes: 16)
+    #expect((smallResult == nil) == (truncatedResult == nil))
+
+    // Invalid binary payload returns nil for both <= maxBytes and > maxBytes, including non-zero startIndex slices
     let binary = Data([0x80, 0xFF, 0xFE, 0x00, 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
     #expect(SpreadsheetExtractor.decodeTextPrefix(binary, maxBytes: 8) == nil)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(binary, maxBytes: 64) == nil)
+    let binarySlice = (Data([0x11, 0x22]) + binary).dropFirst(2)
+    #expect(binarySlice.startIndex == 2)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(binarySlice, maxBytes: 8) == nil)
 }
 
 

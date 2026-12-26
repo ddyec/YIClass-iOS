@@ -48,49 +48,56 @@ public enum SpreadsheetExtractor {
         return nil
     }
 
-    /// Decodes at most `maxBytes` from the start of `data` using UTF-8, UTF-16, or GB18030,
+    /// Decodes at most `maxBytes` from the start of `data` using UTF-8, UTF-16 (with BOM), or GB18030,
     /// trimming incomplete trailing multi-byte sequences at the cut boundary without decoding the full buffer.
     public static func decodeTextPrefix(_ data: Data, maxBytes: Int) -> String? {
         guard !data.isEmpty, maxBytes > 0 else { return nil }
-        if data.count <= maxBytes {
-            return decodeText(data)
-        }
 
+        // 1. UTF-8 (with optional BOM)
         let hasUTF8BOM = data.starts(with: [0xEF, 0xBB, 0xBF])
-        let utf8Start = hasUTF8BOM ? 3 : 0
-        let utf8End = min(data.count, utf8Start + maxBytes)
-        if utf8End > utf8Start {
-            let slice = Data(data[utf8Start..<utf8End])
-            for trim in 0...min(3, slice.count - 1) {
+        let utf8Payload = hasUTF8BOM ? data.dropFirst(3) : data[...]
+        if !utf8Payload.isEmpty {
+            let truncated = utf8Payload.count > maxBytes
+            let slice = Data(utf8Payload.prefix(maxBytes))
+            let maxTrim = truncated ? min(3, slice.count - 1) : 0
+            for trim in 0...maxTrim {
                 let candidate = trim == 0 ? slice : slice.dropLast(trim)
                 if let utf8 = String(data: candidate, encoding: .utf8) {
                     return utf8
                 }
             }
+        } else if hasUTF8BOM {
+            return ""
         }
 
+        // 2. UTF-16 (requires BOM so binary/GB18030 prefixes and <= maxBytes vs > maxBytes behave consistently)
         let hasUTF16BOM = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
         if hasUTF16BOM {
+            let truncated = data.count > maxBytes
             let evenLength = min(data.count, maxBytes) & ~1
             if evenLength >= 2 {
                 let candidate = Data(data.prefix(evenLength))
                 if let utf16 = String(data: candidate, encoding: .utf16) {
                     return utf16
                 }
-                if evenLength >= 4, let utf16 = String(data: Data(candidate.dropLast(2)), encoding: .utf16) {
+                if truncated, evenLength >= 4,
+                   let utf16 = String(data: Data(candidate.dropLast(2)), encoding: .utf16) {
                     return utf16
                 }
             }
         }
 
+        // 3. GB18030 (Darwin / CoreFoundation)
         #if canImport(CoreFoundation)
         let gb18030 = String.Encoding(
             rawValue: CFStringConvertEncodingToNSStringEncoding(
                 CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
             )
         )
+        let truncated = data.count > maxBytes
         let gbkSlice = Data(data.prefix(maxBytes))
-        for trim in 0...min(3, gbkSlice.count - 1) {
+        let maxTrim = truncated ? min(3, gbkSlice.count - 1) : 0
+        for trim in 0...maxTrim {
             let candidate = trim == 0 ? gbkSlice : gbkSlice.dropLast(trim)
             if let gbk = String(data: candidate, encoding: gb18030) {
                 return gbk
@@ -681,6 +688,23 @@ public enum SpreadsheetExtractor {
             (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
         }
 
+        func appendLiteralBytes(_ start: Int, _ end: Int) {
+            guard inCell, start < end else { return }
+            let remaining = maxHTMLCellBytes - cellBytes.count
+            guard remaining > 0 else { return }
+            let copyEnd = min(end, start + remaining)
+            cellBytes.append(contentsOf: buffer[start..<copyEnd])
+        }
+
+        enum AttrState {
+            case beforeAttrName
+            case attrName
+            case afterAttrName
+            case beforeAttrValue
+            case unquotedAttrValue
+            case quotedAttrValue
+        }
+
         func finishCell() {
             guard inCell else { return }
             inCell = false
@@ -768,20 +792,29 @@ public enum SpreadsheetExtractor {
             } else if isASCIILetter(next) {
                 nameStart = i + 1
             } else if isSpecial {
-                // Skip declaration / processing instruction linearly to '>'
+                // Skip declaration / processing instruction linearly to '>', aborting on unquoted '<'
                 var j = i + 2
                 var quote: UInt8 = 0
+                var foundClose = false
                 while j < limit {
                     let c = buffer[j]
                     if quote != 0 {
                         if c == quote { quote = 0 }
-                    } else if c == 0x22 || c == 0x27 {
-                        quote = c
-                    } else if c == 0x3E {
+                    } else if c == 0x3E { // '>'
+                        foundClose = true
                         j += 1
                         break
+                    } else if c == 0x3C { // '<'
+                        break
+                    } else if (c == 0x22 || c == 0x27),
+                              j > i + 2,
+                              (buffer[j - 1] == 0x3D || isASCIIWhitespace(buffer[j - 1])) {
+                        quote = c
                     }
                     j += 1
+                }
+                if !foundClose {
+                    appendLiteralBytes(i, j)
                 }
                 i = j
                 continue
@@ -809,38 +842,143 @@ public enum SpreadsheetExtractor {
             let hasBoundary = nameEnd < limit && (
                 isASCIIWhitespace(buffer[nameEnd]) || buffer[nameEnd] == 0x3E || buffer[nameEnd] == 0x2F
             )
+            guard hasBoundary else {
+                // Not a valid HTML tag (e.g. "x<y</td>" or "x<y=1"): emit literally and resume at nameEnd
+                appendLiteralBytes(i, nameEnd)
+                i = nameEnd
+                continue
+            }
 
-            // Advance linearly to closing '>' respecting quoted attribute values
+            // Advance linearly to closing '>' using HTML5 attribute tokenization rules:
+            // quotes only open after '=', unquoted '<' aborts and emits literal cell text.
             var j = nameEnd
-            var quote: UInt8 = 0
             var foundClose = false
-            var lastNonWhitespace: UInt8 = 0
-            while j < limit {
-                let c = buffer[j]
-                if quote != 0 {
-                    if c == quote { quote = 0 }
-                    lastNonWhitespace = c
-                } else if c == 0x22 || c == 0x27 {
-                    quote = c
-                    lastNonWhitespace = c
-                } else if c == 0x3E { // '>'
-                    foundClose = true
+            var selfClosingSlash = false
+
+            if isClosing {
+                while j < limit {
+                    let c = buffer[j]
+                    if c == 0x3E { // '>'
+                        foundClose = true
+                        j += 1
+                        break
+                    } else if c == 0x3C { // '<'
+                        break
+                    }
                     j += 1
-                    break
-                } else if !isASCIIWhitespace(c) {
-                    lastNonWhitespace = c
                 }
-                j += 1
+            } else {
+                var state = AttrState.beforeAttrName
+                var quote: UInt8 = 0
+                tagScan: while j < limit {
+                    let c = buffer[j]
+                    switch state {
+                    case .quotedAttrValue:
+                        if c == quote {
+                            quote = 0
+                            state = .beforeAttrName
+                        }
+                        selfClosingSlash = false
+                    case .beforeAttrName:
+                        if isASCIIWhitespace(c) {
+                            // keep selfClosingSlash as-is
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else if c == 0x2F { // '/'
+                            selfClosingSlash = true
+                        } else {
+                            selfClosingSlash = false
+                            state = .attrName
+                        }
+                    case .attrName:
+                        if isASCIIWhitespace(c) {
+                            state = .afterAttrName
+                        } else if c == 0x3D { // '='
+                            selfClosingSlash = false
+                            state = .beforeAttrValue
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else if c == 0x2F { // '/'
+                            selfClosingSlash = true
+                            state = .beforeAttrName
+                        } else {
+                            selfClosingSlash = false
+                        }
+                    case .afterAttrName:
+                        if isASCIIWhitespace(c) {
+                            // keep waiting for '=' or next attribute
+                        } else if c == 0x3D { // '='
+                            selfClosingSlash = false
+                            state = .beforeAttrValue
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else if c == 0x2F { // '/'
+                            selfClosingSlash = true
+                            state = .beforeAttrName
+                        } else {
+                            selfClosingSlash = false
+                            state = .attrName
+                        }
+                    case .beforeAttrValue:
+                        if isASCIIWhitespace(c) {
+                            // skip whitespace after '='
+                        } else if c == 0x22 || c == 0x27 { // '"' or '\''
+                            quote = c
+                            selfClosingSlash = false
+                            state = .quotedAttrValue
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else {
+                            selfClosingSlash = false
+                            state = .unquotedAttrValue
+                        }
+                    case .unquotedAttrValue:
+                        if isASCIIWhitespace(c) {
+                            state = .beforeAttrName
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else {
+                            selfClosingSlash = false
+                        }
+                    }
+                    j += 1
+                }
+            }
+
+            guard foundClose else {
+                appendLiteralBytes(i, j)
+                i = j
+                continue
             }
             i = j
 
-            guard foundClose, hasBoundary, nameLen == 2 else {
+            guard nameLen == 2 else {
                 continue
             }
 
             let c0 = lowerASCII(buffer[nameStart])
             let c1 = lowerASCII(buffer[nameStart + 1])
-            let isSelfClosing = !isClosing && lastNonWhitespace == 0x2F
+            let isSelfClosing = !isClosing && selfClosingSlash
 
             if c0 == 0x74 && c1 == 0x72 { // "tr"
                 if isClosing {
