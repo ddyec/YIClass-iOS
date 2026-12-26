@@ -145,6 +145,7 @@ import UniformTypeIdentifiers
         precondition(reopenedHistory.conversations.first?.id == conversationID)
         precondition(reopenedHistory.conversations.first?.messages.first?.images.isEmpty == true)
         precondition(reopenedHistory.conversations.first?.modelHistory.first?.content.contains("10月18日") == true)
+        precondition(reopenedHistory.conversations.first?.hasUntrustedAttachment == true)
         let newConversationID = UUID()
         try reopenedHistory.saveConversation(id: newConversationID,
             messages: [ChatMessage(role: "user", content: "新的独立问题")],
@@ -155,8 +156,14 @@ import UniformTypeIdentifiers
         let distinctHistory = AppStore(storageURL: file).conversations
         precondition(distinctHistory.count == 2)
         precondition(distinctHistory.first?.id == newConversationID)
+        precondition(distinctHistory.first?.hasUntrustedAttachment == false)
         precondition(distinctHistory.first?.modelHistory.map(\.content) == ["新的独立问题"])
         precondition(distinctHistory.first(where: { $0.id == conversationID })?.messages.first?.content.hasPrefix("按通知调课") == true)
+        let legacyRecordJSON = """
+        {"id":"\(UUID().uuidString)","title":"旧对话","date":"2026-09-01T08:00:00Z","messages":[],"modelHistory":[{"role":"user","content":"普通消息"}],"importing":false}
+        """
+        let decodedLegacyRecord = try JSONCoding.decode(ConversationRecord.self, from: Data(legacyRecordJSON.utf8))
+        precondition(decodedLegacyRecord.hasUntrustedAttachment == false)
         print("PASS: a new conversation has separate UUID/context, preserves old history across restart and updates only its own record")
         let beforeFirstEdit = reopenedHistory.revisions.last!
         try reopenedHistory.restoreRevision(beforeFirstEdit.id)

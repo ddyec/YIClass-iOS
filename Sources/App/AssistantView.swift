@@ -39,6 +39,7 @@ struct AssistantView: View {
     @State private var composerSync = ComposerDraftSync()
     @State private var messages: [ChatMessage] = []
     @State private var modelHistory: [ChatMessage] = []
+    @State private var conversationHasUntrustedAttachment = false
     @State private var pendingReply: PendingAssistantReply?
     @State private var agendaSnapshot = DayAgendaDocument()
     @State private var selections: [String: String] = [:]
@@ -520,8 +521,16 @@ struct AssistantView: View {
         guard deliveredBytes <= 25_000_000 else { localError = "附件过大，请减少图片或文件后重试。"; return }
         if let importing, importing != planningImport {
             planningImport = importing; importTable = nil; modelHistory = []
+            conversationHasUntrustedAttachment = false
         }
         let submissionHasUntrustedAttachment = fromUntrustedAttachment || !images.isEmpty || !files.isEmpty
+        let previousConversationTaint = conversationHasUntrustedAttachment
+        let effectiveUntrustedAttachment = AssistantSafetyPolicy.conversationHasUntrustedAttachment(
+            history: modelHistory,
+            persistedFlag: conversationHasUntrustedAttachment,
+            currentSubmissionHasAttachment: submissionHasUntrustedAttachment
+        )
+        conversationHasUntrustedAttachment = effectiveUntrustedAttachment
         let submission = AssistantSubmission(
             text: text,
             images: images,
@@ -575,7 +584,11 @@ struct AssistantView: View {
                 try captured.check(current: planningImport ? (importTable ?? store.table) : store.table, profile: store.profile)
                 // Keep the full structured answer in model history, but display human-readable text only.
                 if planningImport && result.hasTaskChanges { throw AppFailure("当前正在导入课表，请在待办页或普通助手对话中添加待办。") }
-                if result.applyDirectly == true && !planningImport && !submissionHasUntrustedAttachment && result.hasTaskChanges {
+                if AssistantSafetyPolicy.canAutoApplyTasks(
+                    reply: result,
+                    planningImport: planningImport,
+                    fromUntrustedAttachment: effectiveUntrustedAttachment
+                ) {
                     result.message = try store.applyTaskReply(result, expected: capturedAgenda)
                     pendingReply = nil
                     messages.append(ChatMessage(role: "assistant", content: result.message))
@@ -584,7 +597,7 @@ struct AssistantView: View {
                               reply: result,
                               plan: plan,
                               planningImport: planningImport,
-                              fromUntrustedAttachment: submissionHasUntrustedAttachment
+                              fromUntrustedAttachment: effectiveUntrustedAttachment
                           ) {
                     let receipt: String
                     if let preview = result.planPreviews.first {
@@ -604,7 +617,7 @@ struct AssistantView: View {
                     pendingReply = PendingAssistantReply(
                         reply: result,
                         snapshot: captured,
-                        fromUntrustedAttachment: submissionHasUntrustedAttachment
+                        fromUntrustedAttachment: effectiveUntrustedAttachment
                     )
                     messages.append(ChatMessage(role: "assistant", content: result.message))
                 }
@@ -619,6 +632,10 @@ struct AssistantView: View {
                     pendingImages = images; pendingFiles = files; pendingFallbackImages = fallbackImages
                     modelHistory = Array(history.dropLast())
                     if messages.last?.role == "user" { messages.removeLast() }
+                    conversationHasUntrustedAttachment = AssistantSafetyPolicy.conversationHasUntrustedAttachment(
+                        history: modelHistory,
+                        persistedFlag: previousConversationTaint
+                    )
                 }
             }
             if token == requestID { busy = false; requestTask = nil; persistConversation() }
@@ -633,6 +650,9 @@ struct AssistantView: View {
                 pendingImages = canceled.images
                 pendingFiles = canceled.files
             }
+            if modelHistory.isEmpty {
+                conversationHasUntrustedAttachment = false
+            }
         }
         busy = false
     }
@@ -640,7 +660,14 @@ struct AssistantView: View {
     @discardableResult private func persistConversation() -> Bool {
         guard !messages.isEmpty else { return true }
         do {
-            try store.saveConversation(id: conversationID, messages: messages, modelHistory: modelHistory, importing: planningImport, importTable: importTable)
+            try store.saveConversation(
+                id: conversationID,
+                messages: messages,
+                modelHistory: modelHistory,
+                importing: planningImport,
+                importTable: importTable,
+                hasUntrustedAttachment: conversationHasUntrustedAttachment
+            )
             if !planningImport { activeConversation = conversationID.uuidString }
             return true
         } catch {
@@ -653,11 +680,15 @@ struct AssistantView: View {
         invalidatePlans()
         conversationID = conversation.id; messages = conversation.messages; modelHistory = conversation.modelHistory
         planningImport = conversation.importing; importTable = conversation.importTable
+        conversationHasUntrustedAttachment = AssistantSafetyPolicy.conversationHasUntrustedAttachment(
+            history: conversation.modelHistory,
+            persistedFlag: conversation.hasUntrustedAttachment
+        )
         syncComposer(text: ""); pendingImages = []; pendingFiles = []; pendingFallbackImages = []; retrySubmission = nil; historyShowing = false
     }
     private func reset() {
         guard persistConversation() else { invalidatePlans(); cancelImport(); return }
-        invalidatePlans(); messages = []; modelHistory = []; syncComposer(text: ""); importTable = nil
+        invalidatePlans(); messages = []; modelHistory = []; conversationHasUntrustedAttachment = false; syncComposer(text: ""); importTable = nil
         cancelImport(); directPreviewTask?.cancel(); directPreviewTask = nil; parsingDirectPreview = false; photo = nil
         conversationID = UUID(); activeConversation = ""; planningImport = importMode
         pendingImages = []; pendingFiles = []; pendingFallbackImages = []; retrySubmission = nil

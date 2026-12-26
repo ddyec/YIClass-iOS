@@ -250,23 +250,34 @@ import YIClassCore
         try bytes.write(to: historyFile, options: Self.writeOptions)
         archive = history; historyIssue = nil
     }
-    func saveConversation(id: UUID, messages: [ChatMessage], modelHistory: [ChatMessage], importing: Bool, importTable: Timetable?) throws {
+    func saveConversation(
+        id: UUID,
+        messages: [ChatMessage],
+        modelHistory: [ChatMessage],
+        importing: Bool,
+        importTable: Timetable?,
+        hasUntrustedAttachment: Bool = false
+    ) throws {
         func withoutAttachments(_ messages: [ChatMessage]) -> [ChatMessage] {
             messages.suffix(100).map { message in
                 var note = ""
-                if !message.images.isEmpty { note += "\n[曾附原图，原图不存入历史，重新识图需再附图。]" }
+                if !message.images.isEmpty { note += "\n" + AssistantSafetyPolicy.strippedImageHistoryMarker }
                 if !message.files.isEmpty {
                     let names = message.files.map(\.filename).joined(separator: "、")
-                    note += "\n[曾附文件：\(names)，原文件不存入历史，重新识别需再次上传。]"
+                    note += "\n\(AssistantSafetyPolicy.strippedFileHistoryMarkerPrefix)\(names)\(AssistantSafetyPolicy.strippedFileHistoryMarkerSuffix)"
                 }
                 return ChatMessage(role: message.role, content: message.content + note)
             }
         }
+        let tainted = AssistantSafetyPolicy.conversationHasUntrustedAttachment(
+            history: modelHistory,
+            persistedFlag: hasUntrustedAttachment
+        )
         var history = archive
         history.conversations.removeAll { $0.id == id }
         let title = String((messages.first { $0.role == "user" }?.content ?? "对话").prefix(40))
         history.conversations.insert(ConversationRecord(id: id, title: title, date: Date(), messages: withoutAttachments(messages),
-            modelHistory: withoutAttachments(modelHistory), importing: importing, importTable: importTable), at: 0)
+            modelHistory: withoutAttachments(modelHistory), importing: importing, importTable: importTable, hasUntrustedAttachment: tainted), at: 0)
         history.conversations = Array(history.conversations.prefix(20))
         try persistArchive(history)
     }
