@@ -30,6 +30,41 @@ enum ImageAttachment {
         kCGImagePropertyCIFFDictionary as String
     ]
 
+    struct ValidatedImageSource {
+        let source: CGImageSource
+        let typeIdentifier: CFString
+        let properties: [String: Any]
+        let validation: ImageAttachmentBounds.DimensionValidation
+        let conversionMaxPixelSize: Int
+    }
+
+    static func validatedImageSource(
+        from data: Data,
+        unreadableMessage: String = "无法读取图片，请选择 20 MB 以下的图片。"
+    ) throws -> ValidatedImageSource {
+        try Task.checkCancellation()
+        guard ImageAttachmentBounds.isValidByteCount(data.count),
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let identifier = CGImageSourceGetType(source) else {
+            throw AppFailure(unreadableMessage)
+        }
+        try Task.checkCancellation()
+        let properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]) ?? [:]
+        let declaredWidth = pixelDimension(from: properties[kCGImagePropertyPixelWidth as String])
+        let declaredHeight = pixelDimension(from: properties[kCGImagePropertyPixelHeight as String])
+        let validation = ImageAttachmentBounds.validateDimensions(width: declaredWidth, height: declaredHeight)
+        guard let conversionMaxPixelSize = ImageAttachmentBounds.conversionMaxPixelSize(for: validation) else {
+            throw AppFailure("图片尺寸过大，请缩小后重试。")
+        }
+        return ValidatedImageSource(
+            source: source,
+            typeIdentifier: identifier,
+            properties: properties,
+            validation: validation,
+            conversionMaxPixelSize: conversionMaxPixelSize
+        )
+    }
+
     static func read(_ data: Data) async throws -> ChatImage {
         try Task.checkCancellation()
         let task = Task.detached(priority: .userInitiated) {
@@ -43,22 +78,9 @@ enum ImageAttachment {
     }
 
     static func readSynchronously(_ data: Data) throws -> ChatImage {
-        try Task.checkCancellation()
-        guard ImageAttachmentBounds.isValidByteCount(data.count),
-              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let identifier = CGImageSourceGetType(source) else {
-            throw AppFailure("无法读取图片，请选择 20 MB 以下的图片。")
-        }
-        try Task.checkCancellation()
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
-        let declaredWidth = pixelDimension(from: properties?[kCGImagePropertyPixelWidth as String])
-        let declaredHeight = pixelDimension(from: properties?[kCGImagePropertyPixelHeight as String])
-        let validation = ImageAttachmentBounds.validateDimensions(width: declaredWidth, height: declaredHeight)
-        guard let conversionMaxPixelSize = ImageAttachmentBounds.conversionMaxPixelSize(for: validation) else {
-            throw AppFailure("图片尺寸过大，请缩小后重试。")
-        }
-        let type = UTType(identifier as String)
-        let orientation = imageOrientation(from: properties ?? [:])
+        let validated = try validatedImageSource(from: data)
+        let type = UTType(validated.typeIdentifier as String)
+        let orientation = imageOrientation(from: validated.properties)
         let passThroughFormats: [(UTType, String)] = [
             (.jpeg, "image/jpeg"),
             (.png, "image/png"),
@@ -67,18 +89,18 @@ enum ImageAttachment {
         ]
         // Pass through clean, upright supported images with validated dimensions verbatim
         // to avoid unnecessary lossy re-encoding or format conversion.
-        if case .valid = validation,
+        if case .valid = validated.validation,
            orientation == 1,
-           !hasSensitiveMetadata(in: properties ?? [:]),
+           !hasSensitiveMetadata(in: validated.properties),
            let mime = passThroughFormats.first(where: { type?.conforms(to: $0.0) == true })?.1 {
             try Task.checkCancellation()
             return ChatImage(data: data, mimeType: mime)
         }
         try Task.checkCancellation()
         guard let image = decodeOrientedImage(
-            from: source,
-            validation: validation,
-            maxPixelSize: conversionMaxPixelSize,
+            from: validated.source,
+            validation: validated.validation,
+            maxPixelSize: validated.conversionMaxPixelSize,
             orientation: orientation
         ) else {
             throw AppFailure("图片格式无法转换，请使用 JPEG 或 PNG。")

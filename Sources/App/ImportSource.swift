@@ -47,16 +47,14 @@ enum ImportSource {
 
         // 2. Images
         if isImage(data: data, type: type, filename: filename) {
-            async let attachmentTask = ImageAttachment.read(data)
-            async let recognizedTextTask: String = {
-                if allowDirectAIFallback {
-                    return await recognizeImageWithShortTimeout(data) ?? ""
-                } else {
-                    return (try? await ImageTextRecognition.recognize(data)) ?? ""
-                }
-            }()
-            let attachment = try await attachmentTask
-            let recognizedText = await recognizedTextTask
+            let attachment = try await ImageAttachment.read(data)
+            try Task.checkCancellation()
+            let recognizedText: String
+            if allowDirectAIFallback {
+                recognizedText = await recognizeImageWithShortTimeout(attachment.data) ?? ""
+            } else {
+                recognizedText = (try? await ImageTextRecognition.recognize(attachment.data)) ?? ""
+            }
             let plain = ImageAttachment.plainText(recognizedText)
             if allowDirectAIFallback && plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return ImportPayload(
@@ -271,7 +269,7 @@ enum ImportSource {
                 inspectPage: { index in
                     guard let page = document.page(at: index) else { return .skip }
                     if let content = page.string,
-                       content.count > maxTextCharacters || content.contains(where: { !$0.isWhitespace }) {
+                       content.contains(where: { !$0.isWhitespace }) || content.count > maxTextCharacters {
                         return .text(content)
                     }
                     return .needsOCR
