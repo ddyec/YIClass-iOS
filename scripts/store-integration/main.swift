@@ -5,12 +5,83 @@ import YIClassCore
 import UniformTypeIdentifiers
 
 @main struct StoreCheck {
+    private static func pngCRC32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : (crc >> 1)
+            }
+        }
+        return ~crc
+    }
+
+    private static func makeOversizedHeaderPNG(width: UInt32, height: UInt32) -> Data {
+        func appendChunk(_ type: String, payload: Data, to output: inout Data) {
+            var length = UInt32(payload.count).bigEndian
+            output.append(Data(bytes: &length, count: 4))
+            let typeAndPayload = Data(type.utf8) + payload
+            output.append(typeAndPayload)
+            var crc = pngCRC32(typeAndPayload).bigEndian
+            output.append(Data(bytes: &crc, count: 4))
+        }
+        var data = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        var ihdr = Data()
+        var w = width.bigEndian
+        var h = height.bigEndian
+        ihdr.append(Data(bytes: &w, count: 4))
+        ihdr.append(Data(bytes: &h, count: 4))
+        ihdr.append(contentsOf: [8, 2, 0, 0, 0])
+        appendChunk("IHDR", payload: ihdr, to: &data)
+        appendChunk("IEND", payload: Data(), to: &data)
+        return data
+    }
+
     @MainActor static func main() async throws {
         let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=")!
         let attachment = try await ImageAttachment.read(png)
         precondition(attachment.data == png && attachment.mimeType == "image/png")
         precondition(ImageAttachment.plainText("[x=0.1 y=0.2 w=0.3 h=0.4] 关于调课的通知") == "关于调课的通知")
         print("PASS: original PNG is preserved byte-for-byte and OCR coordinates stay out of display text")
+        // Verify oversized PNG headers are rejected before decoding in ImageAttachment, ImageTextRecognition, and ImportSource
+        let oversizedAxisPNG = makeOversizedHeaderPNG(width: UInt32(ImageAttachmentBounds.maxPixelDimension + 1), height: 100)
+        let oversizedAreaPNG = makeOversizedHeaderPNG(width: 10_000, height: 10_000)
+        for oversized in [oversizedAxisPNG, oversizedAreaPNG] {
+            precondition(oversized.count < 100)
+            do {
+                _ = try await ImageAttachment.read(oversized)
+                fatalError("Oversized PNG accepted by ImageAttachment.read")
+            } catch let error as AppFailure {
+                precondition(error.localizedDescription == "图片尺寸过大，请缩小后重试。", "Unexpected error: \(error.localizedDescription)")
+            }
+            do {
+                _ = try await ImageTextRecognition.recognize(oversized)
+                fatalError("Oversized PNG accepted by ImageTextRecognition.recognize")
+            } catch let error as AppFailure {
+                precondition(error.localizedDescription == "图片尺寸过大，请缩小后重试。", "Unexpected error: \(error.localizedDescription)")
+            }
+            do {
+                _ = try await ImportSource.read(oversized, type: .png)
+                fatalError("Oversized PNG accepted by ImportSource.read")
+            } catch let error as AppFailure {
+                precondition(error.localizedDescription == "图片尺寸过大，请缩小后重试。", "Unexpected error: \(error.localizedDescription)")
+            }
+            do {
+                _ = try await ImportSource.read(oversized, type: .png, allowDirectAIFallback: true)
+                fatalError("Oversized PNG accepted by ImportSource.read with direct fallback")
+            } catch let error as AppFailure {
+                precondition(error.localizedDescription == "图片尺寸过大，请缩小后重试。", "Unexpected error: \(error.localizedDescription)")
+            }
+        }
+        do {
+            _ = try await ImageTextRecognition.recognize(Data())
+            fatalError("Empty data accepted by ImageTextRecognition.recognize")
+        } catch is AppFailure { }
+        let importedBlankImage = try await ImportSource.read(png, type: .png)
+        precondition(importedBlankImage.images == [attachment] && importedBlankImage.text.isEmpty)
+        let importedBlankFallback = try await ImportSource.read(png, type: .png, allowDirectAIFallback: true)
+        precondition(importedBlankFallback.images == [attachment] && importedBlankFallback.text.isEmpty && importedBlankFallback.autoDeliverToAI)
+        print("PASS: oversized PNG headers (>16384px axis and >64M pixels) are rejected before decoding in ImageAttachment, ImageTextRecognition, and ImportSource; valid blank PNG preserves attachment with empty OCR text")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yi-store-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

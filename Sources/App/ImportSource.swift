@@ -1,7 +1,10 @@
 import Foundation
+import CoreGraphics
 import PDFKit
 import UniformTypeIdentifiers
+#if canImport(UIKit)
 import UIKit
+#endif
 import YIClassCore
 
 struct ImportPayload: Sendable {
@@ -47,16 +50,14 @@ enum ImportSource {
 
         // 2. Images
         if type?.conforms(to: .image) == true {
-            async let attachmentTask = ImageAttachment.read(data)
-            async let recognizedTextTask: String = {
-                if allowDirectAIFallback {
-                    return await recognizeImageWithShortTimeout(data) ?? ""
-                } else {
-                    return (try? await ImageTextRecognition.recognize(data)) ?? ""
-                }
-            }()
-            let attachment = try await attachmentTask
-            let recognizedText = await recognizedTextTask
+            let attachment = try await ImageAttachment.read(data)
+            try Task.checkCancellation()
+            let recognizedText: String
+            if allowDirectAIFallback {
+                recognizedText = await recognizeImageWithShortTimeout(attachment.data) ?? ""
+            } else {
+                recognizedText = (try? await ImageTextRecognition.recognize(attachment.data)) ?? ""
+            }
             let plain = ImageAttachment.plainText(recognizedText)
             if allowDirectAIFallback && plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return ImportPayload(
@@ -245,10 +246,15 @@ enum ImportSource {
                 return .needsOCR
             },
             renderPage: { index -> CGImage in
+                #if canImport(UIKit)
                 guard let page = document.page(at: index) else { throw AppFailure("PDF 页面无法读取。") }
                 let image = page.thumbnail(of: CGSize(width: 2200, height: 3000), for: .mediaBox)
                 guard let cgImage = image.cgImage else { throw AppFailure("PDF 页面无法读取。") }
                 return cgImage
+                #else
+                _ = index
+                throw AppFailure("PDF 页面无法读取。")
+                #endif
             },
             recognize: { cgImage in
                 try await ImageTextRecognition.recognize(cgImage: cgImage)
@@ -320,6 +326,7 @@ enum ImportSource {
     }
 
     private static func renderPDFPageImages(_ document: PDFDocument) -> [ChatImage] {
+        #if canImport(UIKit)
         guard document.pageCount > 0 else { return [] }
         let pageCount = min(document.pageCount, maxDirectPDFPages)
         let maxLongEdge: CGFloat = pageCount <= 4 ? 2200 : 1700
@@ -343,6 +350,10 @@ enum ImportSource {
             images.append(ChatImage(data: bytes, mimeType: "image/jpeg"))
         }
         return images
+        #else
+        _ = document
+        return []
+        #endif
     }
 
     // MARK: - Helpers

@@ -30,23 +30,45 @@ enum ImageAttachment {
         kCGImagePropertyCIFFDictionary as String
     ]
 
+    struct ValidatedImageSource {
+        let source: CGImageSource
+        let typeIdentifier: CFString
+        let properties: [String: Any]
+        let validation: ImageAttachmentBounds.DimensionValidation
+        let conversionMaxPixelSize: Int
+    }
+
+    static func validatedImageSource(
+        from data: Data,
+        unreadableMessage: String = "无法读取图片，请选择 20 MB 以下的图片。"
+    ) throws -> ValidatedImageSource {
+        guard !data.isEmpty,
+              data.count <= ImageAttachmentBounds.maxByteCount,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let identifier = CGImageSourceGetType(source) else {
+            throw AppFailure(unreadableMessage)
+        }
+        let properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]) ?? [:]
+        let declaredWidth = pixelDimension(from: properties[kCGImagePropertyPixelWidth as String])
+        let declaredHeight = pixelDimension(from: properties[kCGImagePropertyPixelHeight as String])
+        let validation = ImageAttachmentBounds.validateDimensions(width: declaredWidth, height: declaredHeight)
+        guard let conversionMaxPixelSize = ImageAttachmentBounds.conversionMaxPixelSize(for: validation) else {
+            throw AppFailure("图片尺寸过大，请缩小后重试。")
+        }
+        return ValidatedImageSource(
+            source: source,
+            typeIdentifier: identifier,
+            properties: properties,
+            validation: validation,
+            conversionMaxPixelSize: conversionMaxPixelSize
+        )
+    }
+
     static func read(_ data: Data) async throws -> ChatImage {
         try await Task.detached(priority: .userInitiated) {
-            guard !data.isEmpty,
-                  data.count <= ImageAttachmentBounds.maxByteCount,
-                  let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  let identifier = CGImageSourceGetType(source) else {
-                throw AppFailure("无法读取图片，请选择 20 MB 以下的图片。")
-            }
-            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
-            let declaredWidth = pixelDimension(from: properties?[kCGImagePropertyPixelWidth as String])
-            let declaredHeight = pixelDimension(from: properties?[kCGImagePropertyPixelHeight as String])
-            let validation = ImageAttachmentBounds.validateDimensions(width: declaredWidth, height: declaredHeight)
-            guard let conversionMaxPixelSize = ImageAttachmentBounds.conversionMaxPixelSize(for: validation) else {
-                throw AppFailure("图片尺寸过大，请缩小后重试。")
-            }
-            let type = UTType(identifier as String)
-            let orientation = imageOrientation(from: properties ?? [:])
+            let validated = try validatedImageSource(from: data)
+            let type = UTType(validated.typeIdentifier as String)
+            let orientation = imageOrientation(from: validated.properties)
             let passThroughFormats: [(UTType, String)] = [
                 (.jpeg, "image/jpeg"),
                 (.png, "image/png"),
@@ -55,16 +77,16 @@ enum ImageAttachment {
             ]
             // Pass through clean, upright supported images with validated dimensions verbatim
             // to avoid unnecessary lossy re-encoding or format conversion.
-            if case .valid = validation,
+            if case .valid = validated.validation,
                orientation == 1,
-               !hasSensitiveMetadata(in: properties ?? [:]),
+               !hasSensitiveMetadata(in: validated.properties),
                let mime = passThroughFormats.first(where: { type?.conforms(to: $0.0) == true })?.1 {
                 return ChatImage(data: data, mimeType: mime)
             }
             guard let image = decodeOrientedImage(
-                from: source,
-                validation: validation,
-                maxPixelSize: conversionMaxPixelSize,
+                from: validated.source,
+                validation: validated.validation,
+                maxPixelSize: validated.conversionMaxPixelSize,
                 orientation: orientation
             ) else {
                 throw AppFailure("图片格式无法转换，请使用 JPEG 或 PNG。")
@@ -174,7 +196,7 @@ final class ImageThumbnailLoader: @unchecked Sendable {
             if let hit = cache.object(forKey: key) {
                 return hit
             }
-            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            guard let validated = try? ImageAttachment.validatedImageSource(from: data) else {
                 return nil
             }
             let options: [CFString: Any] = [
@@ -183,7 +205,7 @@ final class ImageThumbnailLoader: @unchecked Sendable {
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceThumbnailMaxPixelSize: pixelSize
             ]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(validated.source, 0, options as CFDictionary) else {
                 return nil
             }
             let image = UIImage(cgImage: cgImage)

@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(FoundationModels) && !os(macOS)
 import FoundationModels
+#endif
 import CoreGraphics
 import Security
 import Vision
@@ -52,6 +54,7 @@ actor APIKeyStore {
     }
 }
 
+#if canImport(FoundationModels) && !os(macOS)
 enum AIService {
     static var availability: String {
         switch SystemLanguageModel.default.availability {
@@ -319,16 +322,25 @@ enum AIService {
     }
 
 }
+#endif
 
 enum ImageTextRecognition {
     static func recognize(_ data: Data) async throws -> String {
         let task = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
-            guard data.count <= 20_000_000, let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 3000] as CFDictionary) else {
+            let validated = try ImageAttachment.validatedImageSource(
+                from: data,
+                unreadableMessage: "无法读取图片，请选择 20 MB 以下的课表截图。"
+            )
+            guard let maxPixelSize = ImageAttachmentBounds.ocrMaxPixelSize(for: validated.validation) else {
+                throw AppFailure("图片尺寸过大，请缩小后重试。")
+            }
+            guard let image = CGImageSourceCreateThumbnailAtIndex(validated.source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ] as CFDictionary) else {
                 throw AppFailure("无法读取图片，请选择 20 MB 以下的课表截图。")
             }
             return try recognizeSynchronously(cgImage: image)

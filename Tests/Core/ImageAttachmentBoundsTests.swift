@@ -37,3 +37,12 @@ import Testing
     #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .missingOrZero) == ImageAttachmentBounds.fallbackMaxPixelSize)
     #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .exceedsLimit) == nil)
 }
+
+@Test func ocrMaxPixelSizeBoundsValidAndFallbackDimensionsAndRejectsOversized() {
+    #expect(ImageAttachmentBounds.ocrMaxPixelSize(for: .valid(width: 800, height: 600)) == 800)
+    #expect(ImageAttachmentBounds.ocrMaxPixelSize(for: .valid(width: 3000, height: 2000)) == 3_000)
+    #expect(ImageAttachmentBounds.ocrMaxPixelSize(for: .valid(width: 4032, height: 3024)) == ImageAttachmentBounds.maxOCRPixelSize)
+    #expect(ImageAttachmentBounds.ocrMaxPixelSize(for: .valid(width: 1290, height: 12_000)) == ImageAttachmentBounds.maxOCRPixelSize)
+    #expect(ImageAttachmentBounds.ocrMaxPixelSize(for: .missingOrZero) == ImageAttachmentBounds.maxOCRPixelSize)
+    #expect(ImageAttachmentBounds.ocrMaxPixelSize(for: .exceedsLimit) == nil)
+}

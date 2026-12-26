@@ -5,6 +5,7 @@ public enum ImageAttachmentBounds {
     public static let maxPixelDimension = 16_384
     public static let maxTotalPixels = 64_000_000
     public static let fallbackMaxPixelSize = 3_000
+    public static let maxOCRPixelSize = 3_000
 
     public enum DimensionValidation: Equatable, Sendable {
         case valid(width: Int, height: Int)
@@ -34,5 +35,12 @@ public enum ImageAttachmentBounds {
         case .exceedsLimit:
             return nil
         }
+    }
+
+    public static func ocrMaxPixelSize(for validation: DimensionValidation) -> Int? {
+        guard let conversionSize = conversionMaxPixelSize(for: validation) else {
+            return nil
+        }
+        return min(conversionSize, maxOCRPixelSize)
     }
 }
