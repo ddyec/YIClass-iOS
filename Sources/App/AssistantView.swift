@@ -360,7 +360,8 @@ struct AssistantView: View {
                         data: loadedFile.data,
                         type: loadedFile.type,
                         filename: filename,
-                        preferRawFile: rawFile
+                        preferRawFile: rawFile,
+                        skipSpreadsheetExtraction: true
                     )
                 }.value
                 deliverDirectlyToAI(fallback, filename: filename)
