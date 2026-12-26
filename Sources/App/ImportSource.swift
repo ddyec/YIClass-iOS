@@ -76,7 +76,11 @@ enum ImportSource {
         }
 
         // 4. Spreadsheets (.xlsx, HTML/SpreadsheetML .xls, .csv, .tsv)
-        if let extractedTable = SpreadsheetExtractor.extract(data, filename: filename) {
+        if let extractedTable = SpreadsheetExtractor.extract(
+            data,
+            filename: filename,
+            maxCharacters: maxTextCharacters + 1
+        ) {
             let trimmed = extractedTable.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 if trimmed.count <= maxTextCharacters {
@@ -162,7 +166,11 @@ enum ImportSource {
                 fallbackReason: "本地图片解析未完成"
             )
         }
-        let auxiliaryText = SpreadsheetExtractor.extract(data, filename: filename)
+        let auxiliaryText = SpreadsheetExtractor.extract(
+            data,
+            filename: filename,
+            maxCharacters: maxAuxiliaryTextCharacters
+        )
             .map { String($0.prefix(maxAuxiliaryTextCharacters)) }
             ?? SpreadsheetExtractor.decodeText(data).map { String($0.prefix(maxAuxiliaryTextCharacters)) }
             ?? ""

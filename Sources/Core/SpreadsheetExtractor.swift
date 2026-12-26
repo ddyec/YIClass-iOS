@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
 #if canImport(Compression)
 import Compression
 #endif
@@ -43,22 +46,23 @@ public enum SpreadsheetExtractor {
 
     /// Attempts to extract structured tabular text from .xlsx, HTML/SpreadsheetML .xls, .csv, or .tsv data.
     /// Returns `nil` when the payload is not a supported spreadsheet format (e.g., legacy binary OLE2 .xls or .numbers).
-    public static func extract(_ data: Data, filename: String = "") -> String? {
+    public static func extract(_ data: Data, filename: String = "", maxCharacters: Int = maxOutputCharacters) -> String? {
         guard !data.isEmpty else { return nil }
+        let limit = min(max(maxCharacters, 0), maxOutputCharacters)
         let ext = (filename as NSString).pathExtension.lowercased()
 
         // 1. OOXML .xlsx (ZIP archive)
         if data.starts(with: [0x50, 0x4B, 0x03, 0x04]) {
-            if let extracted = extractXLSX(data) {
-                return truncate(extracted)
+            if let extracted = extractXLSX(data, maxCharacters: limit) {
+                return truncate(extracted, limit: limit)
             }
             return nil
         }
 
         // 2. Legacy binary OLE2 .xls (BIFF8 / BIFF5)
         if data.starts(with: [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-            if let extracted = extractBinaryXLS(data) {
-                return truncate(extracted)
+            if let extracted = extractBinaryXLS(data, maxCharacters: limit) {
+                return truncate(extracted, limit: limit)
             }
             return nil
         }
@@ -71,32 +75,32 @@ public enum SpreadsheetExtractor {
 
         // 2. Excel 2003 SpreadsheetML XML (.xls / .xml exported by many school portals)
         if loweredPrefix.contains("<workbook") && (loweredPrefix.contains("<worksheet") || loweredPrefix.contains("<row")) {
-            if let extracted = extractSpreadsheetML(data) {
-                return truncate(extracted)
+            if let extracted = extractSpreadsheetML(data, maxCharacters: limit) {
+                return truncate(extracted, limit: limit)
             }
         }
 
         // 3. HTML table (many Chinese university portal .xls exports are HTML tables)
         if loweredPrefix.contains("<table") || loweredPrefix.contains("<html") || loweredPrefix.contains("<tr") {
-            if let extracted = extractHTMLTable(trimmed) {
-                return truncate(extracted)
+            if let extracted = extractHTMLTable(trimmed, maxCharacters: limit) {
+                return truncate(extracted, limit: limit)
             }
         }
 
         // 4. CSV / TSV
         if ext == "csv" || ext == "tsv" {
             let delimiter: Character = ext == "tsv" ? "\t" : detectDelimiter(in: trimmed)
-            if let extracted = extractDelimited(trimmed, delimiter: delimiter) {
-                return truncate(extracted)
+            if let extracted = extractDelimited(trimmed, delimiter: delimiter, maxCharacters: limit) {
+                return truncate(extracted, limit: limit)
             }
         }
 
         return nil
     }
 
-    private static func truncate(_ text: String) -> String {
-        guard text.count > maxOutputCharacters else { return text }
-        return String(text.prefix(maxOutputCharacters))
+    private static func truncate(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit))
     }
 
     private static func columnLabel(for index: Int) -> String {
@@ -140,21 +144,31 @@ public enum SpreadsheetExtractor {
         return lines.joined(separator: " / ")
     }
 
+    private static func sheetHeader(for name: String?) -> String? {
+        guard let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return "[工作表: \(name)]"
+    }
+
+    private static func formatRow(rowNumber: Int, cells: [(column: Int, value: String)]) -> String? {
+        let renderedCells = cells
+            .sorted { $0.column < $1.column }
+            .compactMap { cell -> String? in
+                let cleaned = cleanCellValue(cell.value)
+                guard !cleaned.isEmpty else { return nil }
+                return "\(columnLabel(for: cell.column))=\(cleaned)"
+            }
+        guard !renderedCells.isEmpty else { return nil }
+        return "行\(rowNumber): " + renderedCells.joined(separator: " | ")
+    }
+
     private static func formatSheet(name: String?, rows: [(rowNumber: Int, cells: [(column: Int, value: String)])]) -> String? {
         var lines: [String] = []
-        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines.append("[工作表: \(name)]")
+        if let header = sheetHeader(for: name) {
+            lines.append(header)
         }
         for row in rows {
-            let renderedCells = row.cells
-                .sorted { $0.column < $1.column }
-                .compactMap { cell -> String? in
-                    let cleaned = cleanCellValue(cell.value)
-                    guard !cleaned.isEmpty else { return nil }
-                    return "\(columnLabel(for: cell.column))=\(cleaned)"
-                }
-            if !renderedCells.isEmpty {
-                lines.append("行\(row.rowNumber): " + renderedCells.joined(separator: " | "))
+            if let line = formatRow(rowNumber: row.rowNumber, cells: row.cells) {
+                lines.append(line)
             }
         }
         guard lines.count > (name == nil ? 0 : 1) else { return nil }
@@ -171,7 +185,7 @@ public enum SpreadsheetExtractor {
         let localHeaderOffset: Int
     }
 
-    private static func extractXLSX(_ data: Data) -> String? {
+    private static func extractXLSX(_ data: Data, maxCharacters: Int) -> String? {
         guard let entries = parseZipCentralDirectory(data) else { return nil }
         var totalInflated = 0
         func readEntry(_ name: String) -> Data? {
@@ -193,11 +207,28 @@ public enum SpreadsheetExtractor {
         guard !sheets.isEmpty else { return nil }
 
         var outputSections: [String] = []
+        var totalCharacters = 0
         for sheet in sheets {
+            if !outputSections.isEmpty && totalCharacters >= maxCharacters {
+                break
+            }
             guard let sheetData = readEntry(sheet.path) else { continue }
-            let rows = parseWorksheet(sheetData, sharedStrings: sharedStrings)
-            if let formatted = formatSheet(name: sheet.name, rows: rows) {
+            let separatorCost = outputSections.isEmpty ? 0 : 2
+            let remainingBudget = max(0, maxCharacters - totalCharacters - separatorCost)
+            if let formatted = parseWorksheet(
+                sheetData,
+                sharedStrings: sharedStrings,
+                sheetName: sheet.name,
+                maxCharacters: remainingBudget
+            ) {
+                if !outputSections.isEmpty {
+                    totalCharacters += 2
+                }
                 outputSections.append(formatted)
+                totalCharacters += formatted.count
+                if totalCharacters >= maxCharacters {
+                    break
+                }
             }
         }
         guard !outputSections.isEmpty else { return nil }
@@ -209,12 +240,27 @@ public enum SpreadsheetExtractor {
         return UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
     }
 
+    private static func readUInt16LE(_ data: Data, in range: Range<Int>, at offset: Int) -> UInt16? {
+        let pos = range.lowerBound + offset
+        guard offset >= 0, pos + 2 <= range.upperBound else { return nil }
+        return UInt16(data[pos]) | (UInt16(data[pos + 1]) << 8)
+    }
+
     private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32? {
         guard offset >= 0, offset + 4 <= data.count else { return nil }
         return UInt32(data[offset])
             | (UInt32(data[offset + 1]) << 8)
             | (UInt32(data[offset + 2]) << 16)
             | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readUInt32LE(_ data: Data, in range: Range<Int>, at offset: Int) -> UInt32? {
+        let pos = range.lowerBound + offset
+        guard offset >= 0, pos + 4 <= range.upperBound else { return nil }
+        return UInt32(data[pos])
+            | (UInt32(data[pos + 1]) << 8)
+            | (UInt32(data[pos + 2]) << 16)
+            | (UInt32(data[pos + 3]) << 24)
     }
 
     private static func parseZipCentralDirectory(_ data: Data) -> [String: ZipEntry]? {
@@ -414,10 +460,20 @@ public enum SpreadsheetExtractor {
         return delegate.sheets
     }
 
-    private static func parseWorksheet(_ data: Data, sharedStrings: [String]) -> [(rowNumber: Int, cells: [(column: Int, value: String)])] {
+    private static func parseWorksheet(
+        _ data: Data,
+        sharedStrings: [String],
+        sheetName: String?,
+        maxCharacters: Int
+    ) -> String? {
         final class Delegate: NSObject, XMLParserDelegate {
             let sharedStrings: [String]
-            var rows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
+            let sheetName: String?
+            let sheetHeader: String?
+            let maxCharacters: Int
+            var rowLines: [String] = []
+            var charCount = 0
+            var didReachBudget = false
             var currentRowNumber = 0
             var currentRowCells: [(column: Int, value: String)] = []
             var nextColumn = 0
@@ -427,9 +483,22 @@ public enum SpreadsheetExtractor {
             var capturingValue = false
             var valueBuffer = ""
 
-            init(sharedStrings: [String]) { self.sharedStrings = sharedStrings }
+            init(sharedStrings: [String], sheetName: String?, maxCharacters: Int) {
+                self.sharedStrings = sharedStrings
+                self.sheetName = sheetName
+                self.sheetHeader = SpreadsheetExtractor.sheetHeader(for: sheetName)
+                self.maxCharacters = maxCharacters
+            }
+
+            var hasValidSheet: Bool {
+                if sheetName != nil && sheetHeader == nil {
+                    return rowLines.count > 1
+                }
+                return !rowLines.isEmpty
+            }
 
             func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String] = [:]) {
+                guard !didReachBudget else { return }
                 let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
                 switch local {
                 case "row":
@@ -455,10 +524,12 @@ public enum SpreadsheetExtractor {
             }
 
             func parser(_ parser: XMLParser, foundCharacters string: String) {
+                guard !didReachBudget else { return }
                 if capturingValue { valueBuffer += string }
             }
 
             func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+                guard !didReachBudget else { return }
                 let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
                 switch local {
                 case "v", "t":
@@ -479,28 +550,48 @@ public enum SpreadsheetExtractor {
                     }
                     valueBuffer = ""
                 case "row":
-                    if !currentRowCells.isEmpty {
-                        rows.append((currentRowNumber, currentRowCells))
+                    if !currentRowCells.isEmpty,
+                       let line = SpreadsheetExtractor.formatRow(rowNumber: currentRowNumber, cells: currentRowCells) {
+                        if rowLines.isEmpty {
+                            charCount += sheetHeader.map { $0.count + 1 } ?? 0
+                        } else {
+                            charCount += 1
+                        }
+                        rowLines.append(line)
+                        charCount += line.count
+                        if hasValidSheet && charCount >= maxCharacters {
+                            didReachBudget = true
+                            parser.abortParsing()
+                        }
                     }
                 default:
                     break
                 }
             }
         }
-        let delegate = Delegate(sharedStrings: sharedStrings)
+        let delegate = Delegate(sharedStrings: sharedStrings, sheetName: sheetName, maxCharacters: maxCharacters)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
-        parser.parse()
-        return delegate.rows
+        _ = parser.parse()
+        guard delegate.hasValidSheet else { return nil }
+        if let header = delegate.sheetHeader {
+            return header + "\n" + delegate.rowLines.joined(separator: "\n")
+        }
+        return delegate.rowLines.joined(separator: "\n")
     }
 
     // MARK: - SpreadsheetML XML (.xls / .xml)
 
-    private static func extractSpreadsheetML(_ data: Data) -> String? {
+    private static func extractSpreadsheetML(_ data: Data, maxCharacters: Int) -> String? {
         final class Delegate: NSObject, XMLParserDelegate {
-            var sheets: [(name: String?, rows: [(rowNumber: Int, cells: [(column: Int, value: String)])])] = []
+            let maxCharacters: Int
+            var sections: [String] = []
+            var totalCharacters = 0
             var currentSheetName: String?
-            var currentRows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
+            var currentSheetHeader: String?
+            var currentRowLines: [String] = []
+            var currentSheetCharacters = 0
+            var didReachBudget = false
             var currentRowNumber = 0
             var currentRowCells: [(column: Int, value: String)] = []
             var nextColumn = 0
@@ -508,12 +599,47 @@ public enum SpreadsheetExtractor {
             var inData = false
             var buffer = ""
 
+            init(maxCharacters: Int) {
+                self.maxCharacters = maxCharacters
+            }
+
+            var hasValidCurrentSheet: Bool {
+                if currentSheetName != nil && currentSheetHeader == nil {
+                    return currentRowLines.count > 1
+                }
+                return !currentRowLines.isEmpty
+            }
+
+            func flushCurrentSheet() {
+                guard hasValidCurrentSheet else {
+                    currentRowLines = []
+                    currentSheetCharacters = 0
+                    return
+                }
+                let formatted: String
+                if let header = currentSheetHeader {
+                    formatted = header + "\n" + currentRowLines.joined(separator: "\n")
+                } else {
+                    formatted = currentRowLines.joined(separator: "\n")
+                }
+                if !sections.isEmpty {
+                    totalCharacters += 2
+                }
+                sections.append(formatted)
+                totalCharacters += formatted.count
+                currentRowLines = []
+                currentSheetCharacters = 0
+            }
+
             func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String] = [:]) {
+                guard !didReachBudget else { return }
                 let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
                 switch local {
                 case "Worksheet":
                     currentSheetName = attributes["ss:Name"] ?? attributes["Name"]
-                    currentRows = []
+                    currentSheetHeader = SpreadsheetExtractor.sheetHeader(for: currentSheetName)
+                    currentRowLines = []
+                    currentSheetCharacters = 0
                     currentRowNumber = 0
                 case "Row":
                     if let idx = (attributes["ss:Index"] ?? attributes["Index"]).flatMap(Int.init) {
@@ -541,10 +667,12 @@ public enum SpreadsheetExtractor {
             }
 
             func parser(_ parser: XMLParser, foundCharacters string: String) {
+                guard !didReachBudget else { return }
                 if inData { buffer += string }
             }
 
             func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+                guard !didReachBudget else { return }
                 let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
                 switch local {
                 case "Data":
@@ -553,25 +681,44 @@ public enum SpreadsheetExtractor {
                         currentRowCells.append((currentColumn, buffer))
                     }
                 case "Row":
-                    if !currentRowCells.isEmpty {
-                        currentRows.append((currentRowNumber, currentRowCells))
+                    if !currentRowCells.isEmpty,
+                       let line = SpreadsheetExtractor.formatRow(rowNumber: currentRowNumber, cells: currentRowCells) {
+                        if currentRowLines.isEmpty {
+                            currentSheetCharacters += currentSheetHeader.map { $0.count + 1 } ?? 0
+                        } else {
+                            currentSheetCharacters += 1
+                        }
+                        currentRowLines.append(line)
+                        currentSheetCharacters += line.count
+                        if hasValidCurrentSheet {
+                            let projectedTotal = totalCharacters + (sections.isEmpty ? 0 : 2) + currentSheetCharacters
+                            if projectedTotal >= maxCharacters {
+                                didReachBudget = true
+                                parser.abortParsing()
+                            }
+                        }
                     }
                 case "Worksheet":
-                    if !currentRows.isEmpty {
-                        sheets.append((currentSheetName, currentRows))
+                    flushCurrentSheet()
+                    if !sections.isEmpty && totalCharacters >= maxCharacters {
+                        didReachBudget = true
+                        parser.abortParsing()
                     }
                 default:
                     break
                 }
             }
         }
-        let delegate = Delegate()
+        let delegate = Delegate(maxCharacters: maxCharacters)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
-        guard parser.parse() else { return nil }
-        let sections = delegate.sheets.compactMap { formatSheet(name: $0.name, rows: $0.rows) }
-        guard !sections.isEmpty else { return nil }
-        return sections.joined(separator: "\n\n")
+        let parsed = parser.parse()
+        guard parsed || delegate.didReachBudget else { return nil }
+        if delegate.didReachBudget {
+            delegate.flushCurrentSheet()
+        }
+        guard !delegate.sections.isEmpty else { return nil }
+        return delegate.sections.joined(separator: "\n\n")
     }
 
     // MARK: - HTML Tables (portal-exported .xls / .html)
@@ -580,14 +727,19 @@ public enum SpreadsheetExtractor {
     private static let cellRegex = try! NSRegularExpression(pattern: #"<t[dh]\b[^>]*>(.*?)</t[dh]>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
     private static let brRegex = try! NSRegularExpression(pattern: #"<br\s*/?>"#, options: [.caseInsensitive])
     private static let tagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#, options: [.dotMatchesLineSeparators])
+    private static let numericEntityRegex = try! NSRegularExpression(pattern: #"&#(?:x([0-9a-fA-F]+)|(\d+));"#)
 
-    private static func extractHTMLTable(_ html: String) -> String? {
+    private static func extractHTMLTable(_ html: String, maxCharacters: Int) -> String? {
         let ns = html as NSString
-        let rowMatches = rowRegex.matches(in: html, range: NSRange(location: 0, length: ns.length))
-        guard !rowMatches.isEmpty else { return nil }
+        var lines: [String] = []
+        var totalCharacters = 0
+        var rowIdx = 0
 
-        var rows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
-        for (rowIdx, rowMatch) in rowMatches.enumerated() {
+        rowRegex.enumerateMatches(in: html, range: NSRange(location: 0, length: ns.length)) { rowMatch, _, stop in
+            guard let rowMatch else { return }
+            let currentRowNumber = rowIdx + 1
+            rowIdx += 1
+
             let rowContent = ns.substring(with: rowMatch.range(at: 1))
             let rowNS = rowContent as NSString
             let cellMatches = cellRegex.matches(in: rowContent, range: NSRange(location: 0, length: rowNS.length))
@@ -601,11 +753,19 @@ public enum SpreadsheetExtractor {
                     cells.append((colIdx, decoded))
                 }
             }
-            if !cells.isEmpty {
-                rows.append((rowIdx + 1, cells))
+            if !cells.isEmpty, let line = formatRow(rowNumber: currentRowNumber, cells: cells) {
+                if !lines.isEmpty {
+                    totalCharacters += 1
+                }
+                lines.append(line)
+                totalCharacters += line.count
+                if totalCharacters >= maxCharacters {
+                    stop.pointee = true
+                }
             }
         }
-        return formatSheet(name: nil, rows: rows)
+        guard !lines.isEmpty else { return nil }
+        return lines.joined(separator: "\n")
     }
 
     private static func decodeHTMLEntities(_ text: String) -> String {
@@ -619,9 +779,8 @@ public enum SpreadsheetExtractor {
             .replacingOccurrences(of: "&apos;", with: "'")
         // Decode numeric entities &#123; / &#x1A;
         guard result.contains("&#") else { return result }
-        let regex = try! NSRegularExpression(pattern: #"&#(?:x([0-9a-fA-F]+)|(\d+));"#)
         let ns = result as NSString
-        let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
+        let matches = numericEntityRegex.matches(in: result, range: NSRange(location: 0, length: ns.length))
         for match in matches.reversed() {
             let codePoint: UInt32?
             if match.range(at: 1).location != NSNotFound {
@@ -647,8 +806,10 @@ public enum SpreadsheetExtractor {
         return tabs > commas ? "\t" : ","
     }
 
-    private static func extractDelimited(_ text: String, delimiter: Character) -> String? {
-        var rows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
+    private static func extractDelimited(_ text: String, delimiter: Character, maxCharacters: Int) -> String? {
+        var lines: [String] = []
+        var totalCharacters = 0
+        var reachedBudget = false
         var currentRow: [String] = []
         var currentField = ""
         var inQuotes = false
@@ -687,8 +848,16 @@ public enum SpreadsheetExtractor {
                     let indexed = currentRow.enumerated().compactMap { idx, val -> (Int, String)? in
                         val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : (idx, val)
                     }
-                    if !indexed.isEmpty {
-                        rows.append((rowNumber, indexed))
+                    if !indexed.isEmpty, let line = formatRow(rowNumber: rowNumber, cells: indexed) {
+                        if !lines.isEmpty {
+                            totalCharacters += 1
+                        }
+                        lines.append(line)
+                        totalCharacters += line.count
+                        if totalCharacters >= maxCharacters {
+                            reachedBudget = true
+                            break
+                        }
                     }
                     rowNumber += 1
                     currentRow = []
@@ -698,16 +867,17 @@ public enum SpreadsheetExtractor {
             }
             i = text.index(after: i)
         }
-        if !currentField.isEmpty || !currentRow.isEmpty {
+        if !reachedBudget && (!currentField.isEmpty || !currentRow.isEmpty) {
             currentRow.append(currentField)
             let indexed = currentRow.enumerated().compactMap { idx, val -> (Int, String)? in
                 val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : (idx, val)
             }
-            if !indexed.isEmpty {
-                rows.append((rowNumber, indexed))
+            if !indexed.isEmpty, let line = formatRow(rowNumber: rowNumber, cells: indexed) {
+                lines.append(line)
             }
         }
-        return formatSheet(name: nil, rows: rows)
+        guard !lines.isEmpty else { return nil }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: - Legacy Binary OLE2 .xls (CFBF + BIFF8 / BIFF5)
@@ -718,10 +888,10 @@ public enum SpreadsheetExtractor {
     private static let cfbfFreeSect: UInt32 = 0xFFFFFFFF
     private static let cfbfSpecialStart: UInt32 = 0xFFFFFFFC
 
-    private static func extractBinaryXLS(_ data: Data) -> String? {
+    private static func extractBinaryXLS(_ data: Data, maxCharacters: Int) -> String? {
         let normalized = data.startIndex == 0 ? data : Data(data)
         guard let workbook = extractOLEWorkbookStream(normalized) else { return nil }
-        return parseBIFFWorkbook(workbook)
+        return parseBIFFWorkbook(workbook, maxCharacters: maxCharacters)
     }
 
     private static func extractOLEWorkbookStream(_ data: Data) -> Data? {
@@ -917,33 +1087,34 @@ public enum SpreadsheetExtractor {
     private struct BIFFRecord {
         let id: UInt16
         let offset: Int
-        let payload: Data
+        let payloadRange: Range<Int>
     }
 
     private struct BIFFChunkReader {
-        let chunks: [Data]
+        let data: Data
+        let chunkRanges: [Range<Int>]
         var chunkIndex = 0
         var offset = 0
 
         var hasMore: Bool {
-            while chunkIndex < chunks.count {
-                if offset < chunks[chunkIndex].count { return true }
-                return chunkIndex + 1 < chunks.count
+            while chunkIndex < chunkRanges.count {
+                if offset < chunkRanges[chunkIndex].count { return true }
+                return chunkIndex + 1 < chunkRanges.count
             }
             return false
         }
 
         mutating func advanceIfAtEnd() -> Bool {
-            while chunkIndex < chunks.count && offset >= chunks[chunkIndex].count {
+            while chunkIndex < chunkRanges.count && offset >= chunkRanges[chunkIndex].count {
                 chunkIndex += 1
                 offset = 0
             }
-            return chunkIndex < chunks.count
+            return chunkIndex < chunkRanges.count
         }
 
         mutating func readByte() -> UInt8? {
             guard advanceIfAtEnd() else { return nil }
-            let b = chunks[chunkIndex][offset]
+            let b = data[chunkRanges[chunkIndex].lowerBound + offset]
             offset += 1
             return b
         }
@@ -962,7 +1133,7 @@ public enum SpreadsheetExtractor {
             var remaining = count
             while remaining > 0 {
                 guard advanceIfAtEnd() else { return }
-                let avail = chunks[chunkIndex].count - offset
+                let avail = chunkRanges[chunkIndex].count - offset
                 let take = min(avail, remaining)
                 offset += take
                 remaining -= take
@@ -982,31 +1153,33 @@ public enum SpreadsheetExtractor {
             var remaining = Int(charCount)
 
             while remaining > 0 {
-                if chunkIndex < chunks.count && offset >= chunks[chunkIndex].count {
+                if chunkIndex < chunkRanges.count && offset >= chunkRanges[chunkIndex].count {
                     chunkIndex += 1
                     offset = 0
-                    guard chunkIndex < chunks.count else { break }
+                    guard chunkIndex < chunkRanges.count else { break }
                     // Crossing into a CONTINUE record mid-string starts with a 1-byte compression flag.
-                    if offset < chunks[chunkIndex].count {
-                        let contFlags = chunks[chunkIndex][offset]
+                    if offset < chunkRanges[chunkIndex].count {
+                        let contFlags = data[chunkRanges[chunkIndex].lowerBound + offset]
                         offset += 1
                         isUTF16 = (contFlags & 0x01) != 0
                     }
                 }
-                guard chunkIndex < chunks.count else { break }
-                let avail = chunks[chunkIndex].count - offset
+                guard chunkIndex < chunkRanges.count else { break }
+                let chunkRange = chunkRanges[chunkIndex]
+                let avail = chunkRange.count - offset
                 if avail <= 0 { continue }
+                let base = chunkRange.lowerBound
 
                 if isUTF16 {
                     let charsHere = min(remaining, avail / 2)
                     if charsHere == 0 {
                         // Odd trailing byte before CONTINUE boundary
-                        offset = chunks[chunkIndex].count
+                        offset = chunkRange.count
                         continue
                     }
                     for _ in 0..<charsHere {
-                        let lo = UInt16(chunks[chunkIndex][offset])
-                        let hi = UInt16(chunks[chunkIndex][offset + 1])
+                        let lo = UInt16(data[base + offset])
+                        let hi = UInt16(data[base + offset + 1])
                         utf16Units.append(lo | (hi << 8))
                         offset += 2
                     }
@@ -1014,7 +1187,7 @@ public enum SpreadsheetExtractor {
                 } else {
                     let charsHere = min(remaining, avail)
                     for _ in 0..<charsHere {
-                        utf16Units.append(UInt16(chunks[chunkIndex][offset]))
+                        utf16Units.append(UInt16(data[base + offset]))
                         offset += 1
                     }
                     remaining -= charsHere
@@ -1027,17 +1200,18 @@ public enum SpreadsheetExtractor {
         }
     }
 
-    private static func parseBIFFWorkbook(_ data: Data) -> String? {
+    private static func parseBIFFWorkbook(_ data: Data, maxCharacters: Int) -> String? {
+        let workbook = data.startIndex == 0 ? data : Data(data)
         var records: [BIFFRecord] = []
         records.reserveCapacity(512)
         var pos = 0
-        while pos + 4 <= data.count {
-            guard let id = readUInt16LE(data, at: pos),
-                  let len = readUInt16LE(data, at: pos + 2) else { break }
+        while pos + 4 <= workbook.count {
+            guard let id = readUInt16LE(workbook, at: pos),
+                  let len = readUInt16LE(workbook, at: pos + 2) else { break }
             let payloadStart = pos + 4
             let payloadEnd = payloadStart + Int(len)
-            guard payloadEnd <= data.count else { break }
-            records.append(BIFFRecord(id: id, offset: pos, payload: data.subdata(in: payloadStart..<payloadEnd)))
+            guard payloadEnd <= workbook.count else { break }
+            records.append(BIFFRecord(id: id, offset: pos, payloadRange: payloadStart..<payloadEnd))
             pos = payloadEnd
         }
         guard !records.isEmpty else { return nil }
@@ -1054,30 +1228,30 @@ public enum SpreadsheetExtractor {
             let rec = records[idx]
             if rec.id == 0x0809 { // BOF
                 if inGlobals { break }
-                if let version = readUInt16LE(rec.payload, at: 0) {
+                if let version = readUInt16LE(workbook, in: rec.payloadRange, at: 0) {
                     isBIFF8 = version >= 0x0600
                 }
                 inGlobals = true
             } else if rec.id == 0x000A && inGlobals { // EOF
                 idx += 1
                 break
-            } else if rec.id == 0x0042, let cp = readUInt16LE(rec.payload, at: 0) { // CODEPAGE
+            } else if rec.id == 0x0042, let cp = readUInt16LE(workbook, in: rec.payloadRange, at: 0) { // CODEPAGE
                 codepage = cp
-            } else if rec.id == 0x0085, rec.payload.count >= 8 { // BOUNDSHEET
-                let sheetOffset = Int(readUInt32LE(rec.payload, at: 0) ?? 0)
-                let sheetType = rec.payload[5]
+            } else if rec.id == 0x0085, rec.payloadRange.count >= 8 { // BOUNDSHEET
+                let sheetOffset = Int(readUInt32LE(workbook, in: rec.payloadRange, at: 0) ?? 0)
+                let sheetType = workbook[rec.payloadRange.lowerBound + 5]
                 if sheetType == 0x00 { // Worksheet
-                    let name = readBIFFShortString(rec.payload, at: 6, isBIFF8: isBIFF8, codepage: codepage) ?? ""
+                    let name = readBIFFShortString(workbook, in: rec.payloadRange, at: 6, isBIFF8: isBIFF8, codepage: codepage) ?? ""
                     boundSheets.append((name: name, offset: sheetOffset))
                 }
             } else if rec.id == 0x00FC { // SST
-                var chunks = [rec.payload]
+                var chunkRanges = [rec.payloadRange]
                 var nextIdx = idx + 1
                 while nextIdx < records.count && records[nextIdx].id == 0x003C { // CONTINUE
-                    chunks.append(records[nextIdx].payload)
+                    chunkRanges.append(records[nextIdx].payloadRange)
                     nextIdx += 1
                 }
-                sharedStrings = parseBIFFSharedStrings(chunks: chunks)
+                sharedStrings = parseBIFFSharedStrings(data: workbook, chunkRanges: chunkRanges)
                 idx = nextIdx - 1
             }
             idx += 1
@@ -1100,7 +1274,7 @@ public enum SpreadsheetExtractor {
             // Fallback: scan all worksheet BOF substreams (substream type 0x0010).
             for i in idx..<records.count {
                 let rec = records[i]
-                if rec.id == 0x0809, let subType = readUInt16LE(rec.payload, at: 2), subType == 0x0010 {
+                if rec.id == 0x0809, let subType = readUInt16LE(workbook, in: rec.payloadRange, at: 2), subType == 0x0010 {
                     sheetStarts.append((nil, i))
                 }
             }
@@ -1108,8 +1282,13 @@ public enum SpreadsheetExtractor {
         guard !sheetStarts.isEmpty else { return nil }
 
         var sections: [String] = []
+        var totalCharacters = 0
         for (sheetIndex, sheet) in sheetStarts.enumerated() {
+            if !sections.isEmpty && totalCharacters >= maxCharacters {
+                break
+            }
             let rows = parseBIFFWorksheet(
+                data: workbook,
                 records: records,
                 startIndex: sheet.startIndex,
                 sharedStrings: sharedStrings,
@@ -1118,15 +1297,22 @@ public enum SpreadsheetExtractor {
             )
             let sheetName = sheet.name ?? (sheetStarts.count > 1 ? "Sheet\(sheetIndex + 1)" : nil)
             if let formatted = formatSheet(name: sheetName, rows: rows) {
+                if !sections.isEmpty {
+                    totalCharacters += 2
+                }
                 sections.append(formatted)
+                totalCharacters += formatted.count
+                if totalCharacters >= maxCharacters {
+                    break
+                }
             }
         }
         guard !sections.isEmpty else { return nil }
         return sections.joined(separator: "\n\n")
     }
 
-    private static func parseBIFFSharedStrings(chunks: [Data]) -> [String] {
-        var reader = BIFFChunkReader(chunks: chunks)
+    private static func parseBIFFSharedStrings(data: Data, chunkRanges: [Range<Int>]) -> [String] {
+        var reader = BIFFChunkReader(data: data, chunkRanges: chunkRanges)
         guard reader.readUInt32() != nil,
               let uniqueCount = reader.readUInt32() else { return [] }
         let limit = min(Int(uniqueCount), maxBIFFSharedStrings)
@@ -1140,6 +1326,7 @@ public enum SpreadsheetExtractor {
     }
 
     private static func parseBIFFWorksheet(
+        data: Data,
         records: [BIFFRecord],
         startIndex: Int,
         sharedStrings: [String],
@@ -1165,69 +1352,71 @@ public enum SpreadsheetExtractor {
             // Skip nested substreams (e.g., embedded charts).
             guard depth == 1 else { i += 1; continue }
 
+            let range = rec.payloadRange
             switch rec.id {
             case 0x00FD: // LABELSST
-                if rec.payload.count >= 10,
-                   let row = readUInt16LE(rec.payload, at: 0),
-                   let col = readUInt16LE(rec.payload, at: 2),
-                   let sstIdx = readUInt32LE(rec.payload, at: 6),
+                if range.count >= 10,
+                   let row = readUInt16LE(data, in: range, at: 0),
+                   let col = readUInt16LE(data, in: range, at: 2),
+                   let sstIdx = readUInt32LE(data, in: range, at: 6),
                    Int(col) < maxColumnCount,
                    Int(sstIdx) < sharedStrings.count {
                     rowMap[Int(row) + 1, default: []].append((Int(col), sharedStrings[Int(sstIdx)]))
                 }
             case 0x0204, 0x00D6: // LABEL / RSTRING
-                if rec.payload.count >= 8,
-                   let row = readUInt16LE(rec.payload, at: 0),
-                   let col = readUInt16LE(rec.payload, at: 2),
+                if range.count >= 8,
+                   let row = readUInt16LE(data, in: range, at: 0),
+                   let col = readUInt16LE(data, in: range, at: 2),
                    Int(col) < maxColumnCount,
-                   let value = readBIFFLongString(rec.payload, at: 6, isBIFF8: isBIFF8, codepage: codepage) {
+                   let value = readBIFFLongString(data, in: range, at: 6, isBIFF8: isBIFF8, codepage: codepage) {
                     rowMap[Int(row) + 1, default: []].append((Int(col), value))
                 }
             case 0x0203: // NUMBER
-                if rec.payload.count >= 14,
-                   let row = readUInt16LE(rec.payload, at: 0),
-                   let col = readUInt16LE(rec.payload, at: 2),
+                if range.count >= 14,
+                   let row = readUInt16LE(data, in: range, at: 0),
+                   let col = readUInt16LE(data, in: range, at: 2),
                    Int(col) < maxColumnCount,
-                   let num = readDoubleLE(rec.payload, at: 6) {
+                   let num = readDoubleLE(data, in: range, at: 6) {
                     rowMap[Int(row) + 1, default: []].append((Int(col), formatExcelNumber(num)))
                 }
             case 0x027E: // RK
-                if rec.payload.count >= 10,
-                   let row = readUInt16LE(rec.payload, at: 0),
-                   let col = readUInt16LE(rec.payload, at: 2),
-                   let rk = readUInt32LE(rec.payload, at: 6),
+                if range.count >= 10,
+                   let row = readUInt16LE(data, in: range, at: 0),
+                   let col = readUInt16LE(data, in: range, at: 2),
+                   let rk = readUInt32LE(data, in: range, at: 6),
                    Int(col) < maxColumnCount {
                     rowMap[Int(row) + 1, default: []].append((Int(col), formatExcelNumber(decodeRK(rk))))
                 }
             case 0x00BD: // MULRK
-                if rec.payload.count >= 12,
-                   let row = readUInt16LE(rec.payload, at: 0),
-                   let firstCol = readUInt16LE(rec.payload, at: 2),
-                   let lastCol = readUInt16LE(rec.payload, at: rec.payload.count - 2),
+                if range.count >= 12,
+                   let row = readUInt16LE(data, in: range, at: 0),
+                   let firstCol = readUInt16LE(data, in: range, at: 2),
+                   let lastCol = readUInt16LE(data, in: range, at: range.count - 2),
                    lastCol >= firstCol {
                     let count = Int(lastCol - firstCol) + 1
                     for k in 0..<count {
                         let col = Int(firstCol) + k
                         guard col < maxColumnCount else { break }
                         let rkOffset = 4 + k * 6 + 2
-                        guard let rk = readUInt32LE(rec.payload, at: rkOffset) else { break }
+                        guard let rk = readUInt32LE(data, in: range, at: rkOffset) else { break }
                         rowMap[Int(row) + 1, default: []].append((col, formatExcelNumber(decodeRK(rk))))
                     }
                 }
             case 0x0006: // FORMULA
-                if rec.payload.count >= 14,
-                   let row = readUInt16LE(rec.payload, at: 0),
-                   let col = readUInt16LE(rec.payload, at: 2),
+                if range.count >= 14,
+                   let row = readUInt16LE(data, in: range, at: 0),
+                   let col = readUInt16LE(data, in: range, at: 2),
                    Int(col) < maxColumnCount {
-                    if rec.payload[12] == 0xFF && rec.payload[13] == 0xFF {
-                        let tag = rec.payload[6]
+                    let base = range.lowerBound
+                    if data[base + 12] == 0xFF && data[base + 13] == 0xFF {
+                        let tag = data[base + 6]
                         if tag == 0x00 {
                             // Cached string result lives in a subsequent STRING (0x0207) record.
                             var lookahead = i + 1
                             while lookahead < records.count && lookahead <= i + 3 {
                                 let nextRec = records[lookahead]
                                 if nextRec.id == 0x0207 { // STRING
-                                    if let value = readBIFFLongString(nextRec.payload, at: 0, isBIFF8: isBIFF8, codepage: codepage) {
+                                    if let value = readBIFFLongString(data, in: nextRec.payloadRange, at: 0, isBIFF8: isBIFF8, codepage: codepage) {
                                         rowMap[Int(row) + 1, default: []].append((Int(col), value))
                                     }
                                     i = lookahead
@@ -1240,9 +1429,9 @@ public enum SpreadsheetExtractor {
                                 }
                             }
                         } else if tag == 0x01 {
-                            rowMap[Int(row) + 1, default: []].append((Int(col), rec.payload[8] != 0 ? "TRUE" : "FALSE"))
+                            rowMap[Int(row) + 1, default: []].append((Int(col), data[base + 8] != 0 ? "TRUE" : "FALSE"))
                         }
-                    } else if let num = readDoubleLE(rec.payload, at: 6) {
+                    } else if let num = readDoubleLE(data, in: range, at: 6) {
                         rowMap[Int(row) + 1, default: []].append((Int(col), formatExcelNumber(num)))
                     }
                 }
@@ -1257,45 +1446,53 @@ public enum SpreadsheetExtractor {
         }
     }
 
-    private static func readBIFFShortString(_ data: Data, at offset: Int, isBIFF8: Bool, codepage: UInt16) -> String? {
-        guard offset < data.count else { return nil }
-        let charCount = Int(data[offset])
+    private static func readBIFFShortString(_ data: Data, in range: Range<Int>, at offset: Int, isBIFF8: Bool, codepage: UInt16) -> String? {
+        let start = range.lowerBound + offset
+        guard offset >= 0, start < range.upperBound else { return nil }
+        let charCount = Int(data[start])
         if isBIFF8 {
-            guard offset + 2 <= data.count else { return nil }
-            let isUTF16 = (data[offset + 1] & 0x01) != 0
+            guard start + 2 <= range.upperBound else { return nil }
+            let isUTF16 = (data[start + 1] & 0x01) != 0
             let byteCount = charCount * (isUTF16 ? 2 : 1)
-            guard offset + 2 + byteCount <= data.count else { return nil }
-            let slice = data.subdata(in: (offset + 2)..<(offset + 2 + byteCount))
+            let bytesStart = start + 2
+            let bytesEnd = bytesStart + byteCount
+            guard bytesEnd <= range.upperBound else { return nil }
+            let slice = data[bytesStart..<bytesEnd]
             if isUTF16 {
                 return String(data: slice, encoding: .utf16LittleEndian)
             }
             return String(data: slice, encoding: .isoLatin1)
         } else {
-            guard offset + 1 + charCount <= data.count else { return nil }
-            return decodeCodepageBytes(data.subdata(in: (offset + 1)..<(offset + 1 + charCount)), codepage: codepage)
+            let bytesStart = start + 1
+            let bytesEnd = bytesStart + charCount
+            guard bytesEnd <= range.upperBound else { return nil }
+            return decodeCodepageBytes(data[bytesStart..<bytesEnd], codepage: codepage)
         }
     }
 
-    private static func readBIFFLongString(_ data: Data, at offset: Int, isBIFF8: Bool, codepage: UInt16) -> String? {
-        guard let charCount16 = readUInt16LE(data, at: offset) else { return nil }
+    private static func readBIFFLongString(_ data: Data, in range: Range<Int>, at offset: Int, isBIFF8: Bool, codepage: UInt16) -> String? {
+        guard let charCount16 = readUInt16LE(data, in: range, at: offset) else { return nil }
         let charCount = Int(charCount16)
+        let start = range.lowerBound + offset
         if isBIFF8 {
-            guard offset + 3 <= data.count else { return nil }
-            let flags = data[offset + 2]
+            guard start + 3 <= range.upperBound else { return nil }
+            let flags = data[start + 2]
             let isUTF16 = (flags & 0x01) != 0
-            var cursor = offset + 3
+            var cursor = start + 3
             if (flags & 0x08) != 0 { cursor += 2 }
             if (flags & 0x04) != 0 { cursor += 4 }
             let byteCount = charCount * (isUTF16 ? 2 : 1)
-            guard cursor + byteCount <= data.count else { return nil }
-            let slice = data.subdata(in: cursor..<(cursor + byteCount))
+            guard cursor + byteCount <= range.upperBound else { return nil }
+            let slice = data[cursor..<(cursor + byteCount)]
             if isUTF16 {
                 return String(data: slice, encoding: .utf16LittleEndian)
             }
             return String(data: slice, encoding: .isoLatin1)
         } else {
-            guard offset + 2 + charCount <= data.count else { return nil }
-            return decodeCodepageBytes(data.subdata(in: (offset + 2)..<(offset + 2 + charCount)), codepage: codepage)
+            let bytesStart = start + 2
+            let bytesEnd = bytesStart + charCount
+            guard bytesEnd <= range.upperBound else { return nil }
+            return decodeCodepageBytes(data[bytesStart..<bytesEnd], codepage: codepage)
         }
     }
 
@@ -1320,11 +1517,12 @@ public enum SpreadsheetExtractor {
         return decodeText(data) ?? String(data: data, encoding: .isoLatin1)
     }
 
-    private static func readDoubleLE(_ data: Data, at offset: Int) -> Double? {
-        guard offset >= 0, offset + 8 <= data.count else { return nil }
+    private static func readDoubleLE(_ data: Data, in range: Range<Int>, at offset: Int) -> Double? {
+        let pos = range.lowerBound + offset
+        guard offset >= 0, pos + 8 <= range.upperBound else { return nil }
         var bits: UInt64 = 0
         for i in 0..<8 {
-            bits |= UInt64(data[offset + i]) << (UInt64(i) * 8)
+            bits |= UInt64(data[pos + i]) << (UInt64(i) * 8)
         }
         return Double(bitPattern: bits)
     }
