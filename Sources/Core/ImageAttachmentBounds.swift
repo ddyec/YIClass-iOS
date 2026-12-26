@@ -25,6 +25,10 @@ public enum ImageAttachmentBounds {
         return .valid(width: width, height: height)
     }
 
+    public static func isValidByteCount(_ byteCount: Int) -> Bool {
+        byteCount > 0 && byteCount <= maxByteCount
+    }
+
     public static func conversionMaxPixelSize(for validation: DimensionValidation) -> Int? {
         switch validation {
         case let .valid(width, height):
@@ -34,5 +38,36 @@ public enum ImageAttachmentBounds {
         case .exceedsLimit:
             return nil
         }
+    }
+
+    public static func thumbnailMaxPixelSize(
+        for validation: DimensionValidation,
+        requestedMaxPixelSize: Int,
+        byteCount: Int
+    ) -> Int? {
+        guard isValidByteCount(byteCount), conversionMaxPixelSize(for: validation) != nil else {
+            return nil
+        }
+        let requested = max(32, requestedMaxPixelSize)
+        switch validation {
+        case .valid:
+            return min(requested, maxPixelDimension)
+        case .missingOrZero:
+            return min(requested, fallbackMaxPixelSize)
+        case .exceedsLimit:
+            return nil
+        }
+    }
+
+    public static func shouldAllowRawFileFallback(
+        isPDF: Bool,
+        conformsToImageType: Bool,
+        hasImageFileExtension: Bool,
+        recognizedAsImageData: Bool
+    ) -> Bool {
+        if isPDF {
+            return true
+        }
+        return !(conformsToImageType || hasImageFileExtension || recognizedAsImageData)
     }
 }

@@ -225,9 +225,30 @@ import UniformTypeIdentifiers
                 let outWidth = (props[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue
                 let outHeight = (props[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue
                 precondition(outWidth == 8 && outHeight == 16, "Orientation 6 should bake 16x8 into 8x16, got \(String(describing: outWidth))x\(String(describing: outHeight))")
+                let syncStripped = try ImageAttachment.readSynchronously(jpegOut as Data)
+                precondition(syncStripped.mimeType == "image/jpeg" && syncStripped.data != (jpegOut as Data))
+                precondition(ImageAttachment.isRecognizedImageData(jpegOut as Data) == true)
+                precondition(ImageAttachment.makeThumbnailCGImage(for: syncStripped.data, maxPixelSize: 120) != nil)
                 print("PASS: JPEG GPS, EXIF, TIFF, IPTC metadata are stripped and orientation is baked before upload")
             }
         }
+        // Verify oversized PNG headers (16385x100 and 10000x10000) and >20MB payloads fail closed in read and thumbnail decoding
+        let oversizedWidePNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAQAEAAABkCAIAAAAeBtTYAAAAAElFTkSuQmCC")!
+        let oversizedAreaPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAJxAAACcQCAIAAAA1LPVwAAAAAElFTkSuQmCC")!
+        precondition(ImageAttachment.isRecognizedImageData(oversizedWidePNG) == true)
+        precondition(ImageAttachment.isRecognizedImageData(oversizedAreaPNG) == true)
+        precondition(ImageAttachment.isRecognizedImageData(pdfBytes) == false)
+        precondition(ImageAttachment.isRecognizedImageData(Data("plain text".utf8)) == false)
+        precondition(ImageAttachment.isRecognizedImageData(Data()) == false)
+        do { _ = try await ImageAttachment.read(oversizedWidePNG); fatalError("16385x100 PNG accepted by ImageAttachment.read") }
+        catch is AppFailure { }
+        do { _ = try ImageAttachment.readSynchronously(oversizedAreaPNG); fatalError("10000x10000 PNG accepted by ImageAttachment.readSynchronously") }
+        catch is AppFailure { }
+        precondition(ImageAttachment.makeThumbnailCGImage(for: oversizedWidePNG, maxPixelSize: 240) == nil, "16385x100 PNG must be rejected before thumbnail decoding")
+        precondition(ImageAttachment.makeThumbnailCGImage(for: oversizedAreaPNG, maxPixelSize: 240) == nil, "10000x10000 PNG must be rejected before thumbnail decoding")
+        precondition(ImageAttachment.makeThumbnailCGImage(for: Data(count: ImageAttachmentBounds.maxByteCount + 1), maxPixelSize: 240) == nil, ">20MB data must be rejected before thumbnail decoding")
+        precondition(ImageAttachment.makeThumbnailCGImage(for: png, maxPixelSize: 240) != nil, "Valid 1x1 PNG should still decode thumbnail")
+        print("PASS: oversized images and >20MB payloads fail closed in ImageAttachment.read/readSynchronously and bounded thumbnail decoding")
         // Verify legacy oversized-metadata library loads and saves without breaking existing users (PR #23)
         let legacyMetaDir = directory.appendingPathComponent("legacy-meta")
         try FileManager.default.createDirectory(at: legacyMetaDir, withIntermediateDirectories: true)
