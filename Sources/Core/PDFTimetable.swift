@@ -3,9 +3,67 @@ import Foundation
 public struct PDFGridDocument: Codable, Equatable, Sendable {
     public let columns: [String]
     public let otherCourses: String
-    public init(columns: [String], otherCourses: String) { self.columns = columns; self.otherCourses = otherCourses }
-    public var source: String {
+    public let source: String
+
+    public init(columns: [String], otherCourses: String) {
+        self.columns = columns
+        self.otherCourses = otherCourses
+        self.source = Self.buildSource(columns: columns, otherCourses: otherCourses)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case columns
+        case otherCourses
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let columns = try container.decode([String].self, forKey: .columns)
+        let otherCourses = try container.decode(String.self, forKey: .otherCourses)
+        self.init(columns: columns, otherCourses: otherCourses)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.columns == rhs.columns && lhs.otherCourses == rhs.otherCourses
+    }
+
+    private static func buildSource(columns: [String], otherCourses: String) -> String {
         columns.enumerated().map { "星期\($0.offset + 1)：\n\($0.element)" }.joined(separator: "\n\n") + "\n其他课程：\n" + otherCourses
+    }
+}
+
+public struct SourceReviewMetrics: Equatable, Sendable {
+    public static let maxAITextCharacters = 18_000
+
+    public let characterCount: Int
+    public let matchesGridSource: Bool
+    public let hasNonWhitespaceText: Bool
+
+    public init(text: String, gridSource: String?) {
+        self.characterCount = text.count
+        if let gridSource {
+            self.matchesGridSource = text.utf8.count == gridSource.utf8.count && text == gridSource
+        } else {
+            self.matchesGridSource = false
+        }
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        self.hasNonWhitespaceText = text.unicodeScalars.contains { !whitespace.contains($0) }
+    }
+
+    public init(text: String, grid: PDFGridDocument?) {
+        self.init(text: text, gridSource: grid?.source)
+    }
+
+    public func canDirectPreview(changesCurrent: Bool) -> Bool {
+        !changesCurrent && matchesGridSource
+    }
+
+    public func exceedsAITextLimit(limit: Int = maxAITextCharacters) -> Bool {
+        characterCount > limit
+    }
+
+    public func canSubmitToAI(hasAttachments: Bool, limit: Int = maxAITextCharacters) -> Bool {
+        (hasNonWhitespaceText || hasAttachments) && characterCount <= limit
     }
 }
 
