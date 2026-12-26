@@ -42,6 +42,10 @@ import YIClassCore
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     store.reloadIfNeeded()
+                } else if phase == .inactive || phase == .background {
+                    Task { @MainActor in
+                        await flushStoreInBackground()
+                    }
                 }
                 let mapped: AppScenePhase = switch phase {
                 case .active: .active
@@ -59,6 +63,44 @@ import YIClassCore
             .alert("操作未完成", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
                 Button("好", role: .cancel) { store.error = nil }
             } message: { Text(store.error ?? "") }
+        }
+    }
+
+    private final class BackgroundTaskToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+        func set(_ id: UIBackgroundTaskIdentifier) {
+            lock.lock()
+            identifier = id
+            lock.unlock()
+        }
+
+        func take() -> UIBackgroundTaskIdentifier {
+            lock.lock()
+            defer { lock.unlock() }
+            let current = identifier
+            identifier = .invalid
+            return current
+        }
+    }
+
+    @MainActor
+    private func flushStoreInBackground() async {
+        let token = BackgroundTaskToken()
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "YIClass.StoreFlush") {
+            let expiring = token.take()
+            if expiring != .invalid {
+                Task { @MainActor in
+                    UIApplication.shared.endBackgroundTask(expiring)
+                }
+            }
+        }
+        token.set(taskID)
+        await store.flush()
+        let completed = token.take()
+        if completed != .invalid {
+            UIApplication.shared.endBackgroundTask(completed)
         }
     }
 }

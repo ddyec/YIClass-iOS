@@ -22,6 +22,8 @@ import YIClassCore
     var conversations: [ConversationRecord] { archive.conversations }
     var revisions: [LibraryRevision] { archive.revisions }
     private var backup: URL { file.appendingPathExtension("backup") }
+    @ObservationIgnored private let persistence: StorePersistenceCoordinator
+    @ObservationIgnored private var hasLibraryFileOnDisk = false
     var table: Timetable { data.timetables.first { $0.id == data.selectedID }! }
     var profile: TimeProfile { data.timeProfile }
 
@@ -29,7 +31,9 @@ import YIClassCore
         #if DEBUG
         if CommandLine.arguments.contains("--ui-testing-demo") {
             // Isolate UI fixtures from real user data; this branch is absent from Release builds.
-            file = FileManager.default.temporaryDirectory.appending(path: "yi-ui-\(UUID())", directoryHint: .isDirectory).appending(path: "library.json")
+            let demoFile = FileManager.default.temporaryDirectory.appending(path: "yi-ui-\(UUID())", directoryHint: .isDirectory).appending(path: "library.json")
+            file = demoFile
+            persistence = StorePersistenceCoordinator(configuration: .init(libraryURL: demoFile))
             let entries: [(String, String, Int, [Int], UInt32)] = [
                 ("高等数学", "教学楼 A301", 1, [1, 2], 0xFF637EEA),
                 ("大学英语", "外语楼 202", 2, [3, 4], 0xFF298F84),
@@ -59,10 +63,46 @@ import YIClassCore
             return
         }
         #endif
-        file = storageURL ?? URL.applicationSupportDirectory.appending(path: "YIClass", directoryHint: .isDirectory)
+        let targetFile = storageURL ?? URL.applicationSupportDirectory.appending(path: "YIClass", directoryHint: .isDirectory)
             .appending(path: "library.json")
+        file = targetFile
+        persistence = StorePersistenceCoordinator(
+            configuration: .init(
+                libraryURL: targetFile,
+                syncWidget: { snapshot in
+                    try SharedLibrary.write(snapshot)
+                    WidgetCenter.shared.reloadAllTimelines()
+                }
+            )
+        )
+        persistence.setEventHandler { [weak self] event in
+            await MainActor.run {
+                self?.handlePersistenceEvent(event)
+            }
+        }
         loadLibrary()
         loadHistory()
+    }
+    func flush() async {
+        await persistence.flush()
+    }
+    private func handlePersistenceEvent(_ event: StorePersistenceCoordinator.Event) {
+        switch event {
+        case .libraryFailed(let message), .agendaFailed(let message):
+            error = message
+        case .historySucceeded:
+            historyIssue = nil
+        case .historyFailed(let message):
+            historyIssue = message
+            error = message
+        case .widgetSucceeded(let date):
+            widgetSyncIssue = nil
+            widgetLastSync = date
+        case .widgetFailed(let message):
+            lastSyncedWidgetData = nil
+            widgetSyncIssue = message
+            widgetLastSync = nil
+        }
     }
     private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
 
@@ -84,25 +124,17 @@ import YIClassCore
         try verified.validate()
         return bytes
     }
-    private func encodeVerified(_ value: AssistantArchive) throws -> Data {
-        let bytes = try JSONCoding.encoder().encode(value)
-        _ = try JSONCoding.decode(AssistantArchive.self, from: bytes)
-        return bytes
-    }
-    private func writeBackupIfValid(from source: URL, to destination: URL, validate: (Data) throws -> Void) {
-        guard FileManager.default.fileExists(atPath: source.path),
-              let existing = try? Data(contentsOf: source),
-              (try? validate(existing)) != nil else { return }
-        try? existing.write(to: destination, options: Self.writeOptions)
-    }
     private func loadLibrary() {
         do {
             if FileManager.default.fileExists(atPath: file.path) {
                 let loaded = try JSONCoding.decode(AppData.self, from: Data(contentsOf: file))
                 try loaded.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
                 data = loaded
+                hasLibraryFileOnDisk = true
                 relaxFileProtection(at: file)
                 relaxFileProtection(at: backup)
+            } else {
+                hasLibraryFileOnDisk = false
             }
             loadFailed = false
             loadAgenda()
@@ -126,12 +158,20 @@ import YIClassCore
     func reloadIfNeeded() {
         if loadFailed {
             error = nil
-            loadLibrary()
+            persistence.withExclusiveAccess(invalidating: [.library, .agenda, .widget]) {
+                loadLibrary()
+            }
         } else if agendaLoadFailed {
-            loadAgenda()
+            persistence.withExclusiveAccess(invalidating: [.agenda, .widget]) {
+                loadAgenda()
+            }
             if !agendaLoadFailed { syncWidgets() }
         }
-        if historyDamaged { loadHistory() }
+        if historyDamaged {
+            persistence.withExclusiveAccess(invalidating: [.history]) {
+                loadHistory()
+            }
+        }
     }
     private func loadAgenda() {
         do {
@@ -168,28 +208,41 @@ import YIClassCore
             data.todos = []
         }
     }
+    private func writeBackupIfValid(from source: URL, to destination: URL, validate: (Data) throws -> Void) {
+        guard FileManager.default.fileExists(atPath: source.path),
+              let existing = try? Data(contentsOf: source),
+              (try? validate(existing)) != nil else { return }
+        try? existing.write(to: destination, options: Self.writeOptions)
+    }
     func recoverAgendaBackup() throws {
-        let restored = try JSONCoding.decode(DayAgendaDocument.self, from: Data(contentsOf: agendaBackup))
-        try restored.validate()
-        let bytes = try encodeVerified(restored)
-        if FileManager.default.fileExists(atPath: agendaURL.path) {
-            try FileManager.default.copyItem(at: agendaURL, to: agendaURL.appendingPathExtension("damaged-\(UUID())"))
+        let restored = try persistence.withExclusiveAccess(invalidating: [.agenda, .widget]) {
+            let restored = try JSONCoding.decode(DayAgendaDocument.self, from: Data(contentsOf: agendaBackup))
+            try restored.validate()
+            let bytes = try encodeVerified(restored)
+            if FileManager.default.fileExists(atPath: agendaURL.path) {
+                try FileManager.default.copyItem(at: agendaURL, to: agendaURL.appendingPathExtension("damaged-\(UUID())"))
+            }
+            try bytes.write(to: agendaURL, options: Self.writeOptions)
+            return restored
         }
-        try bytes.write(to: agendaURL, options: Self.writeOptions)
         agenda = restored; data.todos = restored.todos; agendaLoadFailed = false; agendaIssue = nil
         undoData = nil; undoAgenda = nil; syncWidgets()
     }
     var damagedFile: URL { file }
     func recoverBackup() {
         do {
-            let restored = try JSONCoding.decode(AppData.self, from: Data(contentsOf: backup))
-            try restored.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
-            let bytes = try encodeVerified(restored)
-            if FileManager.default.fileExists(atPath: file.path) {
-                let preserved = file.deletingLastPathComponent().appending(path: "library-damaged-\(UUID()).json")
-                try FileManager.default.copyItem(at: file, to: preserved)
+            let restored = try persistence.withExclusiveAccess(invalidating: [.library, .agenda, .widget]) {
+                let restored = try JSONCoding.decode(AppData.self, from: Data(contentsOf: backup))
+                try restored.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
+                let bytes = try encodeVerified(restored)
+                if FileManager.default.fileExists(atPath: file.path) {
+                    let preserved = file.deletingLastPathComponent().appending(path: "library-damaged-\(UUID()).json")
+                    try FileManager.default.copyItem(at: file, to: preserved)
+                }
+                try bytes.write(to: file, options: Self.writeOptions)
+                return restored
             }
-            try bytes.write(to: file, options: Self.writeOptions)
+            hasLibraryFileOnDisk = true
             data = restored; loadFailed = false; error = nil; loadAgenda(); syncWidgets()
         } catch { self.error = "恢复失败：\(error.localizedDescription)" }
     }
@@ -210,45 +263,34 @@ import YIClassCore
         // document. Reject accidental multi-document writes rather than partially
         // applying a mixed AI operation.
         guard !libraryChanged || !agendaChanged else { throw AppFailure("请将课表修改与日程待办修改分开保存。") }
-        let shouldWriteLibrary = libraryChanged || !FileManager.default.fileExists(atPath: file.path)
-        let libraryBytes = shouldWriteLibrary ? try encodeVerified(persisted) : nil
+        let shouldWriteLibrary = libraryChanged || !hasLibraryFileOnDisk
         if agendaChanged { nextAgenda.revision = agenda.revision + 1 }
-        let agendaBytes = agendaChanged ? try encodeVerified(nextAgenda) : nil
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var nextArchive: AssistantArchive?
         if next.timetables != data.timetables || next.timeProfile != data.timeProfile {
             var history = archive
             history.revisions.insert(LibraryRevision(title: reason, data: data), at: 0)
             history.revisions = Array(history.revisions.prefix(30))
-            try persistArchive(history)
-        }
-        if let libraryBytes {
-            writeBackupIfValid(from: file, to: backup) {
-                try JSONCoding.decode(AppData.self, from: $0).validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
-            }
-            try libraryBytes.write(to: file, options: Self.writeOptions)
-        }
-        if let agendaBytes {
-            writeBackupIfValid(from: agendaURL, to: agendaBackup) { try JSONCoding.decode(DayAgendaDocument.self, from: $0).validate() }
-            try agendaBytes.write(to: agendaURL, options: Self.writeOptions)
+            nextArchive = history
         }
         undoData = undoable ? data : nil
         undoAgenda = undoable ? agenda : nil
         agenda = nextAgenda
         data = next
-        syncWidgets()
-    }
-    private func persistArchive(_ history: AssistantArchive) throws {
-        let bytes = try encodeVerified(history)
-        try FileManager.default.createDirectory(at: historyFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if historyDamaged {
-            let preserved = historyFile.appendingPathExtension("damaged-\(UUID())")
-            if FileManager.default.fileExists(atPath: historyFile.path) {
-                try FileManager.default.copyItem(at: historyFile, to: preserved)
-            }
+        if let nextArchive {
+            let preserveDamaged = historyDamaged
             historyDamaged = false
+            archive = nextArchive
+            historyIssue = nil
+            persistence.scheduleHistory(nextArchive, preserveDamaged: preserveDamaged)
         }
-        try bytes.write(to: historyFile, options: Self.writeOptions)
-        archive = history; historyIssue = nil
+        if shouldWriteLibrary {
+            hasLibraryFileOnDisk = true
+            persistence.scheduleLibrary(persisted)
+        }
+        if agendaChanged {
+            persistence.scheduleAgenda(nextAgenda)
+        }
+        syncWidgets()
     }
     func saveConversation(id: UUID, messages: [ChatMessage], modelHistory: [ChatMessage], importing: Bool, importTable: Timetable?) throws {
         func withoutAttachments(_ messages: [ChatMessage]) -> [ChatMessage] {
@@ -268,7 +310,11 @@ import YIClassCore
         history.conversations.insert(ConversationRecord(id: id, title: title, date: Date(), messages: withoutAttachments(messages),
             modelHistory: withoutAttachments(modelHistory), importing: importing, importTable: importTable), at: 0)
         history.conversations = Array(history.conversations.prefix(20))
-        try persistArchive(history)
+        let preserveDamaged = historyDamaged
+        historyDamaged = false
+        archive = history
+        historyIssue = nil
+        persistence.scheduleHistory(history, preserveDamaged: preserveDamaged)
     }
     func restoreRevision(_ id: UUID) throws {
         guard let revision = archive.revisions.first(where: { $0.id == id }) else { throw AppFailure("恢复记录不存在。") }
@@ -293,17 +339,8 @@ import YIClassCore
         if !force, lastSyncedWidgetData == snapshot {
             return
         }
-        do {
-            try SharedLibrary.write(snapshot)
-            lastSyncedWidgetData = snapshot
-            widgetSyncIssue = nil
-            widgetLastSync = Date()
-            WidgetCenter.shared.reloadAllTimelines()
-        } catch {
-            lastSyncedWidgetData = nil
-            widgetSyncIssue = error.localizedDescription
-            widgetLastSync = nil
-        }
+        lastSyncedWidgetData = snapshot
+        persistence.scheduleWidget(snapshot, immediate: force)
     }
     private(set) var widgetLastSync: Date?
     private(set) var widgetSyncIssue: String?

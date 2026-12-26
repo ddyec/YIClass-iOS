@@ -30,22 +30,27 @@ import UniformTypeIdentifiers
         let store = AppStore(storageURL: file)
         let todo = TodoItem(title: "待办持久化", importance: .high, createdAt: Date(timeIntervalSince1970: 1_700_000_000))
         try store.saveTodo(todo)
+        await store.flush()
         precondition(AppStore(storageURL: file).data.todos == [todo])
         var completed = todo; completed.completedAt = Date(timeIntervalSince1970: 1_700_001_000)
         try store.saveTodo(completed)
+        await store.flush()
         precondition(AppStore(storageURL: file).data.todos.first?.completedAt != nil)
         try store.deleteTodo(todo.id)
         precondition(store.data.todos.isEmpty)
         try store.undo()
+        await store.flush()
         precondition(AppStore(storageURL: file).data.todos == [completed])
         let proposals = try JSONDecoder().decode([AssistantTodo].self, from: Data(#"[{"title":"AI 报告","deadline":"2026-10-23T23:59:00+08:00"}]"#.utf8))
         _ = try store.addTodos(proposals)
+        await store.flush()
         precondition(AppStore(storageURL: file).data.todos.count == 2)
         try store.undo()
         precondition(store.data.todos == [completed])
         print("PASS: manual and AI todos persist across restart, completion, deletion and undo")
         let arranged = TodoPlacement(todoID: completed.id, start: Date(timeIntervalSince1970: 1_800_000_000), end: Date(timeIntervalSince1970: 1_800_003_600))
         try store.saveTodo(completed, placement: arranged, updateSchedule: true)
+        await store.flush()
         let reopenedAgenda = AppStore(storageURL: file)
         precondition(reopenedAgenda.agenda.placement(for: completed.id) == arranged)
         precondition(reopenedAgenda.data.todos == [completed])
@@ -54,6 +59,7 @@ import UniformTypeIdentifiers
         try store.deleteTodo(completed.id)
         precondition(store.agenda.placements.isEmpty)
         try store.undo()
+        await store.flush()
         precondition(store.agenda.placement(for: completed.id) == arranged)
         let beforeStale = try Data(contentsOf: store.agendaURL)
         let staleReply = try AssistantReply.parse("{\"message\":\"更新\",\"todoChanges\":[{\"todoID\":\"\(completed.id)\",\"action\":\"complete\"}]}", table: store.table, profile: store.profile)
@@ -73,6 +79,7 @@ import UniformTypeIdentifiers
         let stripped = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: legacyFile))
         precondition(stripped.todos.isEmpty)
         try migratedStore.saveTodo(completed)
+        await migratedStore.flush()
         let brokenAgenda = Data("broken agenda".utf8)
         try brokenAgenda.write(to: migratedStore.agendaURL)
         let brokenStore = AppStore(storageURL: legacyFile)
@@ -102,6 +109,7 @@ import UniformTypeIdentifiers
         let reply = try AssistantReply.parse(String(decoding: json, as: UTF8.self), table: store.table, profile: store.profile)
         precondition(reply.applyDirectly == true)
         try store.apply(reply.plans[0], snapshot: snapshot)
+        await store.flush()
         var saved = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: file))
         precondition(saved.todos.isEmpty) // Tasks are canonical in day-agenda.json.
         saved.todos = store.data.todos
@@ -111,6 +119,7 @@ import UniformTypeIdentifiers
         let reopened = AppStore(storageURL: file)
         precondition(!reopened.loadFailed && reopened.data == saved)
         try store.undo()
+        await store.flush()
         var undone = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: file))
         undone.todos = store.data.todos
         precondition(undone.timetables[0].courses[0].schedules[0].weekPattern == [7,8,9])
@@ -141,6 +150,7 @@ import UniformTypeIdentifiers
         try store.saveConversation(id: conversationID,
             messages: [ChatMessage(role: "user", content: "按通知调课", images: [attachment])],
             modelHistory: [ChatMessage(role: "user", content: "原排9月28日调整至10月18日", images: [attachment])], importing: false, importTable: nil)
+        await store.flush()
         let reopenedHistory = AppStore(storageURL: file)
         precondition(reopenedHistory.conversations.first?.id == conversationID)
         precondition(reopenedHistory.conversations.first?.messages.first?.images.isEmpty == true)
@@ -152,6 +162,7 @@ import UniformTypeIdentifiers
         try reopenedHistory.saveConversation(id: newConversationID,
             messages: [ChatMessage(role: "user", content: "新的独立问题"), ChatMessage(role: "assistant", content: "新的回答")],
             modelHistory: [ChatMessage(role: "user", content: "新的独立问题")], importing: false, importTable: nil)
+        await reopenedHistory.flush()
         let distinctHistory = AppStore(storageURL: file).conversations
         precondition(distinctHistory.count == 2)
         precondition(distinctHistory.first?.id == newConversationID)
@@ -160,10 +171,12 @@ import UniformTypeIdentifiers
         print("PASS: a new conversation has separate UUID/context, preserves old history across restart and updates only its own record")
         let beforeFirstEdit = reopenedHistory.revisions.last!
         try reopenedHistory.restoreRevision(beforeFirstEdit.id)
+        await reopenedHistory.flush()
         let restoredHistory = AppStore(storageURL: file)
         precondition(restoredHistory.table.courses.isEmpty)
         precondition(restoredHistory.revisions.first?.title == "恢复历史记录")
         try restoredHistory.restoreRevision(restoredHistory.revisions.first!.id)
+        await restoredHistory.flush()
         let recoveredHistory = AppStore(storageURL: file)
         precondition(recoveredHistory.table.courses.first?.name == "英语" && recoveredHistory.profile == profile)
         precondition(Set(recoveredHistory.conversations.map(\.id)) == [conversationID, newConversationID])
