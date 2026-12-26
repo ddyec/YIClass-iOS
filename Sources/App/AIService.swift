@@ -96,7 +96,8 @@ enum AIService {
     static func reply(mode: AssistantMode, messages: [ChatMessage], table: Timetable, profile: TimeProfile,
                       endpoint: String, model: String, agenda: DayAgendaDocument = DayAgendaDocument()) async throws -> AssistantReply {
         var context = try AssistantPrompt.context(table: table, profile: profile, focusText: messages.suffix(20).map(\.content).joined(separator: "\n"))
-        context += "\n日程与待办执行前快照（现有 UUID，deadline 不等于工作时间）：\n" + String(decoding: try JSONCoding.encoder(prettyPrinted: false).encode(agenda), as: UTF8.self)
+        let agendaSnapshot = agenda.promptSnapshot()
+        context += "\n日程与待办执行前快照（现有 UUID，deadline 不等于工作时间）：\n" + String(decoding: try JSONCoding.encoder(prettyPrinted: false).encode(agendaSnapshot), as: UTF8.self)
         switch mode {
         case .onDevice:
             guard case .available = SystemLanguageModel.default.availability else { throw AppFailure(availability) }

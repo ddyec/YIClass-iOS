@@ -86,10 +86,10 @@ import YIClassCore
         try verified.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
         return bytes
     }
-    private func encodeVerified(_ value: DayAgendaDocument) throws -> Data {
+    private func encodeVerified(_ value: DayAgendaDocument, enforceCountLimit: Bool = true) throws -> Data {
         let bytes = try JSONCoding.encoder().encode(value)
         let verified = try JSONCoding.decode(DayAgendaDocument.self, from: bytes)
-        try verified.validate()
+        try verified.validate(enforceCountLimit: enforceCountLimit)
         return bytes
     }
     private func encodeVerified(_ value: AssistantArchive) throws -> Data {
@@ -145,16 +145,16 @@ import YIClassCore
         do {
             if FileManager.default.fileExists(atPath: agendaURL.path) {
                 let loadedAgenda = try JSONCoding.decode(DayAgendaDocument.self, from: Data(contentsOf: agendaURL))
-                try loadedAgenda.validate()
+                try loadedAgenda.validate(enforceCountLimit: false)
                 agenda = loadedAgenda
                 relaxFileProtection(at: agendaURL)
                 relaxFileProtection(at: agendaBackup)
             } else {
                 let migrated = DayAgendaDocument(todos: data.todos)
-                try migrated.validate()
+                try migrated.validate(enforceCountLimit: false)
                 try FileManager.default.createDirectory(at: agendaURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 // Write the independent document before clearing any legacy data.
-                try encodeVerified(migrated).write(to: agendaURL, options: Self.writeOptions)
+                try encodeVerified(migrated, enforceCountLimit: false).write(to: agendaURL, options: Self.writeOptions)
                 agenda = migrated
             }
             if !data.todos.isEmpty, FileManager.default.fileExists(atPath: file.path) {
@@ -178,8 +178,8 @@ import YIClassCore
     }
     func recoverAgendaBackup() throws {
         let restored = try JSONCoding.decode(DayAgendaDocument.self, from: Data(contentsOf: agendaBackup))
-        try restored.validate()
-        let bytes = try encodeVerified(restored)
+        try restored.validate(enforceCountLimit: false)
+        let bytes = try encodeVerified(restored, enforceCountLimit: false)
         if FileManager.default.fileExists(atPath: agendaURL.path) {
             try FileManager.default.copyItem(at: agendaURL, to: agendaURL.appendingPathExtension("damaged-\(UUID())"))
         }
@@ -201,15 +201,16 @@ import YIClassCore
             data = restored; loadFailed = false; error = nil; loadAgenda(); syncWidgets(force: true)
         } catch { self.error = "恢复失败：\(error.localizedDescription)" }
     }
-    private func commit(_ next: AppData, undoable: Bool = false, reason: String = "修改课表", dayAgenda: DayAgendaDocument? = nil) throws {
+    private func commit(_ next: AppData, undoable: Bool = false, reason: String = "修改课表", dayAgenda: DayAgendaDocument? = nil, enforceAgendaCountLimit: Bool = true) throws {
         guard !loadFailed else { throw AppFailure("请先恢复本地数据。") }
         try next.validate(enforceMetadataBounds: false, enforceScheduleLimit: false)
         var nextAgenda = dayAgenda ?? agenda
         nextAgenda.todos = next.todos
         let ids = Set(next.todos.map(\.id))
         nextAgenda.placements.removeAll { !ids.contains($0.todoID) }
-        try nextAgenda.validate()
         let agendaChanged = nextAgenda != agenda
+        let checkAgendaCountLimit = enforceAgendaCountLimit && agendaChanged
+        try nextAgenda.validate(enforceCountLimit: checkAgendaCountLimit)
         guard !agendaLoadFailed || !agendaChanged else { throw AppFailure("日程文件无法读取，请先恢复备份，避免覆盖原文件。") }
         var persisted = next; persisted.todos = []
         var previous = data; previous.todos = []
@@ -221,7 +222,7 @@ import YIClassCore
         let shouldWriteLibrary = libraryChanged || !FileManager.default.fileExists(atPath: file.path)
         let libraryBytes = shouldWriteLibrary ? try encodeVerified(persisted) : nil
         if agendaChanged { nextAgenda.revision = agenda.revision + 1 }
-        let agendaBytes = agendaChanged ? try encodeVerified(nextAgenda) : nil
+        let agendaBytes = agendaChanged ? try encodeVerified(nextAgenda, enforceCountLimit: checkAgendaCountLimit) : nil
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if next.timetables != data.timetables || next.timeProfile != data.timeProfile {
             var history = archive
@@ -236,7 +237,7 @@ import YIClassCore
             try libraryBytes.write(to: file, options: Self.writeOptions)
         }
         if let agendaBytes {
-            writeBackupIfValid(from: agendaURL, to: agendaBackup) { try JSONCoding.decode(DayAgendaDocument.self, from: $0).validate() }
+            writeBackupIfValid(from: agendaURL, to: agendaBackup) { try JSONCoding.decode(DayAgendaDocument.self, from: $0).validate(enforceCountLimit: false) }
             try agendaBytes.write(to: agendaURL, options: Self.writeOptions)
         }
         undoData = undoable ? data : nil
@@ -388,7 +389,7 @@ import YIClassCore
     }
     func deleteTodo(_ id: UUID) throws {
         var next = data; next.todos.removeAll { $0.id == id }
-        try commit(next, undoable: true, reason: "删除待办")
+        try commit(next, undoable: true, reason: "删除待办", enforceAgendaCountLimit: false)
     }
     func addTodos(_ proposals: [AssistantTodo]) throws -> String {
         let document = try AgendaOperations.applying(additions: proposals, todoChanges: [], agendaChanges: [], to: agenda, table: table, profile: profile)
@@ -433,6 +434,6 @@ import YIClassCore
     }
     func undo() throws {
         guard let previous = undoData else { return }
-        try commit(previous, reason: "撤销更改", dayAgenda: undoAgenda)
+        try commit(previous, reason: "撤销更改", dayAgenda: undoAgenda, enforceAgendaCountLimit: false)
     }
 }
