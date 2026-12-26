@@ -23,6 +23,10 @@ public enum SpreadsheetExtractor {
     private static let maxTotalUncompressedBytes = 16_000_000
     private static let maxColumnCount = 64
     private static let maxRowCount = 1_048_576
+    private static let maxHTMLInputBytes = 2_000_000
+    private static let maxHTMLRows = 2_000
+    private static let maxHTMLCellsPerRow = maxColumnCount
+    private static let maxHTMLCellBytes = 65_536
 
     /// Decodes UTF-8 (with optional BOM), UTF-16, or GB18030 text.
     public static func decodeText(_ data: Data) -> String? {
@@ -47,6 +51,66 @@ public enum SpreadsheetExtractor {
             return gbk
         }
         #endif
+        return nil
+    }
+
+    /// Decodes at most `maxBytes` from the start of `data` using UTF-8, UTF-16 (with BOM), or GB18030,
+    /// trimming incomplete trailing multi-byte sequences at the cut boundary without decoding the full buffer.
+    public static func decodeTextPrefix(_ data: Data, maxBytes: Int) -> String? {
+        guard !data.isEmpty, maxBytes > 0 else { return nil }
+
+        // 1. UTF-8 (with optional BOM)
+        let hasUTF8BOM = data.starts(with: [0xEF, 0xBB, 0xBF])
+        let utf8Payload = hasUTF8BOM ? data.dropFirst(3) : data[...]
+        if !utf8Payload.isEmpty {
+            let truncated = utf8Payload.count > maxBytes
+            let slice = Data(utf8Payload.prefix(maxBytes))
+            let maxTrim = truncated ? min(3, slice.count - 1) : 0
+            for trim in 0...maxTrim {
+                let candidate = trim == 0 ? slice : slice.dropLast(trim)
+                if let utf8 = String(data: candidate, encoding: .utf8) {
+                    return utf8
+                }
+            }
+        } else if hasUTF8BOM {
+            return ""
+        }
+
+        // 2. UTF-16 (requires BOM so binary/GB18030 prefixes and <= maxBytes vs > maxBytes behave consistently)
+        let hasUTF16BOM = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
+        if hasUTF16BOM {
+            let truncated = data.count > maxBytes
+            let evenLength = min(data.count, maxBytes) & ~1
+            if evenLength >= 2 {
+                let candidate = Data(data.prefix(evenLength))
+                if let utf16 = String(data: candidate, encoding: .utf16) {
+                    return utf16
+                }
+                if truncated, evenLength >= 4,
+                   let utf16 = String(data: Data(candidate.dropLast(2)), encoding: .utf16) {
+                    return utf16
+                }
+            }
+        }
+
+        // 3. GB18030 (Darwin / CoreFoundation)
+        #if canImport(CoreFoundation)
+        let gb18030 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        let truncated = data.count > maxBytes
+        let gbkSlice = Data(data.prefix(maxBytes))
+        let maxTrim = truncated ? min(3, gbkSlice.count - 1) : 0
+        for trim in 0...maxTrim {
+            let candidate = trim == 0 ? gbkSlice : gbkSlice.dropLast(trim)
+            if let gbk = String(data: candidate, encoding: gb18030) {
+                return gbk
+            }
+        }
+        #endif
+
         return nil
     }
 
@@ -906,52 +970,393 @@ public enum SpreadsheetExtractor {
 
     // MARK: - HTML Tables (portal-exported .xls / .html)
 
-    private static let rowRegex = try! NSRegularExpression(pattern: #"<tr\b[^>]*>(.*?)</tr>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    private static let cellRegex = try! NSRegularExpression(pattern: #"<t[dh]\b[^>]*>(.*?)</t[dh]>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    private static let brRegex = try! NSRegularExpression(pattern: #"<br\s*/?>"#, options: [.caseInsensitive])
-    private static let tagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#, options: [.dotMatchesLineSeparators])
-
     private static func extractHTMLTable(_ html: String) -> String? {
-        let ns = html as NSString
-        let rowMatches = rowRegex.matches(in: html, range: NSRange(location: 0, length: ns.length))
-        guard !rowMatches.isEmpty else { return nil }
-
-        var rows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
-        var totalCells = 0
-        var accumulatedCharacters = 0
-        for (rowIdx, rowMatch) in rowMatches.enumerated() {
-            guard rows.count < maxRowsPerSheet,
-                  totalCells < maxCellsPerSheet,
-                  accumulatedCharacters < maxOutputCharacters else { break }
-            let rowContent = ns.substring(with: rowMatch.range(at: 1))
-            let rowNS = rowContent as NSString
-            let cellMatches = cellRegex.matches(in: rowContent, range: NSRange(location: 0, length: rowNS.length))
-            var cells: [(column: Int, value: String)] = []
-            for (colIdx, cellMatch) in cellMatches.enumerated() {
-                guard colIdx < maxColumnCount,
-                      totalCells < maxCellsPerSheet,
-                      accumulatedCharacters < maxOutputCharacters else { break }
-                var raw = rowNS.substring(with: cellMatch.range(at: 1))
-                raw = brRegex.stringByReplacingMatches(in: raw, range: NSRange(location: 0, length: (raw as NSString).length), withTemplate: "\n")
-                raw = tagRegex.stringByReplacingMatches(in: raw, range: NSRange(location: 0, length: (raw as NSString).length), withTemplate: "")
-                let decoded = truncateCell(decodeHTMLEntities(raw), limit: maxCellCharacters)
-                let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    cells.append((colIdx, decoded))
-                    totalCells += 1
-                    accumulatedCharacters += trimmed.count
-                }
-            }
-            if !cells.isEmpty {
-                rows.append((rowIdx + 1, cells))
-            }
+        let rows: [(rowNumber: Int, cells: [(column: Int, value: String)])]
+        if let extracted = html.utf8.withContiguousStorageIfAvailable({ buffer in
+            scanHTMLTableRows(buffer)
+        }) {
+            rows = extracted
+        } else {
+            let bytes = Array(html.utf8.prefix(maxHTMLInputBytes))
+            rows = bytes.withUnsafeBufferPointer { scanHTMLTableRows($0) }
         }
+        guard !rows.isEmpty else { return nil }
         var remainingBudget = maxOutputCharacters
         return formatSheet(name: nil, rows: rows, remainingBudget: &remainingBudget)
     }
 
+    private static func scanHTMLTableRows(_ buffer: UnsafeBufferPointer<UInt8>) -> [(rowNumber: Int, cells: [(column: Int, value: String)])] {
+        let limit = min(buffer.count, maxHTMLInputBytes)
+        guard limit > 0 else { return [] }
+
+        var rows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
+        var inRow = false
+        var currentRowNumber = 0
+        var currentRowCells: [(column: Int, value: String)] = []
+        var currentRowEstimatedChars = 0
+        var nextColumn = 0
+
+        var inCell = false
+        var currentCellColumn = 0
+        var cellBytes: [UInt8] = []
+        cellBytes.reserveCapacity(256)
+
+        var accumulatedOutputChars = 0
+        var reachedLimit = false
+
+        func isASCIIWhitespace(_ b: UInt8) -> Bool {
+            b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
+        }
+
+        func isASCIILetter(_ b: UInt8) -> Bool {
+            (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+        }
+
+        func lowerASCII(_ b: UInt8) -> UInt8 {
+            (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+        }
+
+        func appendLiteralBytes(_ start: Int, _ end: Int) {
+            guard inCell, start < end else { return }
+            let remaining = maxHTMLCellBytes - cellBytes.count
+            guard remaining > 0 else { return }
+            let copyEnd = min(end, start + remaining)
+            cellBytes.append(contentsOf: buffer[start..<copyEnd])
+        }
+
+        enum AttrState {
+            case beforeAttrName
+            case attrName
+            case afterAttrName
+            case beforeAttrValue
+            case unquotedAttrValue
+            case quotedAttrValue
+        }
+
+        func finishCell() {
+            guard inCell else { return }
+            inCell = false
+            defer { cellBytes.removeAll(keepingCapacity: true) }
+            guard !cellBytes.isEmpty else { return }
+            let raw = String(decoding: cellBytes, as: UTF8.self)
+            let decoded = decodeHTMLEntities(raw)
+            let cleaned = cleanCellValue(decoded)
+            if !cleaned.isEmpty {
+                currentRowCells.append((currentCellColumn, cleaned))
+                currentRowEstimatedChars += cleaned.count + 6
+            }
+        }
+
+        func finishRow() {
+            finishCell()
+            guard inRow else { return }
+            inRow = false
+            if !currentRowCells.isEmpty {
+                rows.append((currentRowNumber, currentRowCells))
+                accumulatedOutputChars += currentRowEstimatedChars + 10
+                if rows.count >= maxHTMLRows || accumulatedOutputChars >= maxOutputCharacters {
+                    reachedLimit = true
+                }
+            }
+            currentRowCells = []
+            currentRowEstimatedChars = 0
+            nextColumn = 0
+        }
+
+        var i = 0
+        while i < limit && !reachedLimit {
+            let b = buffer[i]
+            if b != 0x3C { // '<'
+                if inCell && cellBytes.count < maxHTMLCellBytes {
+                    cellBytes.append(b)
+                }
+                i += 1
+                continue
+            }
+
+            // HTML comment: <!-- ... -->
+            if i + 3 < limit,
+               buffer[i + 1] == 0x21, // '!'
+               buffer[i + 2] == 0x2D, // '-'
+               buffer[i + 3] == 0x2D { // '-'
+                var j = i + 4
+                var closed = false
+                while j + 2 < limit {
+                    if buffer[j] == 0x2D && buffer[j + 1] == 0x2D && buffer[j + 2] == 0x3E {
+                        i = j + 3
+                        closed = true
+                        break
+                    }
+                    j += 1
+                }
+                if !closed {
+                    i = limit
+                }
+                continue
+            }
+
+            // Check whether '<' starts a tag: <letter, </letter, <! or <?
+            guard i + 1 < limit else {
+                if inCell && cellBytes.count < maxHTMLCellBytes {
+                    cellBytes.append(b)
+                }
+                i += 1
+                break
+            }
+
+            let next = buffer[i + 1]
+            let isClosing = (next == 0x2F) // '/'
+            let isSpecial = (next == 0x21 || next == 0x3F) // '!' or '?'
+            let nameStart: Int
+            if isClosing {
+                guard i + 2 < limit, isASCIILetter(buffer[i + 2]) else {
+                    if inCell && cellBytes.count < maxHTMLCellBytes {
+                        cellBytes.append(b)
+                    }
+                    i += 1
+                    continue
+                }
+                nameStart = i + 2
+            } else if isASCIILetter(next) {
+                nameStart = i + 1
+            } else if isSpecial {
+                // Skip declaration / processing instruction linearly to '>', aborting on unquoted '<'
+                var j = i + 2
+                var quote: UInt8 = 0
+                var foundClose = false
+                while j < limit {
+                    let c = buffer[j]
+                    if quote != 0 {
+                        if c == quote { quote = 0 }
+                    } else if c == 0x3E { // '>'
+                        foundClose = true
+                        j += 1
+                        break
+                    } else if c == 0x3C { // '<'
+                        break
+                    } else if (c == 0x22 || c == 0x27),
+                              j > i + 2,
+                              (buffer[j - 1] == 0x3D || isASCIIWhitespace(buffer[j - 1])) {
+                        quote = c
+                    }
+                    j += 1
+                }
+                if !foundClose {
+                    appendLiteralBytes(i, j)
+                }
+                i = j
+                continue
+            } else {
+                // Literal '<' inside cell content (e.g. "x < 5")
+                if inCell && cellBytes.count < maxHTMLCellBytes {
+                    cellBytes.append(b)
+                }
+                i += 1
+                continue
+            }
+
+            // Read tag name (only ASCII letters/digits/hyphen/underscore/colon)
+            var nameEnd = nameStart
+            while nameEnd < limit {
+                let c = buffer[nameEnd]
+                if isASCIILetter(c) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F || c == 0x3A {
+                    nameEnd += 1
+                } else {
+                    break
+                }
+            }
+
+            let nameLen = nameEnd - nameStart
+            let hasBoundary = nameEnd < limit && (
+                isASCIIWhitespace(buffer[nameEnd]) || buffer[nameEnd] == 0x3E || buffer[nameEnd] == 0x2F
+            )
+            guard hasBoundary else {
+                // Not a valid HTML tag (e.g. "x<y</td>" or "x<y=1"): emit literally and resume at nameEnd
+                appendLiteralBytes(i, nameEnd)
+                i = nameEnd
+                continue
+            }
+
+            // Advance linearly to closing '>' using HTML5 attribute tokenization rules:
+            // quotes only open after '=', unquoted '<' aborts and emits literal cell text.
+            var j = nameEnd
+            var foundClose = false
+            var selfClosingSlash = false
+
+            if isClosing {
+                while j < limit {
+                    let c = buffer[j]
+                    if c == 0x3E { // '>'
+                        foundClose = true
+                        j += 1
+                        break
+                    } else if c == 0x3C { // '<'
+                        break
+                    }
+                    j += 1
+                }
+            } else {
+                var state = AttrState.beforeAttrName
+                var quote: UInt8 = 0
+                tagScan: while j < limit {
+                    let c = buffer[j]
+                    switch state {
+                    case .quotedAttrValue:
+                        if c == quote {
+                            quote = 0
+                            state = .beforeAttrName
+                        }
+                        selfClosingSlash = false
+                    case .beforeAttrName:
+                        if isASCIIWhitespace(c) {
+                            // keep selfClosingSlash as-is
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else if c == 0x2F { // '/'
+                            selfClosingSlash = true
+                        } else {
+                            selfClosingSlash = false
+                            state = .attrName
+                        }
+                    case .attrName:
+                        if isASCIIWhitespace(c) {
+                            state = .afterAttrName
+                        } else if c == 0x3D { // '='
+                            selfClosingSlash = false
+                            state = .beforeAttrValue
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else if c == 0x2F { // '/'
+                            selfClosingSlash = true
+                            state = .beforeAttrName
+                        } else {
+                            selfClosingSlash = false
+                        }
+                    case .afterAttrName:
+                        if isASCIIWhitespace(c) {
+                            // keep waiting for '=' or next attribute
+                        } else if c == 0x3D { // '='
+                            selfClosingSlash = false
+                            state = .beforeAttrValue
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else if c == 0x2F { // '/'
+                            selfClosingSlash = true
+                            state = .beforeAttrName
+                        } else {
+                            selfClosingSlash = false
+                            state = .attrName
+                        }
+                    case .beforeAttrValue:
+                        if isASCIIWhitespace(c) {
+                            // skip whitespace after '='
+                        } else if c == 0x22 || c == 0x27 { // '"' or '\''
+                            quote = c
+                            selfClosingSlash = false
+                            state = .quotedAttrValue
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else {
+                            selfClosingSlash = false
+                            state = .unquotedAttrValue
+                        }
+                    case .unquotedAttrValue:
+                        if isASCIIWhitespace(c) {
+                            state = .beforeAttrName
+                        } else if c == 0x3E { // '>'
+                            foundClose = true
+                            j += 1
+                            break tagScan
+                        } else if c == 0x3C { // '<'
+                            break tagScan
+                        } else {
+                            selfClosingSlash = false
+                        }
+                    }
+                    j += 1
+                }
+            }
+
+            guard foundClose else {
+                appendLiteralBytes(i, j)
+                i = j
+                continue
+            }
+            i = j
+
+            guard nameLen == 2 else {
+                continue
+            }
+
+            let c0 = lowerASCII(buffer[nameStart])
+            let c1 = lowerASCII(buffer[nameStart + 1])
+            let isSelfClosing = !isClosing && selfClosingSlash
+
+            if c0 == 0x74 && c1 == 0x72 { // "tr"
+                if isClosing {
+                    finishRow()
+                } else {
+                    if inRow {
+                        finishRow()
+                        if reachedLimit { break }
+                    }
+                    currentRowNumber += 1
+                    if !isSelfClosing {
+                        inRow = true
+                        currentRowCells = []
+                        currentRowEstimatedChars = 0
+                        nextColumn = 0
+                    }
+                }
+            } else if c0 == 0x74 && (c1 == 0x64 || c1 == 0x68) { // "td" or "th"
+                if isClosing {
+                    finishCell()
+                } else if inRow {
+                    if inCell {
+                        finishCell()
+                    }
+                    let col = nextColumn
+                    nextColumn += 1
+                    if !isSelfClosing && col < maxHTMLCellsPerRow {
+                        inCell = true
+                        currentCellColumn = col
+                        cellBytes.removeAll(keepingCapacity: true)
+                    }
+                }
+            } else if !isClosing && c0 == 0x62 && c1 == 0x72 { // "br"
+                if inCell && cellBytes.count < maxHTMLCellBytes {
+                    cellBytes.append(0x0A)
+                }
+            }
+        }
+
+        // Flush any truncated or unclosed final row without dropping valid data
+        if !reachedLimit && inRow {
+            finishRow()
+        }
+
+        return rows
+    }
+
     private static func decodeHTMLEntities(_ text: String) -> String {
-        var result = text
+        guard text.contains("&") else { return text }
+        let result = text
             .replacingOccurrences(of: "&nbsp;", with: " ")
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&lt;", with: "<")
@@ -959,25 +1364,62 @@ public enum SpreadsheetExtractor {
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&apos;", with: "'")
-        // Decode numeric entities &#123; / &#x1A;
+        // Decode numeric entities &#123; / &#x1A; linearly without regex
         guard result.contains("&#") else { return result }
-        let regex = try! NSRegularExpression(pattern: #"&#(?:x([0-9a-fA-F]+)|(\d+));"#)
-        let ns = result as NSString
-        let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
-        for match in matches.reversed() {
-            let codePoint: UInt32?
-            if match.range(at: 1).location != NSNotFound {
-                codePoint = UInt32(ns.substring(with: match.range(at: 1)), radix: 16)
-            } else if match.range(at: 2).location != NSNotFound {
-                codePoint = UInt32(ns.substring(with: match.range(at: 2)), radix: 10)
-            } else {
-                codePoint = nil
+        return decodeNumericHTMLEntities(result)
+    }
+
+    private static func decodeNumericHTMLEntities(_ text: String) -> String {
+        let scalars = Array(text.unicodeScalars)
+        let count = scalars.count
+        var output = String.UnicodeScalarView()
+        output.reserveCapacity(count)
+
+        var i = 0
+        while i < count {
+            if scalars[i] == "&", i + 2 < count, scalars[i + 1] == "#" {
+                var j = i + 2
+                let isHex = (scalars[j] == "x" || scalars[j] == "X")
+                if isHex { j += 1 }
+
+                var value: UInt32 = 0
+                var digits = 0
+                var overflow = false
+                let maxDigits = isHex ? 8 : 10
+                while j < count, scalars[j] != ";", digits < maxDigits {
+                    let v = scalars[j].value
+                    let digit: UInt32?
+                    if v >= 48 && v <= 57 {
+                        digit = v - 48
+                    } else if isHex && v >= 65 && v <= 70 {
+                        digit = v - 55
+                    } else if isHex && v >= 97 && v <= 102 {
+                        digit = v - 87
+                    } else {
+                        digit = nil
+                    }
+                    guard let d = digit else { break }
+                    let base: UInt32 = isHex ? 16 : 10
+                    if value > (0x10FFFF - d) / base {
+                        overflow = true
+                    } else {
+                        value = value * base + d
+                    }
+                    digits += 1
+                    j += 1
+                }
+
+                if digits > 0, !overflow, j < count, scalars[j] == ";",
+                   let scalar = UnicodeScalar(value) {
+                    output.append(scalar)
+                    i = j + 1
+                    continue
+                }
             }
-            if let cp = codePoint, let scalar = UnicodeScalar(cp), let range = Range(match.range, in: result) {
-                result.replaceSubrange(range, with: String(scalar))
-            }
+            output.append(scalars[i])
+            i += 1
         }
-        return result
+        return String(output)
     }
 
     // MARK: - CSV / TSV

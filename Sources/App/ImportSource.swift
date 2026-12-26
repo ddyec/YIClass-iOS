@@ -143,7 +143,8 @@ enum ImportSource {
         data: Data,
         type: UTType?,
         filename: String,
-        preferRawFile: Bool
+        preferRawFile: Bool,
+        skipSpreadsheetExtraction: Bool = false
     ) throws -> ImportPayload {
         if isPDF(data: data, type: type, filename: filename) {
             return buildPDFDirectAIFallback(
@@ -163,10 +164,19 @@ enum ImportSource {
                 fallbackReason: "本地图片解析未完成"
             )
         }
-        let auxiliaryText = SpreadsheetExtractor.extract(data, filename: filename)
-            .map { String($0.prefix(maxAuxiliaryTextCharacters)) }
-            ?? SpreadsheetExtractor.decodeText(data).map { String($0.prefix(maxAuxiliaryTextCharacters)) }
-            ?? ""
+        let maxAuxiliaryDecodeBytes = maxAuxiliaryTextCharacters * 4
+        let auxiliaryText: String
+        if skipSpreadsheetExtraction {
+            auxiliaryText = SpreadsheetExtractor.decodeTextPrefix(data, maxBytes: maxAuxiliaryDecodeBytes)
+                .map { String($0.prefix(maxAuxiliaryTextCharacters)) }
+                ?? ""
+        } else {
+            auxiliaryText = SpreadsheetExtractor.extract(data, filename: filename)
+                .map { String($0.prefix(maxAuxiliaryTextCharacters)) }
+                ?? SpreadsheetExtractor.decodeTextPrefix(data, maxBytes: maxAuxiliaryDecodeBytes)
+                    .map { String($0.prefix(maxAuxiliaryTextCharacters)) }
+                ?? ""
+        }
         return rawFilePayload(
             data: data,
             type: type,

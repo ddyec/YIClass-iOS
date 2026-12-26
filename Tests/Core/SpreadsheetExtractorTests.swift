@@ -748,6 +748,152 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     #expect(conflicts[0].detail == "周一 第1-2节（第1-16周）")
 }
 
+@Test func htmlTableScannerHandles100kUnclosedTRAndTDInLinearTime() {
+    let clock = ContinuousClock()
+
+    // 100,000 unclosed <tr> tags followed by a valid row
+    let unclosedTR = "<table>" + String(repeating: "<tr>", count: 100_000) + "<tr><td>节次</td><td>高等数学</td></tr></table>"
+    let trDuration = clock.measure {
+        let extracted = SpreadsheetExtractor.extract(Data(unclosedTR.utf8), filename: "unclosed-tr.xls")
+        #expect(extracted != nil)
+        #expect(extracted!.contains("A=节次 | B=高等数学"))
+    }
+    #expect(trDuration < .seconds(2))
+
+    // 100,000 unclosed <td> tags inside a <tr>...</tr> block
+    let unclosedTD = "<table><tr>" + String(repeating: "<td>课", count: 100_000) + "</tr></table>"
+    let tdDuration = clock.measure {
+        let extracted = SpreadsheetExtractor.extract(Data(unclosedTD.utf8), filename: "unclosed-td.xls")
+        #expect(extracted != nil)
+        #expect(extracted!.contains("行1: A=课 | B=课"))
+        // Per-row cell cap prevents unbounded columns
+        #expect(!extracted!.contains("CM=课"))
+    }
+    #expect(tdDuration < .seconds(2))
+}
+
+@Test func htmlTableScannerBoundsOversizedTablesAndPreservesEdgeCases() {
+    let clock = ContinuousClock()
+
+    // Oversized HTML table (> 2 MB and exceeding maxOutputCharacters)
+    var oversized = "<html><body><table>"
+    oversized.reserveCapacity(2_500_000)
+    for idx in 1...12_000 {
+        oversized += "<tr><td>第\(idx)节</td><td>高等数学（上）1-16周 致明楼_501 教师\(idx)</td><td>大学英语 1-16周 启真楼_201</td><td>数据结构与算法分析 致明楼_305</td></tr>\n"
+    }
+    oversized += "</table></body></html>"
+    #expect(oversized.utf8.count > 2_000_000)
+
+    let duration = clock.measure {
+        let extracted = SpreadsheetExtractor.extract(Data(oversized.utf8), filename: "oversized.xls")
+        #expect(extracted != nil)
+        #expect(extracted!.count <= SpreadsheetExtractor.maxOutputCharacters)
+        #expect(extracted!.contains("行1: A=第1节 | B=高等数学（上）1-16周 致明楼_501 教师1"))
+    }
+    #expect(duration < .seconds(2))
+
+    // Mixed-case tags, quoted/multiline attributes containing '>' and '<', nested tags,
+    // HTML comments, literal '<' in cell text, numeric entities, self-closing cells, and unclosed final row
+    let edgeHTML = """
+    <HTML><BODY><TABLE>
+      <!-- ignore <tr><td>commented</td></tr> -->
+      <TR
+        class="header"
+        data-expr="a > b"
+        title='x < y'>
+        <TH>节次</TH>
+        <TH style="width: 100px"
+            data-note="1 > 0">星期一</TH>
+        <th/>
+        <th>星期三</th>
+      </TR>
+      <tr class="row">
+        <td><span><b>一</b></span></td>
+        <td>&#25968;&#x5B66;<BR/>&#X4E00;-16周&nbsp;x < 5 &amp; y &gt; 3&#39;s</td>
+        <td></td>
+        <td><div><font color="red">大学英语</font></div></td>
+      </tr>
+      <tr><td>二</td><td>截断末行无闭合
+    """
+    let extracted = SpreadsheetExtractor.extract(Data(edgeHTML.utf8), filename: "portal.html")
+    #expect(extracted != nil)
+    #expect(extracted!.contains("行1: A=节次 | B=星期一 | D=星期三"))
+    #expect(extracted!.contains("行2: A=一 | B=数学 / 一-16周 x < 5 & y > 3's | D=大学英语"))
+    #expect(extracted!.contains("行3: A=二 | B=截断末行无闭合"))
+}
+
+@Test func htmlTableScannerPreservesCoursesWithApostrophesUnquotedAttrsAndUnclosedLessThan() {
+    let html = """
+    <table>
+      <tr>
+        <td>x<y (don't)</td>
+        <td title=Teacher's>高等数学</td>
+        <td>a<b</td>
+        <td>c<d </td>
+      </tr>
+      <tr>
+        <td>x<y=1 (don't)</td>
+        <td>What<? don't know</td>
+        <td title=http://example.com/>大学物理</td>
+        <td>后续课程不丢失</td>
+      </tr>
+    </table>
+    """
+    let extracted = SpreadsheetExtractor.extract(Data(html.utf8), filename: "apostrophe-edge.xls")
+    #expect(extracted != nil)
+    #expect(extracted!.contains("行1: A=x<y (don't) | B=高等数学 | C=a<b | D=c<d"))
+    #expect(extracted!.contains("行2: A=x<y=1 (don't) | B=What<? don't know | C=大学物理 | D=后续课程不丢失"))
+}
+
+@Test func decodeTextPrefixHandlesMultibyteBoundariesSlicesAndEncodingConsistency() {
+    // 3-byte CJK characters split at non-aligned byte boundary (10 bytes -> 3 chars = 9 bytes)
+    let cjk = String(repeating: "课表", count: 500)
+    let cjkData = Data(cjk.utf8)
+    let prefix = SpreadsheetExtractor.decodeTextPrefix(cjkData, maxBytes: 10)
+    #expect(prefix == "课表课")
+
+    // UTF-8 BOM prefix
+    var bomData = Data([0xEF, 0xBB, 0xBF])
+    bomData.append(cjkData)
+    let bomPrefix = SpreadsheetExtractor.decodeTextPrefix(bomData, maxBytes: 10)
+    #expect(bomPrefix == "课表课")
+
+    // Non-zero startIndex Data slices (both truncated and non-truncated, with and without BOM) must not trap
+    let paddedUTF8 = Data([0x00, 0x01, 0x02, 0x03]) + cjkData
+    let utf8Slice = paddedUTF8.dropFirst(4)
+    #expect(utf8Slice.startIndex == 4)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(utf8Slice, maxBytes: 10) == "课表课")
+    #expect(SpreadsheetExtractor.decodeTextPrefix(utf8Slice.prefix(12), maxBytes: 100) == "课表课表")
+
+    let paddedBOM = Data([0xAA, 0xBB]) + bomData
+    let bomSlice = paddedBOM.dropFirst(2)
+    #expect(bomSlice.startIndex == 2)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(bomSlice, maxBytes: 10) == "课表课")
+    #expect(SpreadsheetExtractor.decodeTextPrefix(bomSlice.prefix(9), maxBytes: 100) == "课表")
+
+    // UTF-16 with BOM in a non-zero startIndex slice
+    let utf16BOM = "课表测试".data(using: .utf16)!
+    let paddedUTF16 = Data([0x01, 0x02, 0x03]) + utf16BOM
+    let utf16Slice = paddedUTF16.dropFirst(3)
+    #expect(utf16Slice.startIndex == 3)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(utf16Slice, maxBytes: 6) == "课表")
+    #expect(SpreadsheetExtractor.decodeTextPrefix(utf16Slice, maxBytes: 100) == "课表测试")
+
+    // BOM-less UTF-16 behaves identically for <= maxBytes and > maxBytes
+    let bomlessUTF16 = String(repeating: "课表", count: 20).data(using: .utf16LittleEndian)!
+    let smallResult = SpreadsheetExtractor.decodeTextPrefix(bomlessUTF16, maxBytes: bomlessUTF16.count + 16)
+    let truncatedResult = SpreadsheetExtractor.decodeTextPrefix(bomlessUTF16, maxBytes: 16)
+    #expect((smallResult == nil) == (truncatedResult == nil))
+
+    // Invalid binary payload returns nil for both <= maxBytes and > maxBytes, including non-zero startIndex slices
+    let binary = Data([0x80, 0xFF, 0xFE, 0x00, 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+    #expect(SpreadsheetExtractor.decodeTextPrefix(binary, maxBytes: 8) == nil)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(binary, maxBytes: 64) == nil)
+    let binarySlice = (Data([0x11, 0x22]) + binary).dropFirst(2)
+    #expect(binarySlice.startIndex == 2)
+    #expect(SpreadsheetExtractor.decodeTextPrefix(binarySlice, maxBytes: 8) == nil)
+}
+
 @Test func xlsxLargeSharedStringAndRichTextEnforceCellAndOutputBudgets() {
     let workbook = """
     <?xml version="1.0" encoding="UTF-8"?>
