@@ -136,7 +136,77 @@ import UniformTypeIdentifiers
         let widgetData = try SharedLibrary.readResult(from: sharedFile).get()
         precondition(widgetData == undone) // Compare persisted data; JSON date precision is lower than in-memory Date.
         precondition(widgetData.selectedID == store.table.id && widgetData.timeProfile == profile)
-        print("PASS: production widget snapshot write/read preserves selected timetable and global times; missing permission, missing file and corrupt snapshot report failure")
+        let archivedTable = Timetable(name: "历史归档课表", courses: [
+            Course(name: "归档课程", location: "旧楼 101", schedules: [CourseSchedule(weekday: 5, periods: [1, 2], weekPattern: [1, 2])])
+        ])
+        let multiTableData = AppData(timeProfile: store.profile, timetables: [archivedTable, store.table], selectedID: store.table.id, todos: store.data.todos)
+        try SharedLibrary.write(multiTableData, to: sharedFile)
+        let normalizedWidgetData = try SharedLibrary.readResult(from: sharedFile).get()
+        precondition(normalizedWidgetData.timetables.count == 1 && normalizedWidgetData.timetables[0].id == store.table.id)
+        precondition(normalizedWidgetData.selectedID == store.table.id && normalizedWidgetData.timeProfile == profile)
+        print("PASS: production widget snapshot write/read projects multi-timetable data to selected timetable and global times; missing permission, missing file and corrupt snapshot report failure")
+
+        let syncDir = directory.appendingPathComponent("widget-sync")
+        try FileManager.default.createDirectory(at: syncDir, withIntermediateDirectories: true)
+        let syncFile = syncDir.appendingPathComponent("library.json")
+        var writtenSnapshots: [AppData] = []
+        var reloadCount = 0
+        let syncStore = AppStore(
+            storageURL: syncFile,
+            widgetWriter: { snapshot in writtenSnapshots.append(snapshot) },
+            widgetReloader: { reloadCount += 1 }
+        )
+        let firstTableID = syncStore.table.id
+        precondition(writtenSnapshots.count == 1 && reloadCount == 1)
+        try syncStore.create(name: "第二课表")
+        let secondTableID = syncStore.table.id
+        precondition(writtenSnapshots.count == 2 && reloadCount == 2)
+        precondition(writtenSnapshots.last?.timetables.map(\.id) == [secondTableID])
+
+        // Mutating an unselected timetable persists full library.json but skips widget write and reload.
+        var editedFirst = syncStore.data.timetables.first { $0.id == firstTableID }!
+        editedFirst.name = "已归档的第一课表"
+        try syncStore.updateTable(editedFirst)
+        precondition(writtenSnapshots.count == 2 && reloadCount == 2)
+        let persistedAfterUnselectedEdit = try JSONCoding.decoder().decode(AppData.self, from: Data(contentsOf: syncFile))
+        precondition(persistedAfterUnselectedEdit.timetables.count == 2)
+        precondition(persistedAfterUnselectedEdit.timetables.first { $0.id == firstTableID }?.name == "已归档的第一课表")
+
+        // Deleting an unselected timetable skips widget write and reload.
+        try syncStore.deleteTable(firstTableID)
+        precondition(writtenSnapshots.count == 2 && reloadCount == 2)
+
+        // Adding another table, switching back, editing active table, and updating profile each trigger a projected write and reload.
+        try syncStore.create(name: "第三课表")
+        let thirdTableID = syncStore.table.id
+        precondition(writtenSnapshots.count == 3 && reloadCount == 3)
+        precondition(writtenSnapshots.last?.timetables.map(\.id) == [thirdTableID])
+        try syncStore.select(secondTableID)
+        precondition(writtenSnapshots.count == 4 && reloadCount == 4)
+        precondition(writtenSnapshots.last?.timetables.map(\.id) == [secondTableID])
+        try syncStore.saveCourse(Course(name: "高等数学", location: "A101", schedules: [CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2])]), tableID: secondTableID)
+        precondition(writtenSnapshots.count == 5 && reloadCount == 5)
+        precondition(writtenSnapshots.last?.timetables.count == 1 && writtenSnapshots.last?.timetables[0].courses.count == 1)
+        var shiftedProfile = syncStore.profile
+        try shiftedProfile.moveStart(0, to: 495)
+        try syncStore.updateProfile(shiftedProfile)
+        precondition(writtenSnapshots.count == 6 && reloadCount == 6)
+        precondition(writtenSnapshots.last?.timeProfile == shiftedProfile)
+
+        // Unchanged active timetable with force: false is deduplicated; force: true and recoverBackup() bypass deduplication.
+        syncStore.syncWidgets()
+        precondition(writtenSnapshots.count == 6 && reloadCount == 6)
+        syncStore.syncWidgets(force: true)
+        precondition(writtenSnapshots.count == 7 && reloadCount == 7)
+        // Edit unselected table so backup has identical active timetable, then recoverBackup() must still force write & reload.
+        var editedThird = syncStore.data.timetables.first { $0.id == thirdTableID }!
+        editedThird.name = "触发备份的未选课表"
+        try syncStore.updateTable(editedThird)
+        precondition(writtenSnapshots.count == 7 && reloadCount == 7)
+        syncStore.recoverBackup()
+        precondition(writtenSnapshots.count == 8 && reloadCount == 8)
+        precondition(writtenSnapshots.last?.timetables.map(\.id) == [secondTableID])
+        print("PASS: AppStore projects active timetable for widget sync, skips unselected edits/deletes, and forces sync on manual sync and backup recovery")
         let conversationID = UUID()
         try store.saveConversation(id: conversationID,
             messages: [ChatMessage(role: "user", content: "按通知调课", images: [attachment])],
@@ -225,6 +295,10 @@ import UniformTypeIdentifiers
                 let outWidth = (props[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue
                 let outHeight = (props[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue
                 precondition(outWidth == 8 && outHeight == 16, "Orientation 6 should bake 16x8 into 8x16, got \(String(describing: outWidth))x\(String(describing: outHeight))")
+                let syncStripped = try ImageAttachment.readSynchronously(jpegOut as Data)
+                precondition(syncStripped.mimeType == "image/jpeg" && syncStripped.data != (jpegOut as Data))
+                precondition(ImageAttachment.isRecognizedImageData(jpegOut as Data) == true)
+                precondition(ImageAttachment.makeThumbnailCGImage(for: syncStripped.data, maxPixelSize: 120) != nil)
                 print("PASS: JPEG GPS, EXIF, TIFF, IPTC metadata are stripped and orientation is baked before upload")
 
                 // Verify pre-cancelled ImageAttachment.read and DocumentFileReader.read throw CancellationError
@@ -250,6 +324,23 @@ import UniformTypeIdentifiers
                 print("PASS: pre-cancelled ImageAttachment.read and DocumentFileReader.read throw CancellationError")
             }
         }
+        // Verify oversized PNG headers (16385x100 and 10000x10000) and >20MB payloads fail closed in read and thumbnail decoding
+        let oversizedWidePNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAQAEAAABkCAIAAAAeBtTYAAAAAElFTkSuQmCC")!
+        let oversizedAreaPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAJxAAACcQCAIAAAA1LPVwAAAAAElFTkSuQmCC")!
+        precondition(ImageAttachment.isRecognizedImageData(oversizedWidePNG) == true)
+        precondition(ImageAttachment.isRecognizedImageData(oversizedAreaPNG) == true)
+        precondition(ImageAttachment.isRecognizedImageData(pdfBytes) == false)
+        precondition(ImageAttachment.isRecognizedImageData(Data("plain text".utf8)) == false)
+        precondition(ImageAttachment.isRecognizedImageData(Data()) == false)
+        do { _ = try await ImageAttachment.read(oversizedWidePNG); fatalError("16385x100 PNG accepted by ImageAttachment.read") }
+        catch is AppFailure { }
+        do { _ = try ImageAttachment.readSynchronously(oversizedAreaPNG); fatalError("10000x10000 PNG accepted by ImageAttachment.readSynchronously") }
+        catch is AppFailure { }
+        precondition(ImageAttachment.makeThumbnailCGImage(for: oversizedWidePNG, maxPixelSize: 240) == nil, "16385x100 PNG must be rejected before thumbnail decoding")
+        precondition(ImageAttachment.makeThumbnailCGImage(for: oversizedAreaPNG, maxPixelSize: 240) == nil, "10000x10000 PNG must be rejected before thumbnail decoding")
+        precondition(ImageAttachment.makeThumbnailCGImage(for: Data(count: ImageAttachmentBounds.maxByteCount + 1), maxPixelSize: 240) == nil, ">20MB data must be rejected before thumbnail decoding")
+        precondition(ImageAttachment.makeThumbnailCGImage(for: png, maxPixelSize: 240) != nil, "Valid 1x1 PNG should still decode thumbnail")
+        print("PASS: oversized images and >20MB payloads fail closed in ImageAttachment.read/readSynchronously and bounded thumbnail decoding")
         // Verify legacy oversized-metadata library loads and saves without breaking existing users (PR #23)
         let legacyMetaDir = directory.appendingPathComponent("legacy-meta")
         try FileManager.default.createDirectory(at: legacyMetaDir, withIntermediateDirectories: true)

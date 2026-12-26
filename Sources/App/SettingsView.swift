@@ -32,13 +32,15 @@ struct SettingsView: View {
     @State private var importingAgenda = false
     @State private var agendaSelection: AgendaImportSelection?
     @State private var reading = false
-    @State private var importTask: Task<Void, Never>?
-    @State private var importID = UUID()
     @State private var aiImport = false
     @State private var exporting = false
     @State private var document = JSONDocument(data: Data())
     @State private var selection: ImportSelection?
     @State private var deleting = false
+    @State private var importTask: Task<Void, Never>?
+    @State private var importToken = UUID()
+    @State private var exportTask: Task<Void, Never>?
+    @State private var exportToken = UUID()
     var body: some View {
         NavigationStack {
             Form {
@@ -77,11 +79,8 @@ struct SettingsView: View {
                     }.accessibilityLabel("AI 识别课表")
                     Button("导入 JSON 课表", systemImage: "square.and.arrow.down") { importing = true }.disabled(reading)
                     Button("导出当前课表", systemImage: "square.and.arrow.up") {
-                        do {
-                            document = JSONDocument(data: try TimetableTransfer.encode(table: store.table, profile: store.profile))
-                            exporting = true
-                        } catch { store.error = error.localizedDescription }
-                    }
+                        exportCurrentTable()
+                    }.disabled(exportTask != nil)
                 }
                 Section("日程与待办") {
                     ShareLink("导出日程 JSON", item: store.agendaURL)
@@ -139,7 +138,7 @@ struct SettingsView: View {
             .confirmationDialog("删除“\(store.table.name)”？", isPresented: $deleting, titleVisibility: .visible) {
                 Button("删除课表", role: .destructive) { store.perform { try store.deleteTable(store.table.id) } }
             }
-            .onDisappear { cancelImport() }
+            .onDisappear { cancelTasks() }
         }
     }
     private var widgetSettings: some View {
@@ -165,50 +164,51 @@ struct SettingsView: View {
         }
     }
 
-    private func cancelImport() {
-        importID = UUID()
+    private func cancelTasks() {
+        importToken = UUID()
         importTask?.cancel()
         importTask = nil
         reading = false
+        exportToken = UUID()
+        exportTask?.cancel()
+        exportTask = nil
     }
 
-    private func importAgendaFile(_ url: URL) {
-        cancelImport()
+    private func exportCurrentTable() {
+        guard exportTask == nil else { return }
+        let table = store.table
+        let profile = store.profile
         let token = UUID()
-        importID = token
-        let expected = store.agenda
-        reading = true
-        importTask = Task {
+        exportToken = token
+        exportTask = Task {
             defer {
-                if token == importID {
-                    reading = false
-                    importTask = nil
+                if exportToken == token {
+                    exportTask = nil
                 }
             }
             do {
-                let file = try await DocumentFileReader.read(url, maximumBytes: 5_000_000)
+                let data = try await TimetableTransfer.encodeAsync(table: table, profile: profile)
                 try Task.checkCancellation()
-                guard token == importID else { return }
-                let document = try JSONCoding.decode(DayAgendaDocument.self, from: file.data)
-                try document.validate()
-                agendaSelection = AgendaImportSelection(document: document, expected: expected)
-            } catch is CancellationError { }
-            catch {
-                if token == importID {
-                    store.error = "日程导入失败：" + error.localizedDescription
+                guard exportToken == token else { return }
+                document = JSONDocument(data: data)
+                exporting = true
+            } catch is CancellationError {
+            } catch {
+                if exportToken == token {
+                    store.error = error.localizedDescription
                 }
             }
         }
     }
 
     private func importChosenFile(_ url: URL) {
-        cancelImport()
+        importTask?.cancel()
         let token = UUID()
-        importID = token
+        importToken = token
         reading = true
         importTask = Task {
             defer {
-                if token == importID {
+                if importToken == token {
                     reading = false
                     importTask = nil
                 }
@@ -216,12 +216,54 @@ struct SettingsView: View {
             do {
                 let file = try await DocumentFileReader.read(url, maximumBytes: 10_000_000)
                 try Task.checkCancellation()
-                guard token == importID else { return }
-                selection = ImportSelection(preview: try TimetableTransfer.decode(file.data))
-            } catch is CancellationError { }
-            catch {
-                if token == importID {
+                let preview = try await TimetableTransfer.decodeAsync(file.data)
+                try Task.checkCancellation()
+                guard importToken == token else { return }
+                selection = ImportSelection(preview: preview)
+            } catch is CancellationError {
+            } catch {
+                if importToken == token {
                     store.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func importAgendaFile(_ url: URL) {
+        importTask?.cancel()
+        let expected = store.agenda
+        let token = UUID()
+        importToken = token
+        reading = true
+        importTask = Task {
+            defer {
+                if importToken == token {
+                    reading = false
+                    importTask = nil
+                }
+            }
+            do {
+                let file = try await DocumentFileReader.read(url, maximumBytes: 5_000_000)
+                try Task.checkCancellation()
+                let worker = Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    let decoded = try JSONCoding.decode(DayAgendaDocument.self, from: file.data)
+                    try decoded.validate()
+                    try Task.checkCancellation()
+                    return decoded
+                }
+                let decoded = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                try Task.checkCancellation()
+                guard importToken == token else { return }
+                agendaSelection = AgendaImportSelection(document: decoded, expected: expected)
+            } catch is CancellationError {
+            } catch {
+                if importToken == token {
+                    store.error = "日程导入失败：" + error.localizedDescription
                 }
             }
         }
@@ -237,6 +279,7 @@ struct ImportReviewView: View {
     @State private var startDate = Date()
     @State private var adoptTimes = false
     @State private var issue: String?
+    @State private var cachedConflicts: [CourseConflict] = []
     var body: some View {
         NavigationStack {
             Form {
@@ -247,10 +290,9 @@ struct ImportReviewView: View {
                     LabeledContent("学期", value: "\(preview.table.totalWeeks) 周")
                     if let warning = preview.warning { Text(warning).font(.footnote).foregroundStyle(.secondary) }
                 }
-                let importConflicts = ScheduleEngine.conflicts(courses: preview.table.courses)
-                if !importConflicts.isEmpty {
-                    Section("课程冲突明细（\(importConflicts.count) 组）") {
-                        ForEach(importConflicts) { conflict in
+                if !cachedConflicts.isEmpty {
+                    Section("课程冲突明细（\(cachedConflicts.count) 组）") {
+                        ForEach(cachedConflicts) { conflict in
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(conflict.title).font(.subheadline.weight(.medium)).foregroundStyle(.orange)
                                 Text(conflict.detail).font(.caption).foregroundStyle(.secondary)
@@ -282,7 +324,14 @@ struct ImportReviewView: View {
                 Button("好", role: .cancel) { issue = nil }
             } message: { Text(issue ?? "") }
             .navigationTitle("确认导入").navigationBarTitleDisplayMode(.inline)
-            .onAppear { importName = preview.table.name; startDate = preview.table.startDate }
+            .onAppear {
+                importName = preview.table.name
+                startDate = preview.table.startDate
+                cachedConflicts = ScheduleEngine.conflicts(courses: preview.table.courses)
+            }
+            .onChange(of: preview.table.courses) { _, courses in
+                cachedConflicts = ScheduleEngine.conflicts(courses: courses)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

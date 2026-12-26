@@ -17,6 +17,7 @@ public enum SpreadsheetExtractor {
     private static let maxZipEntryBytes = 8_000_000
     private static let maxTotalUncompressedBytes = 16_000_000
     private static let maxColumnCount = 64
+    private static let maxRowCount = 1_048_576
 
     /// Decodes UTF-8 (with optional BOM), UTF-16, or GB18030 text.
     public static func decodeText(_ data: Data) -> String? {
@@ -102,7 +103,8 @@ public enum SpreadsheetExtractor {
         return String(text.prefix(maxOutputCharacters))
     }
 
-    private static func columnLabel(for index: Int) -> String {
+    private static func columnLabel(for index: Int) -> String? {
+        guard index >= 0 && index < maxColumnCount else { return nil }
         var n = index + 1
         var chars: [Character] = []
         while n > 0 {
@@ -152,9 +154,10 @@ public enum SpreadsheetExtractor {
             let renderedCells = row.cells
                 .sorted { $0.column < $1.column }
                 .compactMap { cell -> String? in
+                    guard let label = columnLabel(for: cell.column) else { return nil }
                     let cleaned = cleanCellValue(cell.value)
                     guard !cleaned.isEmpty else { return nil }
-                    return "\(columnLabel(for: cell.column))=\(cleaned)"
+                    return "\(label)=\(cleaned)"
                 }
             if !renderedCells.isEmpty {
                 lines.append("行\(row.rowNumber): " + renderedCells.joined(separator: " | "))
@@ -422,10 +425,11 @@ public enum SpreadsheetExtractor {
             let sharedStrings: [String]
             var rows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
             var currentRowNumber = 0
+            var currentRowValid = false
             var currentRowCells: [(column: Int, value: String)] = []
             var nextColumn = 0
             var inCell = false
-            var cellColumn = 0
+            var cellColumn: Int?
             var cellType = ""
             var capturingValue = false
             var valueBuffer = ""
@@ -436,20 +440,54 @@ public enum SpreadsheetExtractor {
                 let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
                 switch local {
                 case "row":
-                    currentRowNumber = attributes["r"].flatMap(Int.init) ?? (currentRowNumber + 1)
+                    if let rawRow = attributes["r"] {
+                        if let parsed = Int(rawRow), (1...SpreadsheetExtractor.maxRowCount).contains(parsed) {
+                            currentRowNumber = parsed
+                            currentRowValid = true
+                        } else {
+                            currentRowValid = false
+                            if let parsed = Int(rawRow), parsed > SpreadsheetExtractor.maxRowCount {
+                                currentRowNumber = SpreadsheetExtractor.maxRowCount
+                            }
+                        }
+                    } else if currentRowNumber < SpreadsheetExtractor.maxRowCount {
+                        currentRowNumber += 1
+                        currentRowValid = true
+                    } else {
+                        currentRowValid = false
+                    }
                     currentRowCells = []
                     nextColumn = 0
+                    inCell = false
+                    cellColumn = nil
+                    capturingValue = false
+                    valueBuffer = ""
                 case "c":
-                    inCell = true
                     cellType = attributes["t"] ?? ""
-                    if let ref = attributes["r"], let col = SpreadsheetExtractor.columnIndex(fromCellRef: ref) {
-                        cellColumn = col
-                        nextColumn = col + 1
-                    } else {
+                    capturingValue = false
+                    valueBuffer = ""
+                    guard currentRowValid else {
+                        inCell = false
+                        cellColumn = nil
+                        return
+                    }
+                    if let ref = attributes["r"] {
+                        if let col = SpreadsheetExtractor.columnIndex(fromCellRef: ref) {
+                            cellColumn = col
+                            nextColumn = col + 1
+                            inCell = true
+                        } else {
+                            cellColumn = nil
+                            inCell = false
+                        }
+                    } else if nextColumn < SpreadsheetExtractor.maxColumnCount {
                         cellColumn = nextColumn
                         nextColumn += 1
+                        inCell = true
+                    } else {
+                        cellColumn = nil
+                        inCell = false
                     }
-                    valueBuffer = ""
                 case "v", "t":
                     if inCell { capturingValue = true }
                 default:
@@ -467,24 +505,30 @@ public enum SpreadsheetExtractor {
                 case "v", "t":
                     capturingValue = false
                 case "c":
+                    if inCell, let col = cellColumn {
+                        let resolved: String
+                        if cellType == "s", let idx = Int(valueBuffer.trimmingCharacters(in: .whitespacesAndNewlines)),
+                           idx >= 0, idx < sharedStrings.count {
+                            resolved = sharedStrings[idx]
+                        } else if cellType == "b" {
+                            resolved = valueBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == "1" ? "TRUE" : "FALSE"
+                        } else {
+                            resolved = valueBuffer
+                        }
+                        if !resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            currentRowCells.append((col, resolved))
+                        }
+                    }
                     inCell = false
-                    let resolved: String
-                    if cellType == "s", let idx = Int(valueBuffer.trimmingCharacters(in: .whitespacesAndNewlines)),
-                       idx >= 0, idx < sharedStrings.count {
-                        resolved = sharedStrings[idx]
-                    } else if cellType == "b" {
-                        resolved = valueBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == "1" ? "TRUE" : "FALSE"
-                    } else {
-                        resolved = valueBuffer
-                    }
-                    if !resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        currentRowCells.append((cellColumn, resolved))
-                    }
+                    cellColumn = nil
+                    capturingValue = false
                     valueBuffer = ""
                 case "row":
-                    if !currentRowCells.isEmpty {
+                    if currentRowValid && !currentRowCells.isEmpty {
                         rows.append((currentRowNumber, currentRowCells))
                     }
+                    currentRowValid = false
+                    currentRowCells = []
                 default:
                     break
                 }
@@ -505,9 +549,10 @@ public enum SpreadsheetExtractor {
             var currentSheetName: String?
             var currentRows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
             var currentRowNumber = 0
+            var currentRowValid = false
             var currentRowCells: [(column: Int, value: String)] = []
             var nextColumn = 0
-            var currentColumn = 0
+            var currentColumn: Int?
             var inData = false
             var buffer = ""
 
@@ -518,25 +563,54 @@ public enum SpreadsheetExtractor {
                     currentSheetName = attributes["ss:Name"] ?? attributes["Name"]
                     currentRows = []
                     currentRowNumber = 0
+                    currentRowValid = false
                 case "Row":
-                    if let idx = (attributes["ss:Index"] ?? attributes["Index"]).flatMap(Int.init) {
-                        currentRowNumber = idx
-                    } else {
+                    if let rawIndex = attributes["ss:Index"] ?? attributes["Index"] {
+                        if let idx = Int(rawIndex), (1...SpreadsheetExtractor.maxRowCount).contains(idx) {
+                            currentRowNumber = idx
+                            currentRowValid = true
+                        } else {
+                            currentRowValid = false
+                            if let idx = Int(rawIndex), idx > SpreadsheetExtractor.maxRowCount {
+                                currentRowNumber = SpreadsheetExtractor.maxRowCount
+                            }
+                        }
+                    } else if currentRowNumber < SpreadsheetExtractor.maxRowCount {
                         currentRowNumber += 1
+                        currentRowValid = true
+                    } else {
+                        currentRowValid = false
                     }
                     currentRowCells = []
                     nextColumn = 0
+                    currentColumn = nil
+                    inData = false
+                    buffer = ""
                 case "Cell":
-                    if let idx = (attributes["ss:Index"] ?? attributes["Index"]).flatMap(Int.init), idx >= 1 {
-                        currentColumn = idx - 1
-                        nextColumn = idx
-                    } else {
+                    inData = false
+                    buffer = ""
+                    guard currentRowValid else {
+                        currentColumn = nil
+                        return
+                    }
+                    if let rawIndex = attributes["ss:Index"] ?? attributes["Index"] {
+                        if let idx = Int(rawIndex), (1...SpreadsheetExtractor.maxColumnCount).contains(idx) {
+                            currentColumn = idx - 1
+                            nextColumn = idx
+                        } else {
+                            currentColumn = nil
+                            if let idx = Int(rawIndex), idx > SpreadsheetExtractor.maxColumnCount {
+                                nextColumn = SpreadsheetExtractor.maxColumnCount
+                            }
+                        }
+                    } else if nextColumn < SpreadsheetExtractor.maxColumnCount {
                         currentColumn = nextColumn
                         nextColumn += 1
+                    } else {
+                        currentColumn = nil
                     }
-                    buffer = ""
                 case "Data":
-                    inData = true
+                    inData = currentRowValid && currentColumn != nil
                     buffer = ""
                 default:
                     break
@@ -552,13 +626,21 @@ public enum SpreadsheetExtractor {
                 switch local {
                 case "Data":
                     inData = false
-                    if !buffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        currentRowCells.append((currentColumn, buffer))
+                    if currentRowValid, let col = currentColumn,
+                       !buffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        currentRowCells.append((col, buffer))
                     }
+                    buffer = ""
+                case "Cell":
+                    currentColumn = nil
+                    inData = false
+                    buffer = ""
                 case "Row":
-                    if !currentRowCells.isEmpty {
+                    if currentRowValid && !currentRowCells.isEmpty {
                         currentRows.append((currentRowNumber, currentRowCells))
                     }
+                    currentRowValid = false
+                    currentRowCells = []
                 case "Worksheet":
                     if !currentRows.isEmpty {
                         sheets.append((currentSheetName, currentRows))
@@ -716,6 +798,8 @@ public enum SpreadsheetExtractor {
     // MARK: - Legacy Binary OLE2 .xls (CFBF + BIFF8 / BIFF5)
 
     private static let maxOLEStreamBytes = 32_000_000
+    private static let maxOLEFATEntries = 1_048_576
+    private static let maxOLEDIFATSectors = 256
     private static let maxBIFFSharedStrings = 200_000
     private static let cfbfEndOfChain: UInt32 = 0xFFFFFFFE
     private static let cfbfFreeSect: UInt32 = 0xFFFFFFFF
@@ -731,7 +815,7 @@ public enum SpreadsheetExtractor {
         guard data.count >= 512,
               let sectorShift = readUInt16LE(data, at: 30),
               let miniSectorShift = readUInt16LE(data, at: 32),
-              sectorShift >= 9, sectorShift <= 16,
+              sectorShift == 9 || sectorShift == 12,
               miniSectorShift >= 4, miniSectorShift <= sectorShift,
               let firstDirSector = readUInt32LE(data, at: 48),
               let miniStreamCutoff = readUInt32LE(data, at: 56),
@@ -746,41 +830,62 @@ public enum SpreadsheetExtractor {
         let miniSectorSize = 1 << Int(miniSectorShift)
         guard data.count >= sectorSize else { return nil }
 
+        let entriesPerFATSector = sectorSize / 4
+        let maxPhysicalSectors = (data.count - sectorSize) / sectorSize
+        guard maxPhysicalSectors > 0 else { return nil }
+        let maxFATSectors = maxOLEFATEntries / entriesPerFATSector
+        let fatSectorLimit = min(maxPhysicalSectors, maxFATSectors)
+        guard Int(numDIFATSectors) <= min(maxPhysicalSectors, maxOLEDIFATSectors) else { return nil }
+
         // 1. Collect FAT sector indices from header DIFAT (109 entries) + chained DIFAT sectors.
         var fatSectorIDs: [UInt32] = []
-        fatSectorIDs.reserveCapacity(128)
+        fatSectorIDs.reserveCapacity(min(128, fatSectorLimit))
+        var seenFATSectors = Set<UInt32>()
+        seenFATSectors.reserveCapacity(min(128, fatSectorLimit))
+
+        func appendFATSector(_ id: UInt32) -> Bool {
+            guard id < cfbfSpecialStart else { return true }
+            guard Int(id) < maxPhysicalSectors else { return false }
+            guard fatSectorIDs.count < fatSectorLimit else { return false }
+            guard seenFATSectors.insert(id).inserted else { return false }
+            fatSectorIDs.append(id)
+            return true
+        }
+
         for i in 0..<109 {
-            guard let id = readUInt32LE(data, at: 76 + i * 4) else { break }
-            if id < cfbfSpecialStart {
-                fatSectorIDs.append(id)
+            guard let id = readUInt32LE(data, at: 76 + i * 4), appendFATSector(id) else {
+                return nil
             }
         }
         var difatSector = firstDIFATSector
         var difatVisited = Set<UInt32>()
-        let difatLimit = min(Int(numDIFATSectors), 256)
-        let entriesPerDIFAT = (sectorSize / 4) - 1
-        for _ in 0..<difatLimit {
-            guard difatSector < cfbfSpecialStart, !difatVisited.contains(difatSector) else { break }
-            difatVisited.insert(difatSector)
+        let entriesPerDIFAT = entriesPerFATSector - 1
+        for _ in 0..<Int(numDIFATSectors) {
+            guard difatSector < cfbfSpecialStart else { break }
+            guard Int(difatSector) < maxPhysicalSectors, difatVisited.insert(difatSector).inserted else {
+                return nil
+            }
             let base = (Int(difatSector) + 1) * sectorSize
-            guard base >= 0, base + sectorSize <= data.count else { break }
             for i in 0..<entriesPerDIFAT {
-                if let id = readUInt32LE(data, at: base + i * 4), id < cfbfSpecialStart {
-                    fatSectorIDs.append(id)
+                guard let id = readUInt32LE(data, at: base + i * 4), appendFATSector(id) else {
+                    return nil
                 }
             }
-            guard let next = readUInt32LE(data, at: base + entriesPerDIFAT * 4) else { break }
+            guard let next = readUInt32LE(data, at: base + entriesPerDIFAT * 4) else { return nil }
             difatSector = next
         }
         guard !fatSectorIDs.isEmpty else { return nil }
 
+        let (totalFATEntries, overflow) = fatSectorIDs.count.multipliedReportingOverflow(by: entriesPerFATSector)
+        guard !overflow, totalFATEntries <= maxOLEFATEntries else { return nil }
+
         // 2. Build FAT table.
         var fat: [UInt32] = []
-        fat.reserveCapacity(fatSectorIDs.count * (sectorSize / 4))
+        fat.reserveCapacity(totalFATEntries)
         for sectorID in fatSectorIDs {
             let base = (Int(sectorID) + 1) * sectorSize
-            guard base >= 0, base + sectorSize <= data.count else { continue }
-            for i in 0..<(sectorSize / 4) {
+            guard base >= 0, base + sectorSize <= data.count else { return nil }
+            for i in 0..<entriesPerFATSector {
                 fat.append(readUInt32LE(data, at: base + i * 4) ?? cfbfFreeSect)
             }
         }

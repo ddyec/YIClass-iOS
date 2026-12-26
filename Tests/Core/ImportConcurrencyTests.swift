@@ -506,3 +506,168 @@ private final class ConcurrencyTracker: @unchecked Sendable {
         Issue.record("Expected CancellationError, got \(error)")
     }
 }
+
+private final class LimitTestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inspected: [Int] = []
+    private var rendered: [Int] = []
+    private var completedOCR: [Int] = []
+    private var cancelledOCR: [Int] = []
+
+    func recordInspect(_ index: Int) {
+        lock.lock()
+        inspected.append(index)
+        lock.unlock()
+    }
+
+    func recordRender(_ index: Int) {
+        lock.lock()
+        rendered.append(index)
+        lock.unlock()
+    }
+
+    func recordCompletedOCR(_ index: Int) {
+        lock.lock()
+        completedOCR.append(index)
+        lock.unlock()
+    }
+
+    func recordCancelledOCR(_ index: Int) {
+        lock.lock()
+        cancelledOCR.append(index)
+        lock.unlock()
+    }
+
+    func snapshot() -> (inspected: [Int], rendered: [Int], completedOCR: [Int], cancelledOCR: [Int]) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (inspected, rendered, completedOCR, cancelledOCR)
+    }
+}
+
+@Test func pdfPageExtractionSucceedsWhenTotalOutputEqualsMaxCharacters() async throws {
+    let kinds: [PDFPageContent] = [
+        .text("嵌入式-1"),
+        .skip,
+        .needsOCR,
+        .text("嵌入式-4")
+    ]
+    let expected = [
+        "第 1 页：\n嵌入式-1",
+        "第 3 页：\nOCR-3",
+        "第 4 页：\n嵌入式-4"
+    ].joined(separator: "\n")
+
+    let result = try await ImportConcurrency.extractPDFPages(
+        pageCount: kinds.count,
+        maxConcurrentOCR: 2,
+        maxCharacters: expected.count,
+        inspectPage: { kinds[$0] },
+        renderPage: { $0 },
+        recognize: { pageIndex in "OCR-\(pageIndex + 1)" }
+    )
+    #expect(result == expected)
+
+    do {
+        _ = try await ImportConcurrency.extractPDFPages(
+            pageCount: kinds.count,
+            maxConcurrentOCR: 2,
+            maxCharacters: expected.count - 1,
+            inspectPage: { kinds[$0] },
+            renderPage: { $0 },
+            recognize: { pageIndex in "OCR-\(pageIndex + 1)" }
+        )
+        Issue.record("Expected PDFExtractionError.characterLimitExceeded when output exceeds cap by 1 character")
+    } catch PDFExtractionError.characterLimitExceeded {
+        // Expected
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+}
+
+@Test func pdfPageExtractionFailsFastWhenEmbeddedTextExceedsCapAndCancelsInFlightOCR() async {
+    let recorder = LimitTestRecorder()
+    let kinds: [PDFPageContent] = [
+        .needsOCR,
+        .text(String(repeating: "A", count: 40)),
+        .needsOCR,
+        .text("never-reached")
+    ]
+
+    do {
+        _ = try await ImportConcurrency.extractPDFPages(
+            pageCount: kinds.count,
+            maxConcurrentOCR: 2,
+            maxCharacters: 30,
+            inspectPage: { index in
+                recorder.recordInspect(index)
+                return kinds[index]
+            },
+            renderPage: { index -> Int in
+                recorder.recordRender(index)
+                return index
+            },
+            recognize: { pageIndex in
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                } catch is CancellationError {
+                    recorder.recordCancelledOCR(pageIndex)
+                    throw CancellationError()
+                }
+                recorder.recordCompletedOCR(pageIndex)
+                return "OCR-\(pageIndex + 1)"
+            }
+        )
+        Issue.record("Expected PDFExtractionError.characterLimitExceeded for oversized embedded text")
+    } catch PDFExtractionError.characterLimitExceeded {
+        let stats = recorder.snapshot()
+        #expect(stats.inspected == [0, 1])
+        #expect(stats.rendered == [0])
+        #expect(stats.completedOCR.isEmpty)
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+}
+
+@Test func pdfPageExtractionFailsFastWhenOCRResultExceedsCapAndCancelsInFlightOCR() async {
+    let recorder = LimitTestRecorder()
+
+    do {
+        _ = try await ImportConcurrency.extractPDFPages(
+            pageCount: 5,
+            maxConcurrentOCR: 2,
+            maxCharacters: 25,
+            inspectPage: { index in
+                recorder.recordInspect(index)
+                return .needsOCR
+            },
+            renderPage: { index -> Int in
+                recorder.recordRender(index)
+                return index
+            },
+            recognize: { pageIndex in
+                if pageIndex == 1 {
+                    try await Task.sleep(for: .milliseconds(30))
+                    recorder.recordCompletedOCR(pageIndex)
+                    return String(repeating: "B", count: 30)
+                }
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                } catch is CancellationError {
+                    recorder.recordCancelledOCR(pageIndex)
+                    throw CancellationError()
+                }
+                recorder.recordCompletedOCR(pageIndex)
+                return "OCR-\(pageIndex + 1)"
+            }
+        )
+        Issue.record("Expected PDFExtractionError.characterLimitExceeded for oversized OCR output")
+    } catch PDFExtractionError.characterLimitExceeded {
+        let stats = recorder.snapshot()
+        #expect(stats.rendered == [0, 1])
+        #expect(stats.completedOCR == [1])
+        #expect(!stats.completedOCR.contains(0))
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+}
