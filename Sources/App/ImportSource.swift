@@ -234,28 +234,35 @@ enum ImportSource {
             )
         }
 
-        let text = try await ImportConcurrency.extractPDFPages(
-            pageCount: document.pageCount,
-            maxConcurrentOCR: 3,
-            inspectPage: { index in
-                guard let page = document.page(at: index) else { return .skip }
-                if let content = page.string, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return .text(content)
+        let text: String
+        do {
+            text = try await ImportConcurrency.extractPDFPages(
+                pageCount: document.pageCount,
+                maxConcurrentOCR: 3,
+                maxCharacters: maxTextCharacters,
+                inspectPage: { index in
+                    guard let page = document.page(at: index) else { return .skip }
+                    if let content = page.string,
+                       content.count > maxTextCharacters || content.contains(where: { !$0.isWhitespace }) {
+                        return .text(content)
+                    }
+                    return .needsOCR
+                },
+                renderPage: { index -> CGImage in
+                    guard let page = document.page(at: index) else { throw AppFailure("PDF 页面无法读取。") }
+                    let image = page.thumbnail(of: CGSize(width: 2200, height: 3000), for: .mediaBox)
+                    guard let cgImage = image.cgImage else { throw AppFailure("PDF 页面无法读取。") }
+                    return cgImage
+                },
+                recognize: { cgImage in
+                    try await ImageTextRecognition.recognize(cgImage: cgImage)
                 }
-                return .needsOCR
-            },
-            renderPage: { index -> CGImage in
-                guard let page = document.page(at: index) else { throw AppFailure("PDF 页面无法读取。") }
-                let image = page.thumbnail(of: CGSize(width: 2200, height: 3000), for: .mediaBox)
-                guard let cgImage = image.cgImage else { throw AppFailure("PDF 页面无法读取。") }
-                return cgImage
-            },
-            recognize: { cgImage in
-                try await ImageTextRecognition.recognize(cgImage: cgImage)
-            }
-        )
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("文件中没有可识别的内容。") }
+            )
+        } catch PDFExtractionError.characterLimitExceeded {
+            throw AppFailure("课表内容较长，请按页或分批导入，避免截断漏课。")
+        }
         guard text.count <= maxTextCharacters else { throw AppFailure("课表内容较长，请按页或分批导入，避免截断漏课。") }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("文件中没有可识别的内容。") }
         return ImportPayload(text: text)
     }
 
