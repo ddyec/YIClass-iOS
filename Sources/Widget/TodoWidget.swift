@@ -5,11 +5,12 @@ import YIClassCore
 struct TodoWidgetEntry: TimelineEntry {
     let date: Date
     let todos: [TodoItem]
+    let pendingCount: Int
     let issue: String?
 }
 struct TodoWidgetProvider: TimelineProvider {
     func placeholder(in context: Context) -> TodoWidgetEntry {
-        TodoWidgetEntry(date: Date(), todos: [TodoItem(title: "完成实验报告", deadline: Date().addingTimeInterval(3600))], issue: nil)
+        TodoWidgetEntry(date: Date(), todos: [TodoItem(title: "完成实验报告", deadline: Date().addingTimeInterval(3600))], pendingCount: 1, issue: nil)
     }
     func getSnapshot(in context: Context, completion: @escaping (TodoWidgetEntry) -> Void) { completion(entry(at: Date())) }
     func getTimeline(in context: Context, completion: @escaping (Timeline<TodoWidgetEntry>) -> Void) {
@@ -17,15 +18,21 @@ struct TodoWidgetProvider: TimelineProvider {
         switch SharedLibrary.readResult() {
         case .success(let data):
             let dates = TodoWidgetSchedule.dates(todos: data.todos, now: now)
-            completion(Timeline(entries: dates.map { TodoWidgetEntry(date: $0, todos: data.todos, issue: data.todoSyncIssue) }, policy: .after(dates.last ?? now.addingTimeInterval(3600))))
+            let entries = dates.map { date -> TodoWidgetEntry in
+                let slice = TodoWidgetSchedule.slice(todos: data.todos, on: date)
+                return TodoWidgetEntry(date: date, todos: slice.topTodos, pendingCount: slice.pendingCount, issue: data.todoSyncIssue)
+            }
+            completion(Timeline(entries: entries, policy: .after(dates.last ?? now.addingTimeInterval(3600))))
         case .failure(let error):
-            completion(Timeline(entries: [TodoWidgetEntry(date: now, todos: [], issue: error.localizedDescription)], policy: .after(now.addingTimeInterval(900))))
+            completion(Timeline(entries: [TodoWidgetEntry(date: now, todos: [], pendingCount: 0, issue: error.localizedDescription)], policy: .after(now.addingTimeInterval(900))))
         }
     }
     private func entry(at date: Date) -> TodoWidgetEntry {
         switch SharedLibrary.readResult() {
-        case .success(let data): return TodoWidgetEntry(date: date, todos: data.todos, issue: data.todoSyncIssue)
-        case .failure(let error): return TodoWidgetEntry(date: date, todos: [], issue: error.localizedDescription)
+        case .success(let data):
+            let slice = TodoWidgetSchedule.slice(todos: data.todos, on: date)
+            return TodoWidgetEntry(date: date, todos: slice.topTodos, pendingCount: slice.pendingCount, issue: data.todoSyncIssue)
+        case .failure(let error): return TodoWidgetEntry(date: date, todos: [], pendingCount: 0, issue: error.localizedDescription)
         }
     }
 }
@@ -35,7 +42,8 @@ struct TodoLockWidgetView: View {
     var body: some View {
         TodoWidgetContent(todos: entry.todos, date: entry.date,
             layout: family == .accessoryInline ? .inline : family == .accessoryCircular ? .circular : .rectangular,
-            issue: entry.issue)
+            issue: entry.issue,
+            totalPendingCount: entry.pendingCount)
             .containerBackground(.clear, for: .widget)
             .widgetURL(URL(string: "yiclass://todos"))
     }

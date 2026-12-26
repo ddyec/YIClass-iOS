@@ -7,7 +7,9 @@ struct TodoWidgetContent: View {
     let date: Date
     var layout = Layout.rectangular
     var issue: String?
+    var totalPendingCount: Int? = nil
     private var pending: [TodoItem] { TodoItem.ranked(todos, on: date) }
+    private var pendingCount: Int { totalPendingCount ?? pending.count }
     var body: some View {
         Group {
             if let issue { Text(issue).font(.caption).lineLimit(3) }
@@ -20,10 +22,10 @@ struct TodoWidgetContent: View {
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else if layout == .inline {
-                Text("\(pending.count) 项待办 · \(pending[0].title)")
+                Text("\(pendingCount) 项待办 · \(pending[0].title)")
             } else if layout == .circular {
                 VStack(spacing: 1) {
-                    Text("\(pending.count)").font(.system(size: 23, weight: .semibold, design: .rounded))
+                    Text("\(pendingCount)").font(.system(size: 23, weight: .semibold, design: .rounded))
                     Text("待完成").font(.system(size: 10))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -40,7 +42,7 @@ struct TodoWidgetContent: View {
                             Text(pending[1].title).font(.system(size: 11)).lineLimit(1).foregroundStyle(.secondary)
                         }
                         if geometry.size.height >= 60 {
-                            Text("剩余 \(pending.count) 项").font(.system(size: 10)).foregroundStyle(.secondary)
+                            Text("剩余 \(pendingCount) 项").font(.system(size: 10)).foregroundStyle(.secondary)
                         }
                     }
                     .padding(.horizontal, 5).padding(.vertical, 3)
