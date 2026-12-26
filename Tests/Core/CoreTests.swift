@@ -228,6 +228,47 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(try TimetableTransfer.decode(exported).table.courses == table.courses)
 }
 
+@Test func pdfImporterScalesLinearlyNearMaxSourceCharacters() throws {
+    let courseCount = 300
+    let anchorCount = 3_000
+    var entries: [String] = []
+    entries.reserveCapacity(anchorCount)
+    for index in 0..<anchorCount {
+        let courseID = String(format: "%03d", index % courseCount)
+        if index.isMultiple(of: 2) {
+            entries.append("(1节)1-16周/教学班:高等数学微积分进阶课程\(courseID)-0001/场地:致明楼多媒体教室\(courseID)/教师:张老师,李老师")
+        } else {
+            entries.append("(3-4节)1-16周(单)/教学班:高等数学微积分进阶课程\(courseID)-0001/场地:致明楼多媒体教室\(courseID)/教师:张老师,李老师")
+        }
+    }
+    let denseColumn = entries.joined(separator: "\n")
+    let document = PDFGridDocument(columns: [denseColumn, "", "", "", "", "", ""], otherCourses: "")
+    #expect(document.source.count > 180_000)
+    #expect(document.source.count <= PDFTimetableImporter.maxSourceCharacters)
+
+    var parsed: Timetable?
+    let elapsed = try ContinuousClock().measure {
+        parsed = try PDFTimetableImporter.parse(document, template: Timetable(totalWeeks: 20, showWeekend: false), profile: .standard)
+    }
+
+    let table = try #require(parsed)
+    #expect(table.courses.count == courseCount)
+    #expect(table.courses.flatMap(\.schedules).count == anchorCount)
+    #expect(table.showWeekend == false)
+
+    let firstCourse = try #require(table.courses.first { $0.name == "高等数学微积分进阶课程000" })
+    #expect(firstCourse.location == "致明楼多媒体教室000")
+    #expect(firstCourse.teacher == "张老师,李老师")
+    #expect(firstCourse.schedules.count == anchorCount / courseCount)
+    #expect(firstCourse.schedules.allSatisfy { $0.weekday == 1 && $0.periods == [1] && $0.weekPattern == Array(1...16) })
+
+    let secondCourse = try #require(table.courses.first { $0.name == "高等数学微积分进阶课程001" })
+    #expect(secondCourse.schedules.count == anchorCount / courseCount)
+    #expect(secondCourse.schedules.allSatisfy { $0.weekday == 1 && $0.periods == [3, 4] && $0.weekPattern == [1, 3, 5, 7, 9, 11, 13, 15] })
+
+    #expect(elapsed < .seconds(5))
+}
+
 @Test func AIUnscheduledCoursesAndNewIDsSurvivePreview() throws {
     let json = #"{"message":"导入预览","questions":[],"plans":[{"title":"课表","explanation":"未排时间的课程单独保留","courses":[{"name":"军事理论","teacher":"测试教师","schedules":[],"unscheduledWeeks":[1,2,3]}]}]}"#
     let reply = try AssistantReply.parse(json, table: Timetable(), profile: .standard)
@@ -378,4 +419,100 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     let decodedFractional = try JSONCoding.decode(AppData.self, from: Data(text.utf8))
     #expect(decodedFractional.selectedID == data.selectedID)
     #expect(abs(decodedFractional.timetables[0].startDate.timeIntervalSince(data.timetables[0].startDate) - 0.125) < 0.001)
+}
+
+@Test func pdfGridDocumentCachesSourceAndRoundTripsWithoutSourceField() throws {
+    let url = Bundle.module.url(forResource: "timetable-grid-columns", withExtension: "json", subdirectory: "Fixtures")!
+    let fixtureData = try Data(contentsOf: url)
+    let fixtureJSON = try #require(JSONSerialization.jsonObject(with: fixtureData) as? [String: Any])
+    #expect(fixtureJSON["source"] == nil)
+
+    let grid = try JSONDecoder().decode(PDFGridDocument.self, from: fixtureData)
+    let expectedSource = grid.columns.enumerated().map { "星期\($0.offset + 1)：\n\($0.element)" }.joined(separator: "\n\n") + "\n其他课程：\n" + grid.otherCourses
+    #expect(grid.source == expectedSource)
+
+    let encoded = try JSONEncoder().encode(grid)
+    let encodedJSON = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    #expect(encodedJSON["source"] == nil)
+
+    let roundTripped = try JSONDecoder().decode(PDFGridDocument.self, from: encoded)
+    #expect(roundTripped == grid)
+    #expect(roundTripped.source == grid.source)
+}
+
+@Test func sourceReviewMetricsMatchesTrimmingAndEnforcesLimits() throws {
+    let samples = [
+        "",
+        "   ",
+        "\n\t\r ",
+        "\u{3000}\u{00A0}\n",
+        "  高等数学  ",
+        "\n\t线性代数\r\n",
+        "A"
+    ]
+    for sample in samples {
+        let metrics = SourceReviewMetrics(text: sample, grid: nil)
+        let expectedNonWhitespace = !sample.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        #expect(metrics.hasNonWhitespaceText == expectedNonWhitespace)
+        #expect(metrics.characterCount == sample.count)
+        #expect(metrics.matchesGridSource == false)
+    }
+
+    let grid = PDFGridDocument(columns: ["周一课", "周二课", "", "", "", "", ""], otherCourses: "军训")
+    let exact = SourceReviewMetrics(text: grid.source, grid: grid)
+    #expect(exact.matchesGridSource == true)
+    #expect(exact.canDirectPreview(changesCurrent: false) == true)
+    #expect(exact.canDirectPreview(changesCurrent: true) == false)
+
+    let editedDifferentLength = SourceReviewMetrics(text: grid.source + " ", grid: grid)
+    #expect(editedDifferentLength.matchesGridSource == false)
+    #expect(editedDifferentLength.canDirectPreview(changesCurrent: false) == false)
+
+    var sameByteLengthText = grid.source
+    sameByteLengthText.replaceSubrange(sameByteLengthText.index(before: sameByteLengthText.endIndex)..., with: "课")
+    let editedSameLength = SourceReviewMetrics(text: sameByteLengthText, grid: grid)
+    #expect(editedSameLength.matchesGridSource == false)
+
+    let atLimit = SourceReviewMetrics(text: String(repeating: "a", count: 18_000), grid: nil)
+    #expect(atLimit.characterCount == 18_000)
+    #expect(atLimit.exceedsAITextLimit() == false)
+    #expect(atLimit.canSubmitToAI(hasAttachments: false) == true)
+
+    let overLimit = SourceReviewMetrics(text: String(repeating: "a", count: 18_001), grid: nil)
+    #expect(overLimit.characterCount == 18_001)
+    #expect(overLimit.exceedsAITextLimit() == true)
+    #expect(overLimit.canSubmitToAI(hasAttachments: false) == false)
+    #expect(overLimit.canSubmitToAI(hasAttachments: true) == false)
+
+    let whitespaceOnly = SourceReviewMetrics(text: "   \n\t  ", grid: nil)
+    #expect(whitespaceOnly.canSubmitToAI(hasAttachments: false) == false)
+    #expect(whitespaceOnly.canSubmitToAI(hasAttachments: true) == true)
+
+    let largeColumn = String(repeating: "课", count: 28_500)
+    let largeGrid = PDFGridDocument(columns: Array(repeating: largeColumn, count: 7), otherCourses: "")
+    #expect(largeGrid.source.count > 18_000)
+    #expect(largeGrid.source.count <= PDFTimetableImporter.maxSourceCharacters)
+    let largeMetrics = SourceReviewMetrics(text: largeGrid.source, grid: largeGrid)
+    #expect(largeMetrics.matchesGridSource == true)
+    #expect(largeMetrics.canDirectPreview(changesCurrent: false) == true)
+    #expect(largeMetrics.exceedsAITextLimit() == true)
+    #expect(largeMetrics.canSubmitToAI(hasAttachments: false) == false)
+}
+
+@Test func pdfGridDocumentCachedSourceReadBenchmark() {
+    let column = String(repeating: "课", count: 28_500)
+    let document = PDFGridDocument(columns: Array(repeating: column, count: 7), otherCourses: "")
+    #expect(document.source.count > 199_000)
+    #expect(document.source.count <= PDFTimetableImporter.maxSourceCharacters)
+
+    let expectedUTF8Count = document.source.utf8.count
+    let clock = ContinuousClock()
+    var totalUTF8Bytes = 0
+    let elapsed = clock.measure {
+        for _ in 0..<1_000 {
+            totalUTF8Bytes += document.source.utf8.count
+        }
+    }
+    #expect(totalUTF8Bytes == 1_000 * expectedUTF8Count)
+    #expect(elapsed < .seconds(2))
 }

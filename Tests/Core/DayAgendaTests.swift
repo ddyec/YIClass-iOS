@@ -79,3 +79,102 @@ private func task(_ title: String = "实验报告") -> TodoItem {
     #expect(document.todos.first?.deadline == agendaDate("2026-10-24T23:59:00Z"))
     #expect(document.placements.first?.start == agendaDate("2026-10-23T14:00:00Z"))
 }
+
+@Test func dayAgendaAndAppDataEnforceTodoAndPlacementCountLimits() throws {
+    let created = agendaDate("2026-10-20T08:00:00Z")
+    let start = agendaDate("2026-10-23T14:00:00Z")
+    let end = agendaDate("2026-10-23T15:00:00Z")
+
+    let maxTodos = (0..<DayAgendaDocument.maxTodos).map { index in
+        TodoItem(title: "待办 \(index)", createdAt: created)
+    }
+    let maxPlacements = maxTodos.prefix(DayAgendaDocument.maxPlacements).map { todo in
+        TodoPlacement(todoID: todo.id, start: start, end: end)
+    }
+    let atBoundary = DayAgendaDocument(todos: maxTodos, placements: Array(maxPlacements))
+    try atBoundary.validate()
+
+    var overTodos = atBoundary
+    overTodos.todos.append(TodoItem(title: "超限待办", createdAt: created))
+    do {
+        try overTodos.validate()
+        Issue.record("Expected todo count limit failure")
+    } catch let error as AppFailure {
+        #expect(error.message.contains("待办数量过多"))
+    }
+    try overTodos.validate(enforceCountLimit: false)
+
+    var overPlacements = atBoundary
+    overPlacements.placements.append(TodoPlacement(todoID: UUID(), start: start, end: end))
+    do {
+        try overPlacements.validate()
+        Issue.record("Expected placement count limit failure")
+    } catch let error as AppFailure {
+        #expect(error.message.contains("日程安排数量过多"))
+    }
+
+    var appData = AppData.fresh()
+    appData.todos = maxTodos
+    try appData.validate()
+    appData.todos = overTodos.todos
+    #expect(throws: AppFailure.self) { try appData.validate() }
+    try appData.validate(enforceScheduleLimit: false)
+}
+
+@Test func promptSnapshotBoundsTodosAndNotifiesModelWhenTruncated() throws {
+    let now = agendaDate("2026-10-23T10:00:00Z")
+    let start = agendaDate("2026-10-23T14:00:00Z")
+    let end = agendaDate("2026-10-23T15:00:00Z")
+
+    let smallTodo = task("小列表任务")
+    let smallDoc = DayAgendaDocument(todos: [smallTodo], placements: [TodoPlacement(todoID: smallTodo.id, start: start, end: end)])
+    let smallSnapshot = smallDoc.promptSnapshot(now: now, calendar: agendaCalendar)
+    #expect(!smallSnapshot.truncated)
+    #expect(smallSnapshot.notice == nil)
+    #expect(smallSnapshot.todos == smallDoc.todos)
+    #expect(smallSnapshot.placements == smallDoc.placements)
+
+    let total = DayAgendaPromptSnapshot.defaultLimit + 50
+    let todos = (0..<total).map { index in
+        TodoItem(
+            title: "任务 \(index)",
+            deadline: now.addingTimeInterval(Double(index + 1) * 60),
+            importance: index == 0 ? .high : .normal,
+            createdAt: agendaDate("2026-10-20T08:00:00Z")
+        )
+    }
+    let placements = todos.map { TodoPlacement(todoID: $0.id, start: start, end: end) }
+    let largeDoc = DayAgendaDocument(todos: todos, placements: placements)
+    let snapshot = largeDoc.promptSnapshot(now: now, calendar: agendaCalendar)
+    #expect(snapshot.truncated)
+    #expect(snapshot.totalTodos == total)
+    #expect(snapshot.totalPlacements == total)
+    #expect(snapshot.todos.count == DayAgendaPromptSnapshot.defaultLimit)
+    #expect(snapshot.placements.count == DayAgendaPromptSnapshot.defaultLimit)
+    #expect(snapshot.notice?.contains("get_todos") == true)
+    let selectedIDs = Set(snapshot.todos.map(\.id))
+    #expect(snapshot.placements.allSatisfy { selectedIDs.contains($0.todoID) })
+    let encoded = String(decoding: try JSONCoding.encoder(prettyPrinted: false).encode(snapshot), as: UTF8.self)
+    #expect(encoded.contains("\"truncated\":true"))
+}
+
+@Test func todoWidgetScheduleCapsDatesAndSlicesTopTodos() throws {
+    let now = agendaDate("2026-10-23T08:00:00Z")
+    let horizon = agendaDate("2026-10-24T00:00:00Z")
+    let created = agendaDate("2026-10-20T08:00:00Z")
+    let denseTodos = (0..<200).map { index in
+        TodoItem(title: "截止 \(index)", deadline: now.addingTimeInterval(Double(index + 1) * 60), createdAt: created)
+    }
+    let dates = TodoWidgetSchedule.dates(todos: denseTodos, now: now, calendar: agendaCalendar)
+    #expect(dates.count == TodoWidgetSchedule.maxDates)
+    #expect(dates.first == now)
+    #expect(dates.last == horizon)
+    #expect(dates == dates.sorted())
+
+    var mixedTodos = Array(denseTodos.prefix(10))
+    mixedTodos.append(TodoItem(title: "已完成", createdAt: created, completedAt: now))
+    let slice = TodoWidgetSchedule.slice(todos: mixedTodos, on: now, calendar: agendaCalendar)
+    let ranked = TodoItem.ranked(mixedTodos, on: now, calendar: agendaCalendar)
+    #expect(slice.pendingCount == 10)
+    #expect(slice.topTodos == Array(ranked.prefix(TodoWidgetSchedule.maxEntryTodos)))
+}

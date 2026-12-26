@@ -213,6 +213,134 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     #expect(SpreadsheetExtractor.extract(ole2, filename: "legacy.xls") == nil)
 }
 
+@Test func spreadsheetExtractorHandlesOutOfRangeXMLRowAndColumnIndicesWithoutOverflow() {
+    // 1. OOXML .xlsx with Int.max, zero, negative, non-numeric, and maxRowCount rows followed by unindexed rows,
+    // plus boundary column BL (64) followed by an unindexed cell and out-of-range cell reference.
+    let workbook = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <sheets><sheet name="边界测试" sheetId="1" r:id="rId1"/></sheets>
+    </workbook>
+    """
+    let rels = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+    </Relationships>
+    """
+    let sheet1 = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>
+        <row r="9223372036854775807">
+          <c r="A1" t="inlineStr"><is><t>OverflowRow</t></is></c>
+        </row>
+        <row>
+          <c r="A2" t="inlineStr"><is><t>AfterOverflowRow</t></is></c>
+        </row>
+        <row r="0">
+          <c r="A1" t="inlineStr"><is><t>ZeroRow</t></is></c>
+        </row>
+        <row r="-5">
+          <c r="A1" t="inlineStr"><is><t>NegativeRow</t></is></c>
+        </row>
+        <row r="abc">
+          <c r="A1" t="inlineStr"><is><t>NonNumericRow</t></is></c>
+        </row>
+        <row r="1">
+          <c r="A1" t="inlineStr"><is><t>正常课程</t></is></c>
+          <c r="BL1" t="inlineStr"><is><t>第64列</t></is></c>
+          <c t="inlineStr"><is><t>第65列越界</t></is></c>
+          <c r="BM1" t="inlineStr"><is><t>显式越界列</t></is></c>
+        </row>
+        <row r="1048576">
+          <c r="A1048576" t="inlineStr"><is><t>最大有效行</t></is></c>
+        </row>
+        <row>
+          <c r="A1" t="inlineStr"><is><t>超出最大行后未索引</t></is></c>
+        </row>
+      </sheetData>
+    </worksheet>
+    """
+
+    let xlsx = makeZip(entries: [
+        ("xl/workbook.xml", Data(workbook.utf8), true),
+        ("xl/_rels/workbook.xml.rels", Data(rels.utf8), false),
+        ("xl/worksheets/sheet1.xml", Data(sheet1.utf8), true)
+    ])
+
+    let extractedXLSX = SpreadsheetExtractor.extract(xlsx, filename: "overflow.xlsx")
+    #expect(extractedXLSX != nil)
+    #expect(extractedXLSX!.contains("[工作表: 边界测试]"))
+    #expect(extractedXLSX!.contains("行1: A=正常课程 | BL=第64列"))
+    #expect(extractedXLSX!.contains("行1048576: A=最大有效行"))
+    #expect(!extractedXLSX!.contains("OverflowRow"))
+    #expect(!extractedXLSX!.contains("ZeroRow"))
+    #expect(!extractedXLSX!.contains("NegativeRow"))
+    #expect(!extractedXLSX!.contains("第65列越界"))
+    #expect(!extractedXLSX!.contains("显式越界列"))
+    #expect(!extractedXLSX!.contains("超出最大行后未索引"))
+
+    // 2. SpreadsheetML .xls with Int.max, zero, negative, non-numeric, and boundary Row/Cell ss:Index values
+    // followed by unindexed Row/Cell elements and subsequent valid cells.
+    let xmlXLS = """
+    <?xml version="1.0"?>
+    <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+      <Worksheet ss:Name="边界XML">
+        <Table>
+          <Row ss:Index="9223372036854775807">
+            <Cell><Data ss:Type="String">OverflowRow</Data></Cell>
+          </Row>
+          <Row>
+            <Cell><Data ss:Type="String">AfterOverflowRow</Data></Cell>
+          </Row>
+          <Row ss:Index="0">
+            <Cell><Data ss:Type="String">ZeroRow</Data></Cell>
+          </Row>
+          <Row ss:Index="-3">
+            <Cell><Data ss:Type="String">NegativeRow</Data></Cell>
+          </Row>
+          <Row ss:Index="1">
+            <Cell ss:Index="9223372036854775807"><Data ss:Type="String">OverflowCell</Data></Cell>
+            <Cell><Data ss:Type="String">AfterOverflowCell</Data></Cell>
+            <Cell ss:Index="0"><Data ss:Type="String">ZeroCell</Data></Cell>
+            <Cell ss:Index="-2"><Data ss:Type="String">NegativeCell</Data></Cell>
+            <Cell ss:Index="1"><Data ss:Type="String">有效A1</Data></Cell>
+            <Cell ss:Index="64"><Data ss:Type="String">有效BL1</Data></Cell>
+            <Cell><Data ss:Type="String">越界列65</Data></Cell>
+          </Row>
+          <Row>
+            <Cell><Data ss:Type="String">顺序行2</Data></Cell>
+          </Row>
+          <Row ss:Index="1048576">
+            <Cell><Data ss:Type="String">最大行</Data></Cell>
+          </Row>
+          <Row>
+            <Cell><Data ss:Type="String">超限行</Data></Cell>
+          </Row>
+        </Table>
+      </Worksheet>
+    </Workbook>
+    """
+
+    let extractedXML = SpreadsheetExtractor.extract(Data(xmlXLS.utf8), filename: "overflow.xls")
+    #expect(extractedXML != nil)
+    #expect(extractedXML!.contains("[工作表: 边界XML]"))
+    #expect(extractedXML!.contains("行1: A=有效A1 | BL=有效BL1"))
+    #expect(extractedXML!.contains("行2: A=顺序行2"))
+    #expect(extractedXML!.contains("行1048576: A=最大行"))
+    #expect(!extractedXML!.contains("OverflowRow"))
+    #expect(!extractedXML!.contains("AfterOverflowRow"))
+    #expect(!extractedXML!.contains("ZeroRow"))
+    #expect(!extractedXML!.contains("NegativeRow"))
+    #expect(!extractedXML!.contains("OverflowCell"))
+    #expect(!extractedXML!.contains("AfterOverflowCell"))
+    #expect(!extractedXML!.contains("ZeroCell"))
+    #expect(!extractedXML!.contains("NegativeCell"))
+    #expect(!extractedXML!.contains("越界列65"))
+    #expect(!extractedXML!.contains("超限行"))
+}
+
 @Test func chatMessageRoundTripsFilesAndReplyParsesTransferJSONDirectly() throws {
     let sampleFile = ChatFile(filename: "课表.pdf", mimeType: "application/pdf", data: Data("%PDF-1.7 test".utf8))
     let sampleImage = ChatImage(data: Data([0x89, 0x50, 0x4E, 0x47]), mimeType: "image/png")
@@ -433,6 +561,131 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     #expect(extracted!.contains("A=12"))
     #expect(extracted!.contains("B=动物解剖与组织胚胎学"))
     #expect(extracted!.contains("C=启真楼_201"))
+
+    // Verify mutations of this otherwise valid OLE2 workbook are rejected:
+
+    // 1. Duplicate FAT sector ID in header DIFAT ([0, 0]).
+    var dupHeaderFAT = oleFile
+    dupHeaderFAT.replaceSubrange(80..<84, with: u32(0))
+    #expect(SpreadsheetExtractor.extract(dupHeaderFAT, filename: "dup-header.xls") == nil)
+
+    // 2. Duplicate FAT sector ID in a chained DIFAT sector.
+    var dupChainedDIFAT = oleFile
+    let difatSectorID = UInt32((oleFile.count - sectorSize) / sectorSize)
+    var difatSector = Data(count: sectorSize)
+    for i in 0..<127 {
+        difatSector.replaceSubrange((i * 4)..<(i * 4 + 4), with: u32(0)) // repeats FAT sector 0
+    }
+    difatSector.replaceSubrange((127 * 4)..<(128 * 4), with: u32(0xFFFFFFFE))
+    dupChainedDIFAT.append(difatSector)
+    dupChainedDIFAT.replaceSubrange(68..<72, with: u32(difatSectorID))
+    dupChainedDIFAT.replaceSubrange(72..<76, with: u32(1))
+    #expect(SpreadsheetExtractor.extract(dupChainedDIFAT, filename: "dup-difat.xls") == nil)
+
+    // 3. Out-of-range FAT sector ID exceeding physical file sectors.
+    var oobFAT = oleFile
+    oobFAT.replaceSubrange(80..<84, with: u32(999))
+    #expect(SpreadsheetExtractor.extract(oobFAT, filename: "oob-fat.xls") == nil)
+
+    // 4. Excessive DIFAT sector count exceeding physical/maximum bounds.
+    var excessiveDIFAT = oleFile
+    excessiveDIFAT.replaceSubrange(72..<76, with: u32(512))
+    #expect(SpreadsheetExtractor.extract(excessiveDIFAT, filename: "excessive-difat.xls") == nil)
+
+    // 5. Valid CFBF v4 (sectorShift == 12, 4096-byte sectors) continues to extract.
+    let v4SectorSize = 4096
+    var v4Header = Data(count: v4SectorSize)
+    v4Header.replaceSubrange(0..<8, with: magic)
+    v4Header.replaceSubrange(24..<26, with: u16(0x003E))
+    v4Header.replaceSubrange(26..<28, with: u16(0x0004))
+    v4Header.replaceSubrange(28..<30, with: u16(0xFFFE))
+    v4Header.replaceSubrange(30..<32, with: u16(12)) // 4096-byte sectors
+    v4Header.replaceSubrange(32..<34, with: u16(6))
+    v4Header.replaceSubrange(44..<48, with: u32(1))
+    v4Header.replaceSubrange(48..<52, with: u32(1))
+    v4Header.replaceSubrange(56..<60, with: u32(4096))
+    v4Header.replaceSubrange(60..<64, with: u32(0xFFFFFFFE))
+    v4Header.replaceSubrange(64..<68, with: u32(0))
+    v4Header.replaceSubrange(68..<72, with: u32(0xFFFFFFFE))
+    v4Header.replaceSubrange(72..<76, with: u32(0))
+    for i in 0..<109 {
+        v4Header.replaceSubrange((76 + i * 4)..<(80 + i * 4), with: u32(i == 0 ? 0 : 0xFFFFFFFF))
+    }
+    var v4FAT = Data(count: v4SectorSize)
+    for i in 0..<(v4SectorSize / 4) {
+        let entry: UInt32
+        if i == 0 { entry = 0xFFFFFFFD }
+        else if i == 1 { entry = 0xFFFFFFFE }
+        else if i == 2 { entry = 0xFFFFFFFE }
+        else { entry = 0xFFFFFFFF }
+        v4FAT.replaceSubrange((i * 4)..<(i * 4 + 4), with: u32(entry))
+    }
+    var v4Dir = Data(count: v4SectorSize)
+    v4Dir.replaceSubrange(0..<dirSector.count, with: dirSector)
+    var v4Workbook = Data(count: v4SectorSize)
+    v4Workbook.replaceSubrange(0..<workbook.count, with: workbook)
+    var v4File = Data()
+    v4File.append(v4Header)
+    v4File.append(v4FAT)
+    v4File.append(v4Dir)
+    v4File.append(v4Workbook)
+    let v4Extracted = SpreadsheetExtractor.extract(v4File, filename: "v4-课表.xls")
+    #expect(v4Extracted != nil)
+    #expect(v4Extracted!.contains("动物解剖与组织胚胎学"))
+}
+
+@Test func rejectsNonStandardOLE2SectorShiftAndDOSPayload() {
+    func u16(_ v: UInt16) -> Data { Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)]) }
+    func u32(_ v: UInt32) -> Data {
+        Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)])
+    }
+
+    func makeHeader(
+        sectorShift: UInt16,
+        firstDIFATSector: UInt32 = 0xFFFFFFFE,
+        numDIFATSectors: UInt32 = 0,
+        headerFATIDs: [UInt32] = [0]
+    ) -> Data {
+        let sectorSize = 1 << Int(sectorShift)
+        var header = Data(count: max(512, sectorSize))
+        let magic: [UInt8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+        header.replaceSubrange(0..<8, with: magic)
+        header.replaceSubrange(24..<26, with: u16(0x003E))
+        header.replaceSubrange(26..<28, with: u16(0x0003))
+        header.replaceSubrange(28..<30, with: u16(0xFFFE))
+        header.replaceSubrange(30..<32, with: u16(sectorShift))
+        header.replaceSubrange(32..<34, with: u16(6))
+        header.replaceSubrange(44..<48, with: u32(UInt32(headerFATIDs.count)))
+        header.replaceSubrange(48..<52, with: u32(1))
+        header.replaceSubrange(56..<60, with: u32(4096))
+        header.replaceSubrange(60..<64, with: u32(0xFFFFFFFE))
+        header.replaceSubrange(64..<68, with: u32(0))
+        header.replaceSubrange(68..<72, with: u32(firstDIFATSector))
+        header.replaceSubrange(72..<76, with: u32(numDIFATSectors))
+        for i in 0..<109 {
+            let value: UInt32 = i < headerFATIDs.count ? headerFATIDs[i] : 0xFFFFFFFF
+            header.replaceSubrange((76 + i * 4)..<(80 + i * 4), with: u32(value))
+        }
+        return header
+    }
+
+    // Crafted 128 KB payload with sectorShift == 16 (65,536-byte sectors) and 16,383 duplicate FAT IDs
+    // in a single 64 KB DIFAT sector that previously attempted a >1.07 GB allocation.
+    var shift16File = makeHeader(sectorShift: 16, firstDIFATSector: 0, numDIFATSectors: 1, headerFATIDs: [0])
+    var hugeDIFAT = Data(count: 65_536)
+    for i in 0..<16_383 {
+        hugeDIFAT.replaceSubrange((i * 4)..<(i * 4 + 4), with: u32(0))
+    }
+    hugeDIFAT.replaceSubrange((16_383 * 4)..<(16_384 * 4), with: u32(0xFFFFFFFE))
+    shift16File.append(hugeDIFAT)
+    #expect(SpreadsheetExtractor.extract(shift16File, filename: "shift16-dos.xls") == nil)
+
+    for invalidShift: UInt16 in [10, 11, 13, 14, 15] {
+        let shiftSize = 1 << Int(invalidShift)
+        var invalidShiftFile = makeHeader(sectorShift: invalidShift, headerFATIDs: [0])
+        invalidShiftFile.append(Data(count: shiftSize))
+        #expect(SpreadsheetExtractor.extract(invalidShiftFile, filename: "shift-\(invalidShift).xls") == nil)
+    }
 }
 
 @Test func encodesDeepSeekFlatFileIDAndSelectsPurpose() throws {
