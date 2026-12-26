@@ -550,23 +550,49 @@ struct AssistantView: View {
                     result = try await AIService.reply(mode: mode, messages: history, table: captured.table,
                         profile: captured.profile, endpoint: endpoint, model: model, agenda: capturedAgenda)
                 } catch let failure as AppFailure
-                    where !deliveredFiles.isEmpty
-                        && (!fallbackImages.isEmpty || text.contains(AssistantSafetyPolicy.untrustedAttachmentStart))
-                        && (failure.message.contains("HTTP 400") || failure.message.contains("HTTP 422")) {
+                    where PDFFallbackPolicy.shouldAttemptFileRejectionFallback(
+                        hasDeliveredFiles: !deliveredFiles.isEmpty,
+                        hasFallbackImages: !fallbackImages.isEmpty,
+                        hasExtractedAttachmentText: text.contains(AssistantSafetyPolicy.untrustedAttachmentStart),
+                        hasPDFFile: ImportSource.hasPDFFile(in: deliveredFiles),
+                        failureMessage: failure.message
+                    ) {
                     // Remote provider rejected the file part; retry once with rendered page images or extracted text.
-                    var fallbackHistory = history
-                    if var last = fallbackHistory.last, last.role == "user" {
-                        last.files = []
-                        if !fallbackImages.isEmpty { last.images = fallbackImages }
-                        fallbackHistory[fallbackHistory.count - 1] = last
+                    let hasExtractedAttachmentText = text.contains(AssistantSafetyPolicy.untrustedAttachmentStart)
+                    let hasPDFFile = ImportSource.hasPDFFile(in: deliveredFiles)
+                    var resolvedFallbackImages = fallbackImages
+                    if PDFFallbackPolicy.shouldRenderLazyFallbackImages(
+                        existingFallbackImageCount: resolvedFallbackImages.count,
+                        hasPDFFile: hasPDFFile
+                    ) {
+                        let filesToRender = deliveredFiles
+                        let worker = Task.detached(priority: .userInitiated) {
+                            ImportSource.renderFallbackImages(for: filesToRender)
+                        }
+                        resolvedFallbackImages = await withTaskCancellationHandler {
+                            await worker.value
+                        } onCancel: {
+                            worker.cancel()
+                        }
+                        try Task.checkCancellation()
                     }
+                    guard PDFFallbackPolicy.canRetryAfterFallbackResolution(
+                        resolvedImageCount: resolvedFallbackImages.count,
+                        hasExtractedAttachmentText: hasExtractedAttachmentText
+                    ) else {
+                        throw failure
+                    }
+                    let fallbackHistory = PDFFallbackPolicy.fallbackRetryHistory(
+                        from: history,
+                        resolvedFallbackImages: resolvedFallbackImages
+                    )
                     result = try await AIService.reply(mode: mode, messages: fallbackHistory, table: captured.table,
                         profile: captured.profile, endpoint: endpoint, model: model, agenda: capturedAgenda)
                     if token == requestID {
                         modelHistory = fallbackHistory
                         if let lastIdx = messages.indices.last, messages[lastIdx].role == "user" {
                             messages[lastIdx].files = []
-                            if !fallbackImages.isEmpty { messages[lastIdx].images = fallbackImages }
+                            if !resolvedFallbackImages.isEmpty { messages[lastIdx].images = resolvedFallbackImages }
                         }
                     }
                 }

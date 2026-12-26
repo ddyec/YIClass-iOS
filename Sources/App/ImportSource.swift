@@ -259,6 +259,26 @@ enum ImportSource {
         return ImportPayload(text: text)
     }
 
+    static func hasPDFFile(in files: [ChatFile]) -> Bool {
+        files.contains { isPDF($0) }
+    }
+
+    static func renderFallbackImages(for files: [ChatFile]) -> [ChatImage] {
+        var images: [ChatImage] = []
+        var totalBytes = 0
+        for file in files {
+            if Task.isCancelled { return [] }
+            guard isPDF(file), !file.data.isEmpty, let document = PDFDocument(data: file.data) else { continue }
+            for image in renderPDFPageImages(document) {
+                if Task.isCancelled { return [] }
+                if totalBytes + image.data.count > maxDirectPDFImageTotalBytes { return images }
+                totalBytes += image.data.count
+                images.append(image)
+            }
+        }
+        return images
+    }
+
     private static func buildPDFDirectAIFallback(
         data: Data,
         document: PDFDocument?,
@@ -269,33 +289,18 @@ enum ImportSource {
         let safeName = normalizedFilename(filename, defaultExtension: "pdf")
         let pdfFile = ChatFile(filename: safeName, mimeType: "application/pdf", data: data)
         let embeddedText = document.map { extractFastPDFEmbeddedText($0, maxCharacters: maxAuxiliaryTextCharacters) } ?? ""
-        let pageImages = document.map { renderPDFPageImages($0) } ?? []
-
-        if preferRawFile {
-            return ImportPayload(
-                text: embeddedText,
-                images: [],
-                files: [pdfFile],
-                fallbackImages: pageImages,
-                autoDeliverToAI: true,
-                fallbackReason: reason
-            )
-        }
-        if !pageImages.isEmpty {
-            return ImportPayload(
-                text: embeddedText,
-                images: pageImages,
-                files: [],
-                fallbackImages: [],
-                autoDeliverToAI: true,
-                fallbackReason: reason
-            )
-        }
+        let attachments = PDFFallbackPolicy.resolveDirectAIFallbackAttachments(
+            pdfFile: pdfFile,
+            preferRawFile: preferRawFile,
+            renderPageImages: {
+                document.map { renderPDFPageImages($0) } ?? []
+            }
+        )
         return ImportPayload(
             text: embeddedText,
-            images: [],
-            files: [pdfFile],
-            fallbackImages: [],
+            images: attachments.images,
+            files: attachments.files,
+            fallbackImages: attachments.fallbackImages,
             autoDeliverToAI: true,
             fallbackReason: reason
         )
@@ -379,6 +384,12 @@ enum ImportSource {
             autoDeliverToAI: true,
             fallbackReason: reason
         )
+    }
+
+    private static func isPDF(_ file: ChatFile) -> Bool {
+        let trimmedMIME = file.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let type = trimmedMIME.isEmpty ? nil : UTType(mimeType: trimmedMIME)
+        return isPDF(data: file.data, type: type, filename: file.filename)
     }
 
     private static func isPDF(data: Data, type: UTType?, filename: String) -> Bool {
