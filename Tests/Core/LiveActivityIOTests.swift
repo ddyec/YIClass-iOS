@@ -52,6 +52,44 @@ private func makeLargeAppDataFixture(timetableCount: Int = 10, coursesPerTimetab
     return AppData(timetables: tables, selectedID: tables[0].id)
 }
 
+private final class AsyncSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var signaled = false
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        lock.lock()
+        if signaled {
+            lock.unlock()
+            return
+        }
+        signaled = true
+        let pending = continuations
+        continuations.removeAll()
+        lock.unlock()
+
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if signaled {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            continuations.append(continuation)
+            lock.unlock()
+        }
+    }
+}
+
+@Suite(.serialized)
+struct LiveActivityIOTests {
+
 @Test func sharedContainerCacheDoesNotHoldLockDuringSlowLoaderAndIsRaceFree() async {
     let expectedA = URL(fileURLWithPath: "/tmp/yiclass-group-a")
     let expectedB = URL(fileURLWithPath: "/tmp/yiclass-group-b")
@@ -60,11 +98,17 @@ private func makeLargeAppDataFixture(timetableCount: Int = 10, coursesPerTimetab
         (identifier: "group.signer.shared", url: expectedB)
     ]
 
-    let firstLoaderEntered = DispatchSemaphore(value: 0)
+    let firstLoaderEntered = AsyncSignal()
     let releaseFirstLoader = DispatchSemaphore(value: 0)
-    let secondCallerCompleted = DispatchSemaphore(value: 0)
+    let firstDone = AsyncSignal()
+    let secondDone = AsyncSignal()
     let loaderInvocations = AtomicBox(0)
     let lockAvailableDuringLoader = AtomicBox(false)
+    let firstLoaderBlocked = AtomicBox(false)
+    let firstLoaderReleasedCleanly = AtomicBox(false)
+    let secondFinishedWhileFirstBlocked = AtomicBox(false)
+    let firstResultBox = AtomicBox<[SharedContainerCache.Entry]>([])
+    let secondResultBox = AtomicBox<[SharedContainerCache.Entry]>([])
     let cacheBox = AtomicBox<SharedContainerCache?>(nil)
 
     let cache = SharedContainerCache {
@@ -77,36 +121,46 @@ private func makeLargeAppDataFixture(timetableCount: Int = 10, coursesPerTimetab
             lockAvailableDuringLoader.withLock { $0 = $0 || available }
         }
         if invocation == 1 {
+            firstLoaderBlocked.withLock { $0 = true }
             firstLoaderEntered.signal()
-            // Wait until a second caller completes while this slow loader is still running.
-            // If NSLock were held during loader(), the second caller would block and time out.
-            _ = releaseFirstLoader.wait(timeout: .now() + 2)
+            // Wait on a GCD thread until a second caller completes while this slow loader is still running.
+            // If NSLock were held during loader(), the second caller would block until this wait timed out.
+            let released = releaseFirstLoader.wait(timeout: .now() + 5) == .success
+            firstLoaderReleasedCleanly.withLock { $0 = released }
+            firstLoaderBlocked.withLock { $0 = false }
         }
         return expected
     }
     cacheBox.withLock { $0 = cache }
 
-    let firstTask = Task.detached {
-        cache.containers()
+    DispatchQueue.global(qos: .userInitiated).async {
+        let result = cache.containers()
+        firstResultBox.withLock { $0 = result }
+        firstDone.signal()
     }
 
-    #expect(firstLoaderEntered.wait(timeout: .now() + 2) == .success)
+    await firstLoaderEntered.wait()
 
     // While the first slow loader is still blocked, a concurrent caller must be able
     // to acquire the lock, miss the cache, execute loader() outside the lock, and finish.
-    let secondTask = Task.detached { () -> [SharedContainerCache.Entry] in
+    DispatchQueue.global(qos: .userInitiated).async {
         let result = cache.containers()
-        secondCallerCompleted.signal()
-        return result
+        let stillBlocked = firstLoaderBlocked.get()
+        secondFinishedWhileFirstBlocked.withLock { $0 = stillBlocked }
+        secondResultBox.withLock { $0 = result }
+        secondDone.signal()
     }
 
-    #expect(secondCallerCompleted.wait(timeout: .now() + 2) == .success)
+    await secondDone.wait()
     releaseFirstLoader.signal()
+    await firstDone.wait()
 
-    let firstResult = await firstTask.value
-    let secondResult = await secondTask.value
+    let firstResult = firstResultBox.get()
+    let secondResult = secondResultBox.get()
 
     #expect(lockAvailableDuringLoader.get() == true)
+    #expect(secondFinishedWhileFirstBlocked.get() == true)
+    #expect(firstLoaderReleasedCleanly.get() == true)
     #expect(firstResult.map(\.identifier) == expected.map(\.identifier))
     #expect(firstResult.map(\.url) == expected.map(\.url))
     #expect(secondResult.map(\.identifier) == expected.map(\.identifier))
@@ -134,7 +188,7 @@ private func makeLargeAppDataFixture(timetableCount: Int = 10, coursesPerTimetab
 }
 
 @Test @MainActor func wideLessonBridgeSyncRunsOffMainActorAndPreservesErrorAndCacheSemantics() async {
-    let writerEntered = DispatchSemaphore(value: 0)
+    let writerEntered = AsyncSignal()
     let allowWriterToFinish = DispatchSemaphore(value: 0)
     let writeCount = AtomicBox(0)
     let shouldFail = AtomicBox(false)
@@ -155,7 +209,7 @@ private func makeLargeAppDataFixture(timetableCount: Int = 10, coursesPerTimetab
             writerEntered.signal()
             // If this closure ran on @MainActor, the concurrent @MainActor probe task below
             // could never execute to signal allowWriterToFinish, causing this wait to time out.
-            let unblocked = allowWriterToFinish.wait(timeout: .now() + 2) == .success
+            let unblocked = allowWriterToFinish.wait(timeout: .now() + 5) == .success
             mainActorWasUnblocked.withLock { $0 = unblocked }
         }
         if shouldFail.get() {
@@ -179,9 +233,7 @@ private func makeLargeAppDataFixture(timetableCount: Int = 10, coursesPerTimetab
     // Schedule a @MainActor probe that signals the writer once it enters.
     // This only succeeds if the writer is NOT blocking @MainActor.
     let probeTask = Task { @MainActor in
-        await Task.detached {
-            _ = writerEntered.wait(timeout: .now() + 2)
-        }.value
+        await writerEntered.wait()
         allowWriterToFinish.signal()
     }
 
@@ -225,14 +277,19 @@ private func makeLargeAppDataFixture(timetableCount: Int = 10, coursesPerTimetab
     let file = tempDir.appendingPathComponent("widget-library.json")
     try JSONCoding.compactEncoder().encode(fixture).write(to: file, options: .atomic)
 
-    let readStarted = DispatchSemaphore(value: 0)
+    let readStarted = AsyncSignal()
     let allowReadToFinish = DispatchSemaphore(value: 0)
     let mainActorResponsive = AtomicBox(false)
+    let ranOffMainThreadOnDarwin = AtomicBox(true)
 
-    // Nonisolated async function mirroring RefreshLessonActivityIntent.perform() without @MainActor.
-    func performRefreshOffMainActor(fileURL: URL) async throws -> [WideLessonWindow] {
+    let readAndPlanSync: @Sendable (URL) throws -> [WideLessonWindow] = { fileURL in
+        #if canImport(Darwin)
+        if Thread.isMainThread {
+            ranOffMainThreadOnDarwin.withLock { $0 = false }
+        }
+        #endif
         readStarted.signal()
-        let unblocked = allowReadToFinish.wait(timeout: .now() + 2) == .success
+        let unblocked = allowReadToFinish.wait(timeout: .now() + 5) == .success
         mainActorResponsive.withLock { $0 = unblocked }
         let bytes = try Data(contentsOf: fileURL)
         let data = try JSONCoding.decode(AppData.self, from: bytes)
@@ -243,20 +300,24 @@ private func makeLargeAppDataFixture(timetableCount: Int = 10, coursesPerTimetab
         return WideLessonPlanner.windows(data: data, at: mondayMorning, leadMinutes: 10, calendar: calendar)
     }
 
+    // Nonisolated async function mirroring RefreshLessonActivityIntent.perform() without @MainActor.
+    func performRefreshOffMainActor(fileURL: URL) async throws -> [WideLessonWindow] {
+        try readAndPlanSync(fileURL)
+    }
+
     let refreshTask = Task {
         try await performRefreshOffMainActor(fileURL: file)
     }
 
     let mainActorProbe = Task { @MainActor in
-        await Task.detached {
-            _ = readStarted.wait(timeout: .now() + 2)
-        }.value
+        await readStarted.wait()
         allowReadToFinish.signal()
     }
 
     let windows = try await refreshTask.value
     await mainActorProbe.value
 
+    #expect(ranOffMainThreadOnDarwin.get() == true)
     #expect(mainActorResponsive.get() == true)
     #expect(!windows.isEmpty)
 }
@@ -367,3 +428,6 @@ private func makeLargeAppDataFixture(timetableCount: Int = 10, coursesPerTimetab
     #expect(postFixMainActorWriteMs < baselineWriteMs)
     #expect(postFixMainActorRefreshMs < baselineRefreshMs)
 }
+
+}
+
