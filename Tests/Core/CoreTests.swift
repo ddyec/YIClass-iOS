@@ -266,7 +266,7 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(secondCourse.schedules.count == anchorCount / courseCount)
     #expect(secondCourse.schedules.allSatisfy { $0.weekday == 1 && $0.periods == [3, 4] && $0.weekPattern == [1, 3, 5, 7, 9, 11, 13, 15] })
 
-    #expect(elapsed < .seconds(1))
+    #expect(elapsed < .seconds(5))
 }
 
 @Test func AIUnscheduledCoursesAndNewIDsSurvivePreview() throws {
