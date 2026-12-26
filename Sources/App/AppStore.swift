@@ -22,10 +22,18 @@ import YIClassCore
     var conversations: [ConversationRecord] { archive.conversations }
     var revisions: [LibraryRevision] { archive.revisions }
     private var backup: URL { file.appendingPathExtension("backup") }
+    @ObservationIgnored private let widgetWriter: @MainActor (AppData) throws -> Void
+    @ObservationIgnored private let widgetReloader: @MainActor () -> Void
     var table: Timetable { data.timetables.first { $0.id == data.selectedID }! }
     var profile: TimeProfile { data.timeProfile }
 
-    init(storageURL: URL? = nil) {
+    init(
+        storageURL: URL? = nil,
+        widgetWriter: @escaping @MainActor (AppData) throws -> Void = { try SharedLibrary.write($0) },
+        widgetReloader: @escaping @MainActor () -> Void = { WidgetCenter.shared.reloadAllTimelines() }
+    ) {
+        self.widgetWriter = widgetWriter
+        self.widgetReloader = widgetReloader
         #if DEBUG
         if CommandLine.arguments.contains("--ui-testing-demo") {
             // Isolate UI fixtures from real user data; this branch is absent from Release builds.
@@ -190,7 +198,7 @@ import YIClassCore
                 try FileManager.default.copyItem(at: file, to: preserved)
             }
             try bytes.write(to: file, options: Self.writeOptions)
-            data = restored; loadFailed = false; error = nil; loadAgenda(); syncWidgets()
+            data = restored; loadFailed = false; error = nil; loadAgenda(); syncWidgets(force: true)
         } catch { self.error = "恢复失败：\(error.localizedDescription)" }
     }
     private func commit(_ next: AppData, undoable: Bool = false, reason: String = "修改课表", dayAgenda: DayAgendaDocument? = nil) throws {
@@ -288,17 +296,17 @@ import YIClassCore
         }
         LastLessonActivityManager.shared.refresh(data: data, agenda: agenda, reloadWidgets: false)
         #endif
-        var snapshot = data
+        var snapshot = data.widgetSnapshotData()
         snapshot.todoSyncIssue = agendaIssue
         if !force, lastSyncedWidgetData == snapshot {
             return
         }
         do {
-            try SharedLibrary.write(snapshot)
+            try widgetWriter(snapshot)
             lastSyncedWidgetData = snapshot
             widgetSyncIssue = nil
             widgetLastSync = Date()
-            WidgetCenter.shared.reloadAllTimelines()
+            widgetReloader()
         } catch {
             lastSyncedWidgetData = nil
             widgetSyncIssue = error.localizedDescription

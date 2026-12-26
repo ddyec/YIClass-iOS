@@ -252,6 +252,18 @@ public struct AppData: Codable, Equatable, Sendable {
         let table = Timetable()
         return AppData(timetables: [table], selectedID: table.id)
     }
+    public func widgetSnapshotData() -> AppData {
+        let activeTimetables = timetables.first(where: { $0.id == selectedID }).map { [$0] } ?? []
+        var projected = AppData(
+            timeProfile: timeProfile,
+            timetables: activeTimetables,
+            selectedID: selectedID,
+            todos: todos
+        )
+        projected.schemaVersion = schemaVersion
+        projected.todoSyncIssue = todoSyncIssue
+        return projected
+    }
     public func replacingTimeProfile(_ profile: TimeProfile) throws -> AppData {
         var next = self
         let oldCounts = timeProfile.counts, newCounts = profile.counts
