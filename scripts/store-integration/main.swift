@@ -307,6 +307,28 @@ import UniformTypeIdentifiers
                 precondition(ImageAttachment.isRecognizedImageData(jpegOut as Data) == true)
                 precondition(ImageAttachment.makeThumbnailCGImage(for: syncStripped.data, maxPixelSize: 120) != nil)
                 print("PASS: JPEG GPS, EXIF, TIFF, IPTC metadata are stripped and orientation is baked before upload")
+
+                // Verify pre-cancelled ImageAttachment.read and DocumentFileReader.read throw CancellationError
+                let cancelledImageTask = Task {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    return try await ImageAttachment.read(jpegOut as Data)
+                }
+                cancelledImageTask.cancel()
+                do {
+                    _ = try await cancelledImageTask.value
+                    fatalError("Pre-cancelled ImageAttachment.read should throw CancellationError")
+                } catch is CancellationError { }
+
+                let cancelledDocTask = Task {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    return try await DocumentFileReader.read(providerCopy, maximumBytes: 20_000_000)
+                }
+                cancelledDocTask.cancel()
+                do {
+                    _ = try await cancelledDocTask.value
+                    fatalError("Pre-cancelled DocumentFileReader.read should throw CancellationError")
+                } catch is CancellationError { }
+                print("PASS: pre-cancelled ImageAttachment.read and DocumentFileReader.read throw CancellationError")
             }
         }
         // Verify oversized PNG headers (16385x100 and 10000x10000) and >20MB payloads fail closed in read and thumbnail decoding
