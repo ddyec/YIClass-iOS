@@ -809,3 +809,39 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     #expect(fromCSV!.count <= SpreadsheetExtractor.maxOutputCharacters)
 }
 
+@Test func delimitedQuotesPastMaxColumnCountDoNotCorruptSubsequentRows() {
+    let first64 = (1...64).map { "C\($0)" }
+    // Column 65 is an unquoted field containing a quote (`foo"bar`), followed by a second row.
+    // Column 66 is a legitimately quoted field containing a newline to verify quoted overflow still works.
+    let row1 = (first64 + ["foo\"bar", "\"ignored\nquoted\""]).joined(separator: ",")
+    let row2 = "高等数学,大学英语"
+    let csv = "\(row1)\n\(row2)"
+
+    let extracted = SpreadsheetExtractor.extract(Data(csv.utf8), filename: "wide.csv")
+    #expect(extracted != nil)
+    let text = extracted!
+    #expect(text.contains("行1: A=C1"))
+    #expect(text.contains("行2: A=高等数学 | B=大学英语"))
+}
+
+@Test func cleanCellValueTrimsLeadingWhitespaceBeforeTruncatingToBudget() {
+    // Construct a CSV that leaves only a small remaining output budget for the final cell,
+    // where that cell starts with leading whitespace before real text.
+    let fillerCell = String(repeating: "X", count: SpreadsheetExtractor.maxCellCharacters)
+    var rows: [String] = []
+    // Each row "行N: A=<4096 Xs>" is ~4105 chars; 24 rows consume ~98,520 chars, leaving ~1,480 chars.
+    for _ in 0..<24 {
+        rows.append(fillerCell)
+    }
+    let prefixPadding = String(repeating: " ", count: 1_500)
+    rows.append("\(prefixPadding)高等数学")
+    let csv = rows.joined(separator: "\n")
+
+    let extracted = SpreadsheetExtractor.extract(Data(csv.utf8), filename: "leading_ws.csv")
+    #expect(extracted != nil)
+    let text = extracted!
+    #expect(text.count <= SpreadsheetExtractor.maxOutputCharacters)
+    #expect(text.contains("行25: A=高等数学"))
+}
+
+

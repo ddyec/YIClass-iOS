@@ -145,7 +145,9 @@ public enum SpreadsheetExtractor {
 
     private static func cleanCellValue(_ raw: String, maxCharacters: Int = maxCellCharacters) -> String {
         guard maxCharacters > 0 else { return "" }
-        let boundedRaw = truncateCell(raw, limit: maxCharacters)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let boundedRaw = truncateCell(trimmed, limit: max(maxCharacters, maxCellCharacters))
         let normalized = boundedRaw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -927,6 +929,7 @@ public enum SpreadsheetExtractor {
         var currentField = ""
         var currentFieldCount = 0
         var inQuotes = false
+        var atFieldStart = true
         var rowNumber = 1
         var totalCells = 0
         var accumulatedCharacters = 0
@@ -937,6 +940,7 @@ public enum SpreadsheetExtractor {
             }
             currentField = ""
             currentFieldCount = 0
+            atFieldStart = true
             var indexed: [(Int, String)] = []
             for (idx, val) in currentRow.enumerated() {
                 guard idx < maxColumnCount,
@@ -982,14 +986,16 @@ public enum SpreadsheetExtractor {
                     }
                 }
             } else {
-                if ch == "\"" && currentField.isEmpty {
+                if ch == "\"" && atFieldStart {
                     inQuotes = true
+                    atFieldStart = false
                 } else if ch == delimiter {
                     if currentRow.count < maxColumnCount {
                         currentRow.append(currentField)
                     }
                     currentField = ""
                     currentFieldCount = 0
+                    atFieldStart = true
                 } else if ch == "\r" || ch == "\n" {
                     if ch == "\r" {
                         let next = text.index(after: i)
@@ -1002,6 +1008,7 @@ public enum SpreadsheetExtractor {
                         break
                     }
                 } else {
+                    atFieldStart = false
                     if currentRow.count < maxColumnCount && currentFieldCount < maxCellCharacters {
                         currentField.append(ch)
                         currentFieldCount += 1
