@@ -215,6 +215,7 @@ import UniformTypeIdentifiers
         precondition(reopenedHistory.conversations.first?.id == conversationID)
         precondition(reopenedHistory.conversations.first?.messages.first?.images.isEmpty == true)
         precondition(reopenedHistory.conversations.first?.modelHistory.first?.content.contains("10月18日") == true)
+        precondition(reopenedHistory.conversations.first?.hasUntrustedAttachment == true)
         let newConversationID = UUID()
         try reopenedHistory.saveConversation(id: newConversationID,
             messages: [ChatMessage(role: "user", content: "新的独立问题")],
@@ -225,8 +226,14 @@ import UniformTypeIdentifiers
         let distinctHistory = AppStore(storageURL: file).conversations
         precondition(distinctHistory.count == 2)
         precondition(distinctHistory.first?.id == newConversationID)
+        precondition(distinctHistory.first?.hasUntrustedAttachment == false)
         precondition(distinctHistory.first?.modelHistory.map(\.content) == ["新的独立问题"])
         precondition(distinctHistory.first(where: { $0.id == conversationID })?.messages.first?.content.hasPrefix("按通知调课") == true)
+        let legacyRecordJSON = """
+        {"id":"\(UUID().uuidString)","title":"旧对话","date":"2026-09-01T08:00:00Z","messages":[],"modelHistory":[{"role":"user","content":"普通消息"}],"importing":false}
+        """
+        let decodedLegacyRecord = try JSONCoding.decode(ConversationRecord.self, from: Data(legacyRecordJSON.utf8))
+        precondition(decodedLegacyRecord.hasUntrustedAttachment == false)
         print("PASS: a new conversation has separate UUID/context, preserves old history across restart and updates only its own record")
         let beforeFirstEdit = reopenedHistory.revisions.last!
         try reopenedHistory.restoreRevision(beforeFirstEdit.id)
@@ -300,6 +307,28 @@ import UniformTypeIdentifiers
                 precondition(ImageAttachment.isRecognizedImageData(jpegOut as Data) == true)
                 precondition(ImageAttachment.makeThumbnailCGImage(for: syncStripped.data, maxPixelSize: 120) != nil)
                 print("PASS: JPEG GPS, EXIF, TIFF, IPTC metadata are stripped and orientation is baked before upload")
+
+                // Verify pre-cancelled ImageAttachment.read and DocumentFileReader.read throw CancellationError
+                let cancelledImageTask = Task {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    return try await ImageAttachment.read(jpegOut as Data)
+                }
+                cancelledImageTask.cancel()
+                do {
+                    _ = try await cancelledImageTask.value
+                    fatalError("Pre-cancelled ImageAttachment.read should throw CancellationError")
+                } catch is CancellationError { }
+
+                let cancelledDocTask = Task {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    return try await DocumentFileReader.read(providerCopy, maximumBytes: 20_000_000)
+                }
+                cancelledDocTask.cancel()
+                do {
+                    _ = try await cancelledDocTask.value
+                    fatalError("Pre-cancelled DocumentFileReader.read should throw CancellationError")
+                } catch is CancellationError { }
+                print("PASS: pre-cancelled ImageAttachment.read and DocumentFileReader.read throw CancellationError")
             }
         }
         // Verify oversized PNG headers (16385x100 and 10000x10000) and >20MB payloads fail closed in read and thumbnail decoding

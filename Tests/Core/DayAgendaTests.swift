@@ -80,6 +80,96 @@ private func task(_ title: String = "实验报告") -> TodoItem {
     #expect(document.placements.first?.start == agendaDate("2026-10-23T14:00:00Z"))
 }
 
+@Test func placementsByTodoIDMatchesLinearLookupAndKeepsFirstOnDuplicates() {
+    let firstTodo = task("第一项")
+    let secondTodo = task("第二项")
+    let unplacedTodo = task("未安排")
+    let firstPlacement = TodoPlacement(todoID: firstTodo.id, start: agendaDate("2026-10-23T09:00:00Z"), end: agendaDate("2026-10-23T10:00:00Z"))
+    let duplicatePlacement = TodoPlacement(todoID: firstTodo.id, start: agendaDate("2026-10-23T14:00:00Z"), end: agendaDate("2026-10-23T15:00:00Z"))
+    let secondPlacement = TodoPlacement(todoID: secondTodo.id, start: agendaDate("2026-10-23T11:00:00Z"), end: agendaDate("2026-10-23T12:00:00Z"))
+
+    let document = DayAgendaDocument(todos: [firstTodo, secondTodo, unplacedTodo], placements: [firstPlacement, duplicatePlacement, secondPlacement])
+    let indexed = document.placementsByTodoID()
+
+    #expect(indexed[firstTodo.id] == firstPlacement)
+    #expect(indexed[firstTodo.id] == document.placement(for: firstTodo.id))
+    #expect(indexed[secondTodo.id] == secondPlacement)
+    #expect(indexed[secondTodo.id] == document.placement(for: secondTodo.id))
+    #expect(indexed[unplacedTodo.id] == nil)
+    #expect(indexed[unplacedTodo.id] == document.placement(for: unplacedTodo.id))
+}
+
+@Test func deadlinesFromRankedMatchesDeadlinesHelper() {
+    let day = agendaDate("2026-10-23T09:00:00Z")
+    let created = agendaDate("2026-10-20T08:00:00Z")
+    let highToday = TodoItem(title: "高优当天", deadline: agendaDate("2026-10-23T18:00:00Z"), importance: .high, createdAt: created)
+    let normalTodayEarly = TodoItem(title: "普通早截止", deadline: agendaDate("2026-10-23T10:00:00Z"), importance: .normal, createdAt: created)
+    let otherDay = TodoItem(title: "次日截止", deadline: agendaDate("2026-10-24T10:00:00Z"), importance: .high, createdAt: created)
+    let undated = TodoItem(title: "无期限", deadline: nil, importance: .high, createdAt: created)
+    let completedToday = TodoItem(title: "已完成", deadline: agendaDate("2026-10-23T12:00:00Z"), importance: .high, createdAt: created, completedAt: day)
+    let todos = [normalTodayEarly, otherDay, undated, completedToday, highToday]
+
+    let ranked = TodoItem.ranked(todos, on: day, calendar: agendaCalendar)
+    let fromRanked = DayAgendaEngine.deadlines(fromRanked: ranked, on: day, calendar: agendaCalendar)
+    let direct = DayAgendaEngine.deadlines(todos, on: day, calendar: agendaCalendar)
+
+    #expect(fromRanked == direct)
+    #expect(fromRanked.map(\.id) == [highToday.id, normalTodayEarly.id])
+}
+
+@Test func indexedPlacementAndSingleRankingBenchmark() {
+    let day = agendaDate("2026-10-23T09:00:00Z")
+    let importances: [TodoImportance] = [.low, .normal, .high]
+    let todos: [TodoItem] = (0..<1_000).map { index in
+        let created = day.addingTimeInterval(Double(-((index % 10) * 86400)))
+        let deadline: Date? = index % 3 == 0 ? nil : day.addingTimeInterval(Double((index % 7 - 2) * 86400 + (index % 12) * 1800))
+        let completed: Date? = index % 15 == 0 ? day : nil
+        return TodoItem(title: "待办 \(index)", deadline: deadline, importance: importances[index % 3], createdAt: created, completedAt: completed)
+    }
+    let placements: [TodoPlacement] = (0..<500).map { index in
+        let start = day.addingTimeInterval(Double((index % 16) * 1800))
+        return TodoPlacement(todoID: todos[index * 2].id, start: start, end: start.addingTimeInterval(3600))
+    }
+    let document = DayAgendaDocument(todos: todos, placements: placements)
+
+    func baselineRanked(_ items: [TodoItem], on date: Date) -> [TodoItem] {
+        items.filter { $0.completedAt == nil && agendaCalendar.startOfDay(for: $0.createdAt) <= agendaCalendar.startOfDay(for: date) }.sorted {
+            let left = $0.score(on: date, calendar: agendaCalendar), right = $1.score(on: date, calendar: agendaCalendar)
+            if left != right { return left > right }
+            if $0.deadline != $1.deadline { return ($0.deadline ?? .distantFuture) < ($1.deadline ?? .distantFuture) }
+            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+    }
+
+    let clock = ContinuousClock()
+    var baselineDeadlines: [TodoItem] = []
+    var baselineInbox: [TodoItem] = []
+    var baselinePlacements: [TodoPlacement?] = []
+    let baselineElapsed = clock.measure {
+        baselineDeadlines = baselineRanked(document.todos, on: day).filter { $0.deadline.map { agendaCalendar.isDate($0, inSameDayAs: day) } ?? false }
+        baselineInbox = baselineRanked(document.todos, on: day).filter { $0.deadline == nil && document.placement(for: $0.id) == nil }
+        baselinePlacements = document.todos.map { document.placement(for: $0.id) }
+    }
+
+    var optimizedDeadlines: [TodoItem] = []
+    var optimizedInbox: [TodoItem] = []
+    var optimizedPlacements: [TodoPlacement?] = []
+    let optimizedElapsed = clock.measure {
+        let ranked = TodoItem.ranked(document.todos, on: day, calendar: agendaCalendar)
+        let placementsByTodoID = document.placementsByTodoID()
+        optimizedDeadlines = DayAgendaEngine.deadlines(fromRanked: ranked, on: day, calendar: agendaCalendar)
+        optimizedInbox = ranked.filter { $0.deadline == nil && placementsByTodoID[$0.id] == nil }
+        optimizedPlacements = document.todos.map { placementsByTodoID[$0.id] }
+    }
+
+    #expect(optimizedDeadlines == baselineDeadlines)
+    #expect(optimizedInbox == baselineInbox)
+    #expect(optimizedPlacements == baselinePlacements)
+    #expect(baselineElapsed >= .zero && optimizedElapsed >= .zero)
+    print("[Benchmark DayAgenda (1,000 todos, 500 placements)] baseline=\(baselineElapsed) optimized=\(optimizedElapsed)")
+}
+
 @Test func dayAgendaAndAppDataEnforceTodoAndPlacementCountLimits() throws {
     let created = agendaDate("2026-10-20T08:00:00Z")
     let start = agendaDate("2026-10-23T14:00:00Z")
