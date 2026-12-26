@@ -90,3 +90,93 @@ private var todoCalendar: Calendar {
     item.completedAt = now
     #expect(item.urgencyLevel(on: now, calendar: todoCalendar) == .completed)
 }
+
+@Test func rankedMatchesBaselineOrderingAndTieBreakers() {
+    let now = todoDate("2026-10-22T14:30:00Z")
+    let day = todoDate("2026-10-22T09:00:00Z")
+    let createdEarlier = todoDate("2026-10-20T08:00:00Z")
+    let createdLater = todoDate("2026-10-21T08:00:00Z")
+    let idLow = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    let idHigh = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+
+    // Same score (normal 20 + today 80 = 100), different deadlines on same day -> earlier deadline first
+    let todayMorning = TodoItem(id: UUID(uuidString: "00000000-0000-0000-0000-000000000010")!, title: "上午截止", deadline: todoDate("2026-10-22T10:00:00Z"), importance: .normal, createdAt: createdLater)
+    let todayEvening = TodoItem(id: UUID(uuidString: "00000000-0000-0000-0000-000000000011")!, title: "晚上截止", deadline: todoDate("2026-10-22T22:00:00Z"), importance: .normal, createdAt: createdEarlier)
+    // Same score (high 40 + 0 = 40): far deadline (non-nil) beats undated (nil -> .distantFuture)
+    let farDeadline = TodoItem(id: UUID(uuidString: "00000000-0000-0000-0000-000000000012")!, title: "远期重要", deadline: todoDate("2026-11-15T12:00:00Z"), importance: .high, createdAt: createdLater)
+    let undatedEarly = TodoItem(id: UUID(uuidString: "00000000-0000-0000-0000-000000000013")!, title: "无期限早建", deadline: nil, importance: .high, createdAt: createdEarlier)
+    // Same score, same nil deadline, same createdAt -> id.uuidString ascending
+    let tieIdLow = TodoItem(id: idLow, title: "同分同时间A", deadline: nil, importance: .high, createdAt: createdLater)
+    let tieIdHigh = TodoItem(id: idHigh, title: "同分同时间B", deadline: nil, importance: .high, createdAt: createdLater)
+    // Excluded items
+    let completed = TodoItem(title: "已完成", deadline: todoDate("2026-10-21T10:00:00Z"), importance: .high, createdAt: createdEarlier, completedAt: now)
+    let futureCreated = TodoItem(title: "明天创建", deadline: todoDate("2026-10-22T11:00:00Z"), importance: .high, createdAt: todoDate("2026-10-23T00:00:00Z"))
+
+    let input = [tieIdHigh, futureCreated, undatedEarly, todayEvening, completed, tieIdLow, farDeadline, todayMorning]
+    let ranked = TodoItem.ranked(input, on: day, calendar: todoCalendar)
+    #expect(ranked.map(\.id) == [todayMorning.id, todayEvening.id, farDeadline.id, undatedEarly.id, tieIdLow.id, tieIdHigh.id])
+
+    let baseline = input.filter { $0.completedAt == nil && todoCalendar.startOfDay(for: $0.createdAt) <= todoCalendar.startOfDay(for: day) }.sorted {
+        let left = $0.score(on: day, calendar: todoCalendar), right = $1.score(on: day, calendar: todoCalendar)
+        if left != right { return left > right }
+        if $0.deadline != $1.deadline { return ($0.deadline ?? .distantFuture) < ($1.deadline ?? .distantFuture) }
+        if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+        return $0.id.uuidString < $1.id.uuidString
+    }
+    #expect(ranked == baseline)
+}
+
+@Test func rankedHandlesDaylightSavingSpringForwardAndFallBack() {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+
+    // Spring-forward: 2026-03-08 (23-hour day)
+    let springDay = todoDate("2026-03-08T00:30:00-08:00")
+    let springTomorrow = TodoItem(title: "春令时次日", deadline: todoDate("2026-03-09T00:15:00-07:00"), importance: .normal, createdAt: springDay)
+    let springSameDay = TodoItem(title: "春令时当天", deadline: todoDate("2026-03-08T23:30:00-07:00"), importance: .normal, createdAt: springDay)
+    let springStart = calendar.startOfDay(for: springDay)
+    #expect(springTomorrow.score(fromDayStart: springStart, calendar: calendar) == springTomorrow.score(on: springDay, calendar: calendar))
+    #expect(springTomorrow.score(on: springDay, calendar: calendar) == 80)
+    #expect(TodoItem.ranked([springTomorrow, springSameDay], on: springDay, calendar: calendar).map(\.id) == [springSameDay.id, springTomorrow.id])
+
+    // Fall-back: 2026-11-01 (25-hour day)
+    let fallDay = todoDate("2026-11-01T00:30:00-07:00")
+    let fallTomorrow = TodoItem(title: "冬令时次日", deadline: todoDate("2026-11-02T00:15:00-08:00"), importance: .normal, createdAt: fallDay)
+    let fallSameDay = TodoItem(title: "冬令时当天", deadline: todoDate("2026-11-01T23:30:00-08:00"), importance: .normal, createdAt: fallDay)
+    let fallStart = calendar.startOfDay(for: fallDay)
+    #expect(fallTomorrow.score(fromDayStart: fallStart, calendar: calendar) == fallTomorrow.score(on: fallDay, calendar: calendar))
+    #expect(fallTomorrow.score(on: fallDay, calendar: calendar) == 80)
+    #expect(TodoItem.ranked([fallTomorrow, fallSameDay], on: fallDay, calendar: calendar).map(\.id) == [fallSameDay.id, fallTomorrow.id])
+}
+
+@Test func rankedBenchmarkComparedToBaseline() {
+    let day = todoDate("2026-10-22T09:00:00Z")
+    let importances: [TodoImportance] = [.low, .normal, .high]
+    let todos: [TodoItem] = (0..<1_000).map { index in
+        let created = day.addingTimeInterval(Double(-((index % 15) * 86400) + (index % 20 == 0 ? 16 * 86400 : 0)))
+        let deadline: Date? = index % 4 == 0 ? nil : day.addingTimeInterval(Double((index % 14 - 3) * 86400 + (index % 24) * 1800))
+        let completed: Date? = index % 10 == 0 ? day : nil
+        return TodoItem(title: "任务 \(index)", deadline: deadline, importance: importances[index % 3], createdAt: created, completedAt: completed)
+    }
+
+    let clock = ContinuousClock()
+    var baselineResult: [TodoItem] = []
+    let baselineElapsed = clock.measure {
+        baselineResult = todos.filter { $0.completedAt == nil && todoCalendar.startOfDay(for: $0.createdAt) <= todoCalendar.startOfDay(for: day) }.sorted {
+            let left = $0.score(on: day, calendar: todoCalendar), right = $1.score(on: day, calendar: todoCalendar)
+            if left != right { return left > right }
+            if $0.deadline != $1.deadline { return ($0.deadline ?? .distantFuture) < ($1.deadline ?? .distantFuture) }
+            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+    }
+
+    var optimizedResult: [TodoItem] = []
+    let optimizedElapsed = clock.measure {
+        optimizedResult = TodoItem.ranked(todos, on: day, calendar: todoCalendar)
+    }
+
+    #expect(optimizedResult == baselineResult)
+    #expect(baselineElapsed >= .zero && optimizedElapsed >= .zero)
+    print("[Benchmark TodoItem.ranked (1,000 todos)] baseline=\(baselineElapsed) optimized=\(optimizedElapsed)")
+}
