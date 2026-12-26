@@ -42,9 +42,10 @@ enum SharedLibrary {
         } catch { return .failure(AppFailure("共享课表读取失败，请解锁并打开应用重新同步。")) }
     }
     static func write(_ data: AppData) throws {
+        let snapshot = data.widgetSnapshotData()
         let candidates = files
-        guard !candidates.isEmpty else { try write(data, to: nil); return }
-        let encoded = try JSONCoding.compactEncoder().encode(data)
+        guard !candidates.isEmpty else { try write(snapshot, to: nil); return }
+        let encoded = try JSONCoding.compactEncoder().encode(snapshot)
         // App and extension profiles can list different additional groups. Publish
         // to every accessible group so their common group receives the same snapshot.
         var written = false
@@ -57,7 +58,7 @@ enum SharedLibrary {
     }
     static func write(_ data: AppData, to file: URL?) throws {
         guard let file else { throw AppFailure("小组件共享容器不可用，请检查 App Group 签名配置。") }
-        let encoded = try JSONCoding.compactEncoder().encode(data)
+        let encoded = try JSONCoding.compactEncoder().encode(data.widgetSnapshotData())
         try writeEncoded(encoded, to: file)
     }
     static func writeEncoded(_ encoded: Data, to file: URL) throws {

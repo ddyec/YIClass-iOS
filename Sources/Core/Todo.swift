@@ -29,12 +29,16 @@ public struct TodoItem: Codable, Equatable, Identifiable, Sendable {
         guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               title.count <= 200, notes.count <= 10_000 else { throw AppFailure("待办标题不能为空或超过 200 字，备注最多 10,000 字。") }
     }
-    /// Date-aware urgency supplements, but never overwrites, the user's importance choice.
-    public func score(on day: Date, calendar: Calendar = .current) -> Int {
+    func score(fromDayStart dayStart: Date, calendar: Calendar = .current) -> Int {
         guard let deadline else { return importance.weight }
-        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: day), to: calendar.startOfDay(for: deadline)).day ?? 0
+        let days = calendar.dateComponents([.day], from: dayStart, to: calendar.startOfDay(for: deadline)).day ?? 0
         let urgency = days < 0 ? 100 : days == 0 ? 80 : days == 1 ? 60 : days <= 3 ? 35 : days <= 7 ? 15 : 0
         return importance.weight + urgency
+    }
+    /// Date-aware urgency supplements, but never overwrites, the user's importance choice.
+    public func score(on day: Date, calendar: Calendar = .current) -> Int {
+        guard deadline != nil else { return importance.weight }
+        return score(fromDayStart: calendar.startOfDay(for: day), calendar: calendar)
     }
     public func urgencyLevel(on day: Date, calendar: Calendar = .current) -> TodoUrgency {
         if completedAt != nil { return .completed }
@@ -55,13 +59,17 @@ public struct TodoItem: Codable, Equatable, Identifiable, Sendable {
         }
     }
     public static func ranked(_ items: [Self], on day: Date, calendar: Calendar = .current) -> [Self] {
-        items.filter { $0.completedAt == nil && calendar.startOfDay(for: $0.createdAt) <= calendar.startOfDay(for: day) }.sorted {
-            let left = $0.score(on: day, calendar: calendar), right = $1.score(on: day, calendar: calendar)
-            if left != right { return left > right }
-            if $0.deadline != $1.deadline { return ($0.deadline ?? .distantFuture) < ($1.deadline ?? .distantFuture) }
-            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
-            return $0.id.uuidString < $1.id.uuidString
+        let dayStart = calendar.startOfDay(for: day)
+        let scored: [(item: Self, score: Int)] = items.compactMap { item in
+            guard item.completedAt == nil, calendar.startOfDay(for: item.createdAt) <= dayStart else { return nil }
+            return (item, item.score(fromDayStart: dayStart, calendar: calendar))
         }
+        return scored.sorted { left, right in
+            if left.score != right.score { return left.score > right.score }
+            if left.item.deadline != right.item.deadline { return (left.item.deadline ?? .distantFuture) < (right.item.deadline ?? .distantFuture) }
+            if left.item.createdAt != right.item.createdAt { return left.item.createdAt < right.item.createdAt }
+            return left.item.id.uuidString < right.item.id.uuidString
+        }.map(\.item)
     }
 }
 
@@ -75,7 +83,8 @@ public struct AssistantTodo: Codable, Sendable {
     public var scheduledStart: String?
     public var scheduledEnd: String?
     public func materialize(now: Date = Date(), table: Timetable? = nil, profile: TimeProfile? = nil,
-                            calendar: Calendar = .current) throws -> TodoItem {
+                            calendar: Calendar = .current,
+                            upcomingLessons: [UUID: UpcomingCourseLesson]? = nil) throws -> TodoItem {
         var date: Date?
         if let deadline {
             let formatter = ISO8601DateFormatter()
@@ -88,9 +97,15 @@ public struct AssistantTodo: Codable, Sendable {
         }
         var resolvedNotes = notes ?? ""
         if let nextCourseID {
-            guard let table, let profile,
-                  let lesson = AssistantUpcomingCourses.nextLessons(table: table, profile: profile, now: now, calendar: calendar)
-                    .first(where: { $0.courseID == nextCourseID }) else {
+            let lesson: UpcomingCourseLesson?
+            if let upcomingLessons {
+                lesson = upcomingLessons[nextCourseID]
+            } else if let table, let profile {
+                lesson = AssistantUpcomingCourses.nextLessonsByCourseID(table: table, profile: profile, now: now, calendar: calendar)[nextCourseID]
+            } else {
+                lesson = nil
+            }
+            guard let lesson else {
                 throw AppFailure("该课程没有可确定的下一次上课时间，请核对当前课表或补充截止日期。")
             }
             // The locally resolved class start is authoritative, even if AI supplied a different date.

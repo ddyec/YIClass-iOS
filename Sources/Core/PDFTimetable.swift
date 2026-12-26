@@ -3,9 +3,67 @@ import Foundation
 public struct PDFGridDocument: Codable, Equatable, Sendable {
     public let columns: [String]
     public let otherCourses: String
-    public init(columns: [String], otherCourses: String) { self.columns = columns; self.otherCourses = otherCourses }
-    public var source: String {
+    public let source: String
+
+    public init(columns: [String], otherCourses: String) {
+        self.columns = columns
+        self.otherCourses = otherCourses
+        self.source = Self.buildSource(columns: columns, otherCourses: otherCourses)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case columns
+        case otherCourses
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let columns = try container.decode([String].self, forKey: .columns)
+        let otherCourses = try container.decode(String.self, forKey: .otherCourses)
+        self.init(columns: columns, otherCourses: otherCourses)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.columns == rhs.columns && lhs.otherCourses == rhs.otherCourses
+    }
+
+    private static func buildSource(columns: [String], otherCourses: String) -> String {
         columns.enumerated().map { "星期\($0.offset + 1)：\n\($0.element)" }.joined(separator: "\n\n") + "\n其他课程：\n" + otherCourses
+    }
+}
+
+public struct SourceReviewMetrics: Equatable, Sendable {
+    public static let maxAITextCharacters = 18_000
+
+    public let characterCount: Int
+    public let matchesGridSource: Bool
+    public let hasNonWhitespaceText: Bool
+
+    public init(text: String, gridSource: String?) {
+        self.characterCount = text.count
+        if let gridSource {
+            self.matchesGridSource = text.utf8.count == gridSource.utf8.count && text == gridSource
+        } else {
+            self.matchesGridSource = false
+        }
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        self.hasNonWhitespaceText = text.unicodeScalars.contains { !whitespace.contains($0) }
+    }
+
+    public init(text: String, grid: PDFGridDocument?) {
+        self.init(text: text, gridSource: grid?.source)
+    }
+
+    public func canDirectPreview(changesCurrent: Bool) -> Bool {
+        !changesCurrent && matchesGridSource
+    }
+
+    public func exceedsAITextLimit(limit: Int = maxAITextCharacters) -> Bool {
+        characterCount > limit
+    }
+
+    public func canSubmitToAI(hasAttachments: Bool, limit: Int = maxAITextCharacters) -> Bool {
+        (hasNonWhitespaceText || hasAttachments) && characterCount <= limit
     }
 }
 
@@ -95,6 +153,16 @@ public enum PDFTimetableImporter {
     private static func capture(_ match: NSTextCheckingResult, _ group: Int, _ text: String) -> String {
         guard let range = Range(match.range(at: group), in: text) else { return "" }; return String(text[range])
     }
+    private static func capture(_ match: NSTextCheckingResult, _ group: Int, _ nsText: NSString) -> String {
+        guard group >= 0, group < match.numberOfRanges else { return "" }
+        let range = match.range(at: group)
+        guard range.location != NSNotFound,
+              range.location >= 0,
+              range.length >= 0,
+              range.location <= nsText.length,
+              range.length <= nsText.length - range.location else { return "" }
+        return nsText.substring(with: range)
+    }
     private static func field(_ regex: NSRegularExpression, in text: String) -> String {
         guard let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return "" }
         return capture(match, 1, text)
@@ -109,15 +177,16 @@ public enum PDFTimetableImporter {
         var courseIndices: [CourseKey: Int] = [:]
         for (day, raw) in document.columns.enumerated() {
             let text = raw.precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace }
-            let anchors = matches(anchorRegex, text)
-            let allPeriodMarkers = matches(periodMarkerRegex, text)
-            guard anchors.count == allPeriodMarkers.count else { throw AppFailure("PDF 中有无法识别的周次，请使用 AI 补充核对。") }
             let nsText = text as NSString
+            let fullRange = NSRange(location: 0, length: nsText.length)
+            let anchors = anchorRegex.matches(in: text, range: fullRange)
+            let allPeriodMarkers = periodMarkerRegex.matches(in: text, range: fullRange)
+            guard anchors.count == allPeriodMarkers.count else { throw AppFailure("PDF 中有无法识别的周次，请使用 AI 补充核对。") }
             for (index, match) in anchors.enumerated() {
-                let first = Int(capture(match, 1, text)) ?? 0
-                let last = Int(capture(match, 2, text)) ?? first
+                let first = Int(capture(match, 1, nsText)) ?? 0
+                let last = Int(capture(match, 2, nsText)) ?? first
                 guard first >= 1, last >= first, last <= profile.periods.count else { throw AppFailure("PDF 节次超出当前设置，请先增加每日课节数。") }
-                let weekText = capture(match, 3, text)
+                let weekText = capture(match, 3, nsText)
                 let weeks = try parseWeeks(weekText, totalWeeks: template.totalWeeks)
                 let start = match.range.location
                 let end = index + 1 < anchors.count ? anchors[index + 1].range.location : nsText.length

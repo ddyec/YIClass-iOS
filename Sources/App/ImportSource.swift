@@ -46,7 +46,7 @@ enum ImportSource {
         }
 
         // 2. Images
-        if type?.conforms(to: .image) == true {
+        if isImage(data: data, type: type, filename: filename) {
             async let attachmentTask = ImageAttachment.read(data)
             async let recognizedTextTask: String = {
                 if allowDirectAIFallback {
@@ -145,7 +145,7 @@ enum ImportSource {
         filename: String,
         preferRawFile: Bool,
         skipSpreadsheetExtraction: Bool = false
-    ) -> ImportPayload {
+    ) throws -> ImportPayload {
         if isPDF(data: data, type: type, filename: filename) {
             return buildPDFDirectAIFallback(
                 data: data,
@@ -155,10 +155,11 @@ enum ImportSource {
                 reason: "本地 PDF 解析超时或未识别出完整结构"
             )
         }
-        if type?.conforms(to: .image) == true {
+        if isImage(data: data, type: type, filename: filename) {
+            let sanitized = try ImageAttachment.readSynchronously(data)
             return ImportPayload(
                 text: "",
-                images: [ChatImage(data: data, mimeType: mimeType(for: type, filename: filename, defaultMIME: "image/jpeg"))],
+                images: [sanitized],
                 autoDeliverToAI: true,
                 fallbackReason: "本地图片解析未完成"
             )
@@ -182,6 +183,23 @@ enum ImportSource {
             filename: filename,
             auxiliaryText: auxiliaryText,
             reason: "本地解析未完成，已直接交付原文件"
+        )
+    }
+
+    static func isImage(data: Data, type: UTType?, filename: String) -> Bool {
+        let pdf = isPDF(data: data, type: type, filename: filename)
+        if pdf { return false }
+        let conformsToImageType = type?.conforms(to: .image) == true
+        let ext = (filename as NSString).pathExtension
+        let hasImageFileExtension = !ext.isEmpty && UTType(filenameExtension: ext)?.conforms(to: .image) == true
+        let recognizedAsImageData = (conformsToImageType || hasImageFileExtension)
+            ? false
+            : ImageAttachment.isRecognizedImageData(data)
+        return !ImageAttachmentBounds.shouldAllowRawFileFallback(
+            isPDF: false,
+            conformsToImageType: conformsToImageType,
+            hasImageFileExtension: hasImageFileExtension,
+            recognizedAsImageData: recognizedAsImageData
         )
     }
 
@@ -244,29 +262,56 @@ enum ImportSource {
             )
         }
 
-        let text = try await ImportConcurrency.extractPDFPages(
-            pageCount: document.pageCount,
-            maxConcurrentOCR: 3,
-            inspectPage: { index in
-                guard let page = document.page(at: index) else { return .skip }
-                if let content = page.string, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return .text(content)
+        let text: String
+        do {
+            text = try await ImportConcurrency.extractPDFPages(
+                pageCount: document.pageCount,
+                maxConcurrentOCR: 3,
+                maxCharacters: maxTextCharacters,
+                inspectPage: { index in
+                    guard let page = document.page(at: index) else { return .skip }
+                    if let content = page.string,
+                       content.count > maxTextCharacters || content.contains(where: { !$0.isWhitespace }) {
+                        return .text(content)
+                    }
+                    return .needsOCR
+                },
+                renderPage: { index -> CGImage in
+                    guard let page = document.page(at: index) else { throw AppFailure("PDF 页面无法读取。") }
+                    let image = page.thumbnail(of: CGSize(width: 2200, height: 3000), for: .mediaBox)
+                    guard let cgImage = image.cgImage else { throw AppFailure("PDF 页面无法读取。") }
+                    return cgImage
+                },
+                recognize: { cgImage in
+                    try await ImageTextRecognition.recognize(cgImage: cgImage)
                 }
-                return .needsOCR
-            },
-            renderPage: { index -> CGImage in
-                guard let page = document.page(at: index) else { throw AppFailure("PDF 页面无法读取。") }
-                let image = page.thumbnail(of: CGSize(width: 2200, height: 3000), for: .mediaBox)
-                guard let cgImage = image.cgImage else { throw AppFailure("PDF 页面无法读取。") }
-                return cgImage
-            },
-            recognize: { cgImage in
-                try await ImageTextRecognition.recognize(cgImage: cgImage)
-            }
-        )
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("文件中没有可识别的内容。") }
+            )
+        } catch PDFExtractionError.characterLimitExceeded {
+            throw AppFailure("课表内容较长，请按页或分批导入，避免截断漏课。")
+        }
         guard text.count <= maxTextCharacters else { throw AppFailure("课表内容较长，请按页或分批导入，避免截断漏课。") }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppFailure("文件中没有可识别的内容。") }
         return ImportPayload(text: text)
+    }
+
+    static func hasPDFFile(in files: [ChatFile]) -> Bool {
+        files.contains { isPDF($0) }
+    }
+
+    static func renderFallbackImages(for files: [ChatFile]) -> [ChatImage] {
+        var images: [ChatImage] = []
+        var totalBytes = 0
+        for file in files {
+            if Task.isCancelled { return [] }
+            guard isPDF(file), !file.data.isEmpty, let document = PDFDocument(data: file.data) else { continue }
+            for image in renderPDFPageImages(document) {
+                if Task.isCancelled { return [] }
+                if totalBytes + image.data.count > maxDirectPDFImageTotalBytes { return images }
+                totalBytes += image.data.count
+                images.append(image)
+            }
+        }
+        return images
     }
 
     private static func buildPDFDirectAIFallback(
@@ -279,33 +324,18 @@ enum ImportSource {
         let safeName = normalizedFilename(filename, defaultExtension: "pdf")
         let pdfFile = ChatFile(filename: safeName, mimeType: "application/pdf", data: data)
         let embeddedText = document.map { extractFastPDFEmbeddedText($0, maxCharacters: maxAuxiliaryTextCharacters) } ?? ""
-        let pageImages = document.map { renderPDFPageImages($0) } ?? []
-
-        if preferRawFile {
-            return ImportPayload(
-                text: embeddedText,
-                images: [],
-                files: [pdfFile],
-                fallbackImages: pageImages,
-                autoDeliverToAI: true,
-                fallbackReason: reason
-            )
-        }
-        if !pageImages.isEmpty {
-            return ImportPayload(
-                text: embeddedText,
-                images: pageImages,
-                files: [],
-                fallbackImages: [],
-                autoDeliverToAI: true,
-                fallbackReason: reason
-            )
-        }
+        let attachments = PDFFallbackPolicy.resolveDirectAIFallbackAttachments(
+            pdfFile: pdfFile,
+            preferRawFile: preferRawFile,
+            renderPageImages: {
+                document.map { renderPDFPageImages($0) } ?? []
+            }
+        )
         return ImportPayload(
             text: embeddedText,
-            images: [],
-            files: [pdfFile],
-            fallbackImages: [],
+            images: attachments.images,
+            files: attachments.files,
+            fallbackImages: attachments.fallbackImages,
             autoDeliverToAI: true,
             fallbackReason: reason
         )
@@ -389,6 +419,12 @@ enum ImportSource {
             autoDeliverToAI: true,
             fallbackReason: reason
         )
+    }
+
+    private static func isPDF(_ file: ChatFile) -> Bool {
+        let trimmedMIME = file.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let type = trimmedMIME.isEmpty ? nil : UTType(mimeType: trimmedMIME)
+        return isPDF(data: file.data, type: type, filename: file.filename)
     }
 
     private static func isPDF(data: Data, type: UTType?, filename: String) -> Bool {
