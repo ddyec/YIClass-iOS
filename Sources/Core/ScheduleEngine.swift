@@ -103,11 +103,6 @@ public enum ScheduleEngine {
         guard count > 1 else { return [] }
 
         // Index (weekday, period, week) slots so non-colliding course pairs are never compared pairwise.
-        struct ConflictSlotKey: Hashable {
-            let weekday: Int
-            let period: Int
-            let week: Int
-        }
         struct PairKey: Hashable {
             let left: Int
             let right: Int
@@ -144,38 +139,92 @@ public enum ScheduleEngine {
         var result: [CourseConflict] = []
         result.reserveCapacity(orderedPairs.count)
         for pair in orderedPairs {
-            let left = pair.left
-            let right = pair.right
-            // Group by (weekday, sorted overlapping periods) and union overlapping weeks so split week segments merge cleanly.
-            var grouped: [ConflictPeriodKey: Set<Int>] = [:]
-            for a in courses[left].schedules {
-                let aPeriods = Set(a.periods)
-                let aWeeks = Set(a.weekPattern)
-                for b in courses[right].schedules where a.weekday == b.weekday {
-                    let overlapPeriods = aPeriods.intersection(b.periods).sorted()
-                    guard !overlapPeriods.isEmpty else { continue }
-                    let overlapWeeks = aWeeks.intersection(b.weekPattern)
-                    guard !overlapWeeks.isEmpty else { continue }
-                    grouped[ConflictPeriodKey(weekday: a.weekday, periods: overlapPeriods), default: []].formUnion(overlapWeeks)
-                }
+            if let conflict = makeConflict(between: courses[pair.left], and: courses[pair.right]) {
+                result.append(conflict)
             }
-            guard !grouped.isEmpty else { continue }
-            let slots = grouped
-                .map { CourseConflictSlot(weekday: $0.key.weekday, periods: $0.key.periods, weeks: $0.value.sorted()) }
-                .sorted { ($0.weekday, $0.periods.first ?? 0, $0.weeks.first ?? 0) < ($1.weekday, $1.periods.first ?? 0, $1.weeks.first ?? 0) }
-            result.append(CourseConflict(
-                firstCourseID: courses[left].id,
-                firstCourseName: courses[left].name,
-                secondCourseID: courses[right].id,
-                secondCourseName: courses[right].name,
-                slots: slots
-            ))
         }
         return result
+    }
+    public static func conflicts(forCourseID courseID: UUID, in courses: [Course]) -> [CourseConflict] {
+        let count = courses.count
+        guard count > 1,
+              let targetIndex = courses.firstIndex(where: { $0.id == courseID }) else { return [] }
+        let targetCourse = courses[targetIndex]
+        guard !targetCourse.schedules.isEmpty else { return [] }
+
+        var targetSlots = Set<ConflictSlotKey>()
+        var targetWeekdays = Set<Int>()
+        for schedule in targetCourse.schedules {
+            guard !schedule.periods.isEmpty, !schedule.weekPattern.isEmpty else { continue }
+            targetWeekdays.insert(schedule.weekday)
+            for period in schedule.periods {
+                for week in schedule.weekPattern {
+                    targetSlots.insert(ConflictSlotKey(weekday: schedule.weekday, period: period, week: week))
+                }
+            }
+        }
+        guard !targetSlots.isEmpty else { return [] }
+
+        var result: [CourseConflict] = []
+        for otherIndex in 0..<count where otherIndex != targetIndex {
+            let otherSchedules = courses[otherIndex].schedules
+            guard !otherSchedules.isEmpty else { continue }
+            var collides = false
+            outer: for schedule in otherSchedules {
+                guard targetWeekdays.contains(schedule.weekday) else { continue }
+                for period in schedule.periods {
+                    for week in schedule.weekPattern {
+                        if targetSlots.contains(ConflictSlotKey(weekday: schedule.weekday, period: period, week: week)) {
+                            collides = true
+                            break outer
+                        }
+                    }
+                }
+            }
+            guard collides else { continue }
+            let left = min(otherIndex, targetIndex)
+            let right = max(otherIndex, targetIndex)
+            if let conflict = makeConflict(between: courses[left], and: courses[right]) {
+                result.append(conflict)
+            }
+        }
+        return result
+    }
+    private static func makeConflict(between first: Course, and second: Course) -> CourseConflict? {
+        // Group by (weekday, sorted overlapping periods) and union overlapping weeks so split week segments merge cleanly.
+        var grouped: [ConflictPeriodKey: Set<Int>] = [:]
+        for a in first.schedules {
+            let aPeriods = Set(a.periods)
+            let aWeeks = Set(a.weekPattern)
+            for b in second.schedules where a.weekday == b.weekday {
+                let overlapPeriods = aPeriods.intersection(b.periods).sorted()
+                guard !overlapPeriods.isEmpty else { continue }
+                let overlapWeeks = aWeeks.intersection(b.weekPattern)
+                guard !overlapWeeks.isEmpty else { continue }
+                grouped[ConflictPeriodKey(weekday: a.weekday, periods: overlapPeriods), default: []].formUnion(overlapWeeks)
+            }
+        }
+        guard !grouped.isEmpty else { return nil }
+        let slots = grouped
+            .map { CourseConflictSlot(weekday: $0.key.weekday, periods: $0.key.periods, weeks: $0.value.sorted()) }
+            .sorted { ($0.weekday, $0.periods.first ?? 0, $0.weeks.first ?? 0) < ($1.weekday, $1.periods.first ?? 0, $1.weeks.first ?? 0) }
+        return CourseConflict(
+            firstCourseID: first.id,
+            firstCourseName: first.name,
+            secondCourseID: second.id,
+            secondCourseName: second.name,
+            slots: slots
+        )
     }
     public static func conflictCount(courses: [Course]) -> Int {
         conflicts(courses: courses).count
     }
+}
+
+private struct ConflictSlotKey: Hashable {
+    let weekday: Int
+    let period: Int
+    let week: Int
 }
 
 private struct ConflictPeriodKey: Hashable {
