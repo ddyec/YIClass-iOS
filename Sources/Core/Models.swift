@@ -252,6 +252,18 @@ public struct AppData: Codable, Equatable, Sendable {
         let table = Timetable()
         return AppData(timetables: [table], selectedID: table.id)
     }
+    public func widgetSnapshotData() -> AppData {
+        let activeTimetables = timetables.first(where: { $0.id == selectedID }).map { [$0] } ?? []
+        var projected = AppData(
+            timeProfile: timeProfile,
+            timetables: activeTimetables,
+            selectedID: selectedID,
+            todos: todos
+        )
+        projected.schemaVersion = schemaVersion
+        projected.todoSyncIssue = todoSyncIssue
+        return projected
+    }
     public func replacingTimeProfile(_ profile: TimeProfile) throws -> AppData {
         var next = self
         let oldCounts = timeProfile.counts, newCounts = profile.counts
@@ -281,6 +293,11 @@ public struct AppData: Codable, Equatable, Sendable {
         guard !timetables.isEmpty, timetables.contains(where: { $0.id == selectedID }),
               Set(timetables.map(\.id)).count == timetables.count else { throw AppFailure("课表索引无效。") }
         try timeProfile.validate()
+        if enforceScheduleLimit {
+            guard todos.count <= DayAgendaDocument.maxTodos else {
+                throw AppFailure("待办数量过多，最多支持 \(DayAgendaDocument.maxTodos) 条待办。")
+            }
+        }
         guard Set(todos.map(\.id)).count == todos.count else { throw AppFailure("待办标识重复。") }
         for todo in todos { try todo.validate() }
         for table in timetables {

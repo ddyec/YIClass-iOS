@@ -35,9 +35,12 @@ public enum AgendaOperations {
         guard additions.count + todoChanges.count + agendaChanges.count <= 100 else { throw AppFailure("每次最多修改 100 条日程或待办。") }
         guard Set(todoChanges.map(\.todoID)).count == todoChanges.count,
               Set(agendaChanges.map(\.todoID)).count == agendaChanges.count else { throw AppFailure("同一批操作不能重复修改同一待办或安排。") }
+        let upcomingLessons = additions.contains(where: { $0.nextCourseID != nil })
+            ? AssistantUpcomingCourses.nextLessonsByCourseID(table: table, profile: profile, now: now)
+            : nil
         var next = document
         for proposal in additions {
-            let todo = try proposal.materialize(now: now, table: table, profile: profile)
+            let todo = try proposal.materialize(now: now, table: table, profile: profile, upcomingLessons: upcomingLessons)
             next.todos.append(todo)
             if proposal.scheduledStart != nil || proposal.scheduledEnd != nil {
                 guard let start = proposal.scheduledStart, let end = proposal.scheduledEnd else { throw AppFailure("安排新待办时必须同时提供开始和结束时间。") }

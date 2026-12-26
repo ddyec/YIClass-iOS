@@ -23,10 +23,13 @@ enum PDFGridReader {
         var columns = Array(repeating: "", count: PDFGridLayout.columnCount)
         var other = ""
         var accumulatedCharacters = 0
+        var totalSourceCharacters = 0
+        var totalLookups = 0
         for pageIndex in 0..<document.pageCount {
             try Task.checkCancellation()
             guard let page = document.page(at: pageIndex), let text = page.string else { return nil }
-            guard text.count <= maxCharacters else { throw AppFailure(lengthLimitMessage) }
+            totalSourceCharacters += text.count
+            guard totalSourceCharacters <= maxCharacters else { throw AppFailure(lengthLimitMessage) }
             let mediaBox = page.bounds(for: .mediaBox)
             let rotation = normalizedRotation(page.rotation)
             let source = text as NSString
@@ -54,8 +57,14 @@ enum PDFGridReader {
                     return
                 }
                 guard let value,
-                      value.unicodeScalars.contains(where: { !whitespaceAndNewlines.contains($0) }),
-                      let selection = page.selection(for: range) else { return }
+                      value.unicodeScalars.contains(where: { !whitespaceAndNewlines.contains($0) }) else { return }
+                totalLookups += 1
+                if totalLookups > maxCharacters {
+                    exceededLimit = true
+                    stop.pointee = true
+                    return
+                }
+                guard let selection = page.selection(for: range) else { return }
                 let rect = canonical(selection.bounds(for: page), mediaBox: mediaBox, rotation: rotation)
                 let midX = Double(rect.midX)
                 let midY = Double(rect.midY)

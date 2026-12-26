@@ -151,7 +151,13 @@ public struct AssistantReply: Codable, Sendable {
               Set(reply.questions.map(\.title)).count == reply.questions.count,
               Set(reply.plans.map(\.title)).count == reply.plans.count else { throw AppFailure("助手方案格式不正确，请补充说明后重试。") }
         guard reply.todos.count + reply.todoChanges.count + reply.agendaChanges.count <= 100, !reply.hasTaskChanges || reply.plans.isEmpty else { throw AppFailure("请将待办与课表修改分开提交，每次最多 100 条待办。") }
-        for todo in reply.todos { _ = try todo.materialize(table: table, profile: profile) }
+        let now = Date()
+        let upcomingLessons = reply.todos.contains(where: { $0.nextCourseID != nil })
+            ? AssistantUpcomingCourses.nextLessonsByCourseID(table: table, profile: profile, now: now)
+            : nil
+        for todo in reply.todos {
+            _ = try todo.materialize(now: now, table: table, profile: profile, upcomingLessons: upcomingLessons)
+        }
         if reply.applyDirectly == true {
             guard reply.questions.isEmpty, (reply.plans.count == 1 || reply.hasTaskChanges) else { throw AppFailure("直接修改必须给出唯一且完整的课表结果。") }
         }
