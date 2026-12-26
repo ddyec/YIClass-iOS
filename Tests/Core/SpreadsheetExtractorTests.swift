@@ -894,4 +894,353 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     #expect(SpreadsheetExtractor.decodeTextPrefix(binarySlice, maxBytes: 8) == nil)
 }
 
+@Test func xlsxLargeSharedStringAndRichTextEnforceCellAndOutputBudgets() {
+    let workbook = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <sheets><sheet name="大表" sheetId="1" r:id="rId1"/></sheets>
+    </workbook>
+    """
+    let rels = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+    </Relationships>
+    """
+    let hugeShared = String(repeating: "A", count: 20_000)
+    let richMiddle = String(repeating: "B", count: SpreadsheetExtractor.maxCellCharacters + 500)
+    let sharedStrings = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <si><t>\(hugeShared)</t></si>
+      <si><r><t>PREFIX_</t></r><r><t>\(richMiddle)</t></r><r><t>_TAIL</t></r></si>
+    </sst>
+    """
+
+    var sheetRows = ""
+    // Row 1: rich text string + 80 cells without `r` attribute to verify column count cap
+    sheetRows += "<row r=\"1\"><c t=\"s\"><v>1</v></c>"
+    for col in 1..<80 {
+        sheetRows += "<c t=\"inlineStr\"><is><t>C\(col)</t></is></c>"
+    }
+    sheetRows += "</row>"
+    // Rows 2..26: 25 rows x 20 cells referencing the 20,000-char shared string (10M chars unbounded)
+    for row in 2...26 {
+        sheetRows += "<row r=\"\(row)\">"
+        for _ in 0..<20 {
+            sheetRows += "<c t=\"s\"><v>0</v></c>"
+        }
+        sheetRows += "</row>"
+    }
+    let sheet1 = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>\(sheetRows)</sheetData>
+    </worksheet>
+    """
+
+    let xlsx = makeZip(entries: [
+        ("xl/workbook.xml", Data(workbook.utf8), true),
+        ("xl/_rels/workbook.xml.rels", Data(rels.utf8), false),
+        ("xl/sharedStrings.xml", Data(sharedStrings.utf8), true),
+        ("xl/worksheets/sheet1.xml", Data(sheet1.utf8), true)
+    ])
+
+    let extracted = SpreadsheetExtractor.extract(xlsx, filename: "crafted.xlsx")
+    #expect(extracted != nil)
+    let text = extracted!
+    #expect(text.count <= SpreadsheetExtractor.maxOutputCharacters)
+    #expect(text.contains("A=PREFIX_BBBB"))
+    #expect(!text.contains("_TAIL"))
+    #expect(!text.contains("C70"))
+    let maxRunA = text.split(whereSeparator: { $0 != "A" }).map(\.count).max() ?? 0
+    #expect(maxRunA <= SpreadsheetExtractor.maxCellCharacters)
+}
+
+@Test func xlsxDuplicateSheetReferencesAreDeduplicated() {
+    var sheetDecls = ""
+    for i in 0..<40 {
+        sheetDecls += "<sheet name=\"DupSheet\(i)\" sheetId=\"\(i + 1)\" r:id=\"rId1\"/>"
+    }
+    sheetDecls += "<sheet name=\"SecondSheet\" sheetId=\"99\" r:id=\"rId2\"/>"
+
+    let workbook = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <sheets>\(sheetDecls)</sheets>
+    </workbook>
+    """
+    let rels = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+      <Relationship Id="rId2" Target="worksheets/sheet2.xml"/>
+    </Relationships>
+    """
+    let sheet1 = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>高等数学</t></is></c></row></sheetData>
+    </worksheet>
+    """
+    let sheet2 = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>大学英语</t></is></c></row></sheetData>
+    </worksheet>
+    """
+
+    let xlsx = makeZip(entries: [
+        ("xl/workbook.xml", Data(workbook.utf8), true),
+        ("xl/_rels/workbook.xml.rels", Data(rels.utf8), false),
+        ("xl/worksheets/sheet1.xml", Data(sheet1.utf8), true),
+        ("xl/worksheets/sheet2.xml", Data(sheet2.utf8), true)
+    ])
+
+    let extracted = SpreadsheetExtractor.extract(xlsx, filename: "dupsheets.xlsx")
+    #expect(extracted != nil)
+    let text = extracted!
+    #expect(text.contains("[工作表: DupSheet0]"))
+    #expect(!text.contains("[工作表: DupSheet1]"))
+    #expect(text.contains("[工作表: SecondSheet]"))
+    #expect(text.components(separatedBy: "高等数学").count - 1 == 1)
+    #expect(text.components(separatedBy: "大学英语").count - 1 == 1)
+}
+
+@Test func biff8DuplicateBoundSheetsAndRepeatedLargeLabelSSTEnforceBudgets() {
+    func u16(_ v: UInt16) -> Data { Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)]) }
+    func u32(_ v: UInt32) -> Data {
+        Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)])
+    }
+    func biffRecord(_ id: UInt16, _ payload: Data) -> Data {
+        var d = Data()
+        d.append(u16(id))
+        d.append(u16(UInt16(payload.count)))
+        d.append(payload)
+        return d
+    }
+    func utf16LE(_ s: String) -> Data {
+        var d = Data()
+        for unit in s.utf16 { d.append(u16(unit)) }
+        return d
+    }
+    func biff8SSTString(_ s: String) -> Data {
+        var d = Data()
+        d.append(u16(UInt16(s.utf16.count)))
+        d.append(0x01)
+        d.append(utf16LE(s))
+        return d
+    }
+
+    var bofGlobal = Data()
+    bofGlobal.append(u16(0x0600))
+    bofGlobal.append(u16(0x0005))
+    bofGlobal.append(Data(count: 12))
+    let globalsPrefix = biffRecord(0x0809, bofGlobal)
+
+    // SST string 0: 10,000 'X' chars split across SST (6,000) + CONTINUE (4,000)
+    // SST string 1: "课表对齐校验" placed right after in CONTINUE to verify stream alignment after capping
+    let part1Count = 6_000
+    let part2Count = 4_000
+    var sstPayload = Data()
+    sstPayload.append(u32(101))
+    sstPayload.append(u32(2))
+    sstPayload.append(u16(UInt16(part1Count + part2Count)))
+    sstPayload.append(0x00) // Latin-1
+    sstPayload.append(Data(repeating: 0x58, count: part1Count))
+
+    var contPayload = Data()
+    contPayload.append(0x00) // CONTINUE compression flag: Latin-1
+    contPayload.append(Data(repeating: 0x58, count: part2Count))
+    contPayload.append(biff8SSTString("课表对齐校验"))
+
+    let sstRec = biffRecord(0x00FC, sstPayload)
+    let contRec = biffRecord(0x003C, contPayload)
+    let eofRec = biffRecord(0x000A, Data())
+
+    // 20 duplicate BOUNDSHEET records pointing to the same worksheet offset
+    let duplicateCount = 20
+    func makeBoundSheetBody(name: String, offset: UInt32) -> Data {
+        var body = Data()
+        body.append(u32(offset))
+        body.append(0x00)
+        body.append(0x00)
+        body.append(UInt8(name.utf16.count))
+        body.append(0x01)
+        body.append(utf16LE(name))
+        return body
+    }
+
+    var bsRecordsPlaceholder = Data()
+    for i in 0..<duplicateCount {
+        bsRecordsPlaceholder.append(biffRecord(0x0085, makeBoundSheetBody(name: "表\(i)", offset: 0)))
+    }
+    let sheetOffset = UInt32(globalsPrefix.count + bsRecordsPlaceholder.count + sstRec.count + contRec.count + eofRec.count)
+
+    var workbook = Data()
+    workbook.append(globalsPrefix)
+    for i in 0..<duplicateCount {
+        workbook.append(biffRecord(0x0085, makeBoundSheetBody(name: "表\(i)", offset: sheetOffset)))
+    }
+    workbook.append(sstRec)
+    workbook.append(contRec)
+    workbook.append(eofRec)
+
+    // Worksheet substream
+    var bofSheet = Data()
+    bofSheet.append(u16(0x0600))
+    bofSheet.append(u16(0x0010))
+    bofSheet.append(Data(count: 12))
+    workbook.append(biffRecord(0x0809, bofSheet))
+
+    func labelSST(row: UInt16, col: UInt16, idx: UInt32) -> Data {
+        var p = Data()
+        p.append(u16(row)); p.append(u16(col)); p.append(u16(0)); p.append(u32(idx))
+        return biffRecord(0x00FD, p)
+    }
+    workbook.append(labelSST(row: 0, col: 0, idx: 1))
+    for row: UInt16 in 1...50 {
+        for col: UInt16 in 0..<2 {
+            workbook.append(labelSST(row: row, col: col, idx: 0))
+        }
+    }
+    workbook.append(eofRec)
+
+    let sectorSize = 512
+    let wbPaddedSize = max(4096, ((workbook.count + sectorSize - 1) / sectorSize) * sectorSize)
+    let wbSectorCount = wbPaddedSize / sectorSize
+
+    var header = Data(count: sectorSize)
+    header.replaceSubrange(0..<8, with: [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+    header.replaceSubrange(24..<26, with: u16(0x003E))
+    header.replaceSubrange(26..<28, with: u16(0x0003))
+    header.replaceSubrange(28..<30, with: u16(0xFFFE))
+    header.replaceSubrange(30..<32, with: u16(9))
+    header.replaceSubrange(32..<34, with: u16(6))
+    header.replaceSubrange(44..<48, with: u32(1))
+    header.replaceSubrange(48..<52, with: u32(1))
+    header.replaceSubrange(56..<60, with: u32(4096))
+    header.replaceSubrange(60..<64, with: u32(0xFFFFFFFE))
+    header.replaceSubrange(64..<68, with: u32(0))
+    header.replaceSubrange(68..<72, with: u32(0xFFFFFFFE))
+    header.replaceSubrange(72..<76, with: u32(0))
+    for i in 0..<109 {
+        header.replaceSubrange((76 + i * 4)..<(80 + i * 4), with: u32(i == 0 ? 0 : 0xFFFFFFFF))
+    }
+
+    var fatSector = Data(count: sectorSize)
+    for i in 0..<(sectorSize / 4) {
+        let entry: UInt32
+        if i == 0 { entry = 0xFFFFFFFD }
+        else if i == 1 { entry = 0xFFFFFFFE }
+        else if i >= 2 && i < 2 + wbSectorCount - 1 { entry = UInt32(i + 1) }
+        else if i == 2 + wbSectorCount - 1 { entry = 0xFFFFFFFE }
+        else { entry = 0xFFFFFFFF }
+        fatSector.replaceSubrange((i * 4)..<(i * 4 + 4), with: u32(entry))
+    }
+
+    var dirSector = Data(count: sectorSize)
+    func writeDirEntry(slot: Int, name: String, objectType: UInt8, startSector: UInt32, size: UInt32) {
+        let off = slot * 128
+        let nameBytes = utf16LE(name) + Data([0, 0])
+        dirSector.replaceSubrange(off..<(off + nameBytes.count), with: nameBytes)
+        dirSector.replaceSubrange((off + 64)..<(off + 66), with: u16(UInt16(nameBytes.count)))
+        dirSector[off + 66] = objectType
+        dirSector.replaceSubrange((off + 116)..<(off + 120), with: u32(startSector))
+        dirSector.replaceSubrange((off + 120)..<(off + 124), with: u32(size))
+    }
+    writeDirEntry(slot: 0, name: "Root Entry", objectType: 5, startSector: 0xFFFFFFFE, size: 0)
+    writeDirEntry(slot: 1, name: "Workbook", objectType: 2, startSector: 2, size: UInt32(workbook.count))
+
+    var wbSectors = workbook
+    wbSectors.append(Data(count: wbPaddedSize - workbook.count))
+
+    var oleFile = Data()
+    oleFile.append(header)
+    oleFile.append(fatSector)
+    oleFile.append(dirSector)
+    oleFile.append(wbSectors)
+
+    let extracted = SpreadsheetExtractor.extract(oleFile, filename: "crafted.xls")
+    #expect(extracted != nil)
+    let text = extracted!
+    #expect(text.count <= SpreadsheetExtractor.maxOutputCharacters)
+    #expect(text.contains("[工作表: 表0]"))
+    #expect(!text.contains("[工作表: 表1]"))
+    #expect(text.contains("A=课表对齐校验"))
+    let maxRunX = text.split(whereSeparator: { $0 != "X" }).map(\.count).max() ?? 0
+    #expect(maxRunX <= SpreadsheetExtractor.maxCellCharacters)
+}
+
+@Test func spreadsheetMLHTMLAndCSVEnforceOutputBudgets() {
+    let chunk = String(repeating: "M", count: 3_000)
+    var xmlRows = ""
+    for _ in 0..<50 {
+        xmlRows += "<Row><Cell><Data ss:Type=\"String\">\(chunk)</Data></Cell></Row>"
+    }
+    let xmlXLS = """
+    <?xml version="1.0"?>
+    <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+      <Worksheet ss:Name="超长表"><Table>\(xmlRows)</Table></Worksheet>
+    </Workbook>
+    """
+    let fromXML = SpreadsheetExtractor.extract(Data(xmlXLS.utf8), filename: "large.xls")
+    #expect(fromXML != nil)
+    #expect(fromXML!.contains("[工作表: 超长表]"))
+    #expect(fromXML!.count <= SpreadsheetExtractor.maxOutputCharacters)
+
+    let htmlChunk = String(repeating: "H", count: 3_000)
+    var htmlRows = ""
+    for _ in 0..<50 {
+        htmlRows += "<tr><td>\(htmlChunk)</td></tr>"
+    }
+    let html = "<html><body><table>\(htmlRows)</table></body></html>"
+    let fromHTML = SpreadsheetExtractor.extract(Data(html.utf8), filename: "large.xls")
+    #expect(fromHTML != nil)
+    #expect(fromHTML!.contains("行1: A=HHHH"))
+    #expect(fromHTML!.count <= SpreadsheetExtractor.maxOutputCharacters)
+
+    let csvChunk = String(repeating: "C", count: 3_000)
+    let csv = Array(repeating: csvChunk, count: 50).joined(separator: "\n")
+    let fromCSV = SpreadsheetExtractor.extract(Data(csv.utf8), filename: "large.csv")
+    #expect(fromCSV != nil)
+    #expect(fromCSV!.contains("行1: A=CCCC"))
+    #expect(fromCSV!.count <= SpreadsheetExtractor.maxOutputCharacters)
+}
+
+@Test func delimitedQuotesPastMaxColumnCountDoNotCorruptSubsequentRows() {
+    let first64 = (1...64).map { "C\($0)" }
+    // Column 65 is an unquoted field containing a quote (`foo"bar`), followed by a second row.
+    // Column 66 is a legitimately quoted field containing a newline to verify quoted overflow still works.
+    let row1 = (first64 + ["foo\"bar", "\"ignored\nquoted\""]).joined(separator: ",")
+    let row2 = "高等数学,大学英语"
+    let csv = "\(row1)\n\(row2)"
+
+    let extracted = SpreadsheetExtractor.extract(Data(csv.utf8), filename: "wide.csv")
+    #expect(extracted != nil)
+    let text = extracted!
+    #expect(text.contains("行1: A=C1"))
+    #expect(text.contains("行2: A=高等数学 | B=大学英语"))
+}
+
+@Test func cleanCellValueTrimsLeadingWhitespaceBeforeTruncatingToBudget() {
+    // Construct a CSV that leaves only a small remaining output budget for the final cell,
+    // where that cell starts with leading whitespace before real text.
+    let fillerCell = String(repeating: "X", count: SpreadsheetExtractor.maxCellCharacters)
+    var rows: [String] = []
+    // Each row "行N: A=<4096 Xs>" is ~4105 chars; 24 rows consume ~98,520 chars, leaving ~1,480 chars.
+    for _ in 0..<24 {
+        rows.append(fillerCell)
+    }
+    let prefixPadding = String(repeating: " ", count: 1_500)
+    rows.append("\(prefixPadding)高等数学")
+    let csv = rows.joined(separator: "\n")
+
+    let extracted = SpreadsheetExtractor.extract(Data(csv.utf8), filename: "leading_ws.csv")
+    #expect(extracted != nil)
+    let text = extracted!
+    #expect(text.count <= SpreadsheetExtractor.maxOutputCharacters)
+    #expect(text.contains("行25: A=高等数学"))
+}
+
 
