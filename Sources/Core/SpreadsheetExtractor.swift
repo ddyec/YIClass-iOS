@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
 #if canImport(Compression)
 import Compression
 #endif
@@ -713,6 +716,8 @@ public enum SpreadsheetExtractor {
     // MARK: - Legacy Binary OLE2 .xls (CFBF + BIFF8 / BIFF5)
 
     private static let maxOLEStreamBytes = 32_000_000
+    private static let maxOLEFATEntries = 1_048_576
+    private static let maxOLEDIFATSectors = 256
     private static let maxBIFFSharedStrings = 200_000
     private static let cfbfEndOfChain: UInt32 = 0xFFFFFFFE
     private static let cfbfFreeSect: UInt32 = 0xFFFFFFFF
@@ -728,7 +733,7 @@ public enum SpreadsheetExtractor {
         guard data.count >= 512,
               let sectorShift = readUInt16LE(data, at: 30),
               let miniSectorShift = readUInt16LE(data, at: 32),
-              sectorShift >= 9, sectorShift <= 16,
+              sectorShift == 9 || sectorShift == 12,
               miniSectorShift >= 4, miniSectorShift <= sectorShift,
               let firstDirSector = readUInt32LE(data, at: 48),
               let miniStreamCutoff = readUInt32LE(data, at: 56),
@@ -743,41 +748,62 @@ public enum SpreadsheetExtractor {
         let miniSectorSize = 1 << Int(miniSectorShift)
         guard data.count >= sectorSize else { return nil }
 
+        let entriesPerFATSector = sectorSize / 4
+        let maxPhysicalSectors = (data.count - sectorSize) / sectorSize
+        guard maxPhysicalSectors > 0 else { return nil }
+        let maxFATSectors = maxOLEFATEntries / entriesPerFATSector
+        let fatSectorLimit = min(maxPhysicalSectors, maxFATSectors)
+        guard Int(numDIFATSectors) <= min(maxPhysicalSectors, maxOLEDIFATSectors) else { return nil }
+
         // 1. Collect FAT sector indices from header DIFAT (109 entries) + chained DIFAT sectors.
         var fatSectorIDs: [UInt32] = []
-        fatSectorIDs.reserveCapacity(128)
+        fatSectorIDs.reserveCapacity(min(128, fatSectorLimit))
+        var seenFATSectors = Set<UInt32>()
+        seenFATSectors.reserveCapacity(min(128, fatSectorLimit))
+
+        func appendFATSector(_ id: UInt32) -> Bool {
+            guard id < cfbfSpecialStart else { return true }
+            guard Int(id) < maxPhysicalSectors else { return false }
+            guard fatSectorIDs.count < fatSectorLimit else { return false }
+            guard seenFATSectors.insert(id).inserted else { return false }
+            fatSectorIDs.append(id)
+            return true
+        }
+
         for i in 0..<109 {
-            guard let id = readUInt32LE(data, at: 76 + i * 4) else { break }
-            if id < cfbfSpecialStart {
-                fatSectorIDs.append(id)
+            guard let id = readUInt32LE(data, at: 76 + i * 4), appendFATSector(id) else {
+                return nil
             }
         }
         var difatSector = firstDIFATSector
         var difatVisited = Set<UInt32>()
-        let difatLimit = min(Int(numDIFATSectors), 256)
-        let entriesPerDIFAT = (sectorSize / 4) - 1
-        for _ in 0..<difatLimit {
-            guard difatSector < cfbfSpecialStart, !difatVisited.contains(difatSector) else { break }
-            difatVisited.insert(difatSector)
+        let entriesPerDIFAT = entriesPerFATSector - 1
+        for _ in 0..<Int(numDIFATSectors) {
+            guard difatSector < cfbfSpecialStart else { break }
+            guard Int(difatSector) < maxPhysicalSectors, difatVisited.insert(difatSector).inserted else {
+                return nil
+            }
             let base = (Int(difatSector) + 1) * sectorSize
-            guard base >= 0, base + sectorSize <= data.count else { break }
             for i in 0..<entriesPerDIFAT {
-                if let id = readUInt32LE(data, at: base + i * 4), id < cfbfSpecialStart {
-                    fatSectorIDs.append(id)
+                guard let id = readUInt32LE(data, at: base + i * 4), appendFATSector(id) else {
+                    return nil
                 }
             }
-            guard let next = readUInt32LE(data, at: base + entriesPerDIFAT * 4) else { break }
+            guard let next = readUInt32LE(data, at: base + entriesPerDIFAT * 4) else { return nil }
             difatSector = next
         }
         guard !fatSectorIDs.isEmpty else { return nil }
 
+        let (totalFATEntries, overflow) = fatSectorIDs.count.multipliedReportingOverflow(by: entriesPerFATSector)
+        guard !overflow, totalFATEntries <= maxOLEFATEntries else { return nil }
+
         // 2. Build FAT table.
         var fat: [UInt32] = []
-        fat.reserveCapacity(fatSectorIDs.count * (sectorSize / 4))
+        fat.reserveCapacity(totalFATEntries)
         for sectorID in fatSectorIDs {
             let base = (Int(sectorID) + 1) * sectorSize
-            guard base >= 0, base + sectorSize <= data.count else { continue }
-            for i in 0..<(sectorSize / 4) {
+            guard base >= 0, base + sectorSize <= data.count else { return nil }
+            for i in 0..<entriesPerFATSector {
                 fat.append(readUInt32LE(data, at: base + i * 4) ?? cfbfFreeSect)
             }
         }
