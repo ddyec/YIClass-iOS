@@ -228,6 +228,47 @@ private func course(_ name: String = "数学", day: Int = 1, periods: [Int] = [1
     #expect(try TimetableTransfer.decode(exported).table.courses == table.courses)
 }
 
+@Test func pdfImporterScalesLinearlyNearMaxSourceCharacters() throws {
+    let courseCount = 300
+    let anchorCount = 3_000
+    var entries: [String] = []
+    entries.reserveCapacity(anchorCount)
+    for index in 0..<anchorCount {
+        let courseID = String(format: "%03d", index % courseCount)
+        if index.isMultiple(of: 2) {
+            entries.append("(1节)1-16周/教学班:高等数学微积分进阶课程\(courseID)-0001/场地:致明楼多媒体教室\(courseID)/教师:张老师,李老师")
+        } else {
+            entries.append("(3-4节)1-16周(单)/教学班:高等数学微积分进阶课程\(courseID)-0001/场地:致明楼多媒体教室\(courseID)/教师:张老师,李老师")
+        }
+    }
+    let denseColumn = entries.joined(separator: "\n")
+    let document = PDFGridDocument(columns: [denseColumn, "", "", "", "", "", ""], otherCourses: "")
+    #expect(document.source.count > 180_000)
+    #expect(document.source.count <= PDFTimetableImporter.maxSourceCharacters)
+
+    var parsed: Timetable?
+    let elapsed = try ContinuousClock().measure {
+        parsed = try PDFTimetableImporter.parse(document, template: Timetable(totalWeeks: 20, showWeekend: false), profile: .standard)
+    }
+
+    let table = try #require(parsed)
+    #expect(table.courses.count == courseCount)
+    #expect(table.courses.flatMap(\.schedules).count == anchorCount)
+    #expect(table.showWeekend == false)
+
+    let firstCourse = try #require(table.courses.first { $0.name == "高等数学微积分进阶课程000" })
+    #expect(firstCourse.location == "致明楼多媒体教室000")
+    #expect(firstCourse.teacher == "张老师,李老师")
+    #expect(firstCourse.schedules.count == anchorCount / courseCount)
+    #expect(firstCourse.schedules.allSatisfy { $0.weekday == 1 && $0.periods == [1] && $0.weekPattern == Array(1...16) })
+
+    let secondCourse = try #require(table.courses.first { $0.name == "高等数学微积分进阶课程001" })
+    #expect(secondCourse.schedules.count == anchorCount / courseCount)
+    #expect(secondCourse.schedules.allSatisfy { $0.weekday == 1 && $0.periods == [3, 4] && $0.weekPattern == [1, 3, 5, 7, 9, 11, 13, 15] })
+
+    #expect(elapsed < .seconds(5))
+}
+
 @Test func AIUnscheduledCoursesAndNewIDsSurvivePreview() throws {
     let json = #"{"message":"导入预览","questions":[],"plans":[{"title":"课表","explanation":"未排时间的课程单独保留","courses":[{"name":"军事理论","teacher":"测试教师","schedules":[],"unscheduledWeeks":[1,2,3]}]}]}"#
     let reply = try AssistantReply.parse(json, table: Timetable(), profile: .standard)

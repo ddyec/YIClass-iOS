@@ -153,6 +153,16 @@ public enum PDFTimetableImporter {
     private static func capture(_ match: NSTextCheckingResult, _ group: Int, _ text: String) -> String {
         guard let range = Range(match.range(at: group), in: text) else { return "" }; return String(text[range])
     }
+    private static func capture(_ match: NSTextCheckingResult, _ group: Int, _ nsText: NSString) -> String {
+        guard group >= 0, group < match.numberOfRanges else { return "" }
+        let range = match.range(at: group)
+        guard range.location != NSNotFound,
+              range.location >= 0,
+              range.length >= 0,
+              range.location <= nsText.length,
+              range.length <= nsText.length - range.location else { return "" }
+        return nsText.substring(with: range)
+    }
     private static func field(_ regex: NSRegularExpression, in text: String) -> String {
         guard let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return "" }
         return capture(match, 1, text)
@@ -167,15 +177,16 @@ public enum PDFTimetableImporter {
         var courseIndices: [CourseKey: Int] = [:]
         for (day, raw) in document.columns.enumerated() {
             let text = raw.precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace }
-            let anchors = matches(anchorRegex, text)
-            let allPeriodMarkers = matches(periodMarkerRegex, text)
-            guard anchors.count == allPeriodMarkers.count else { throw AppFailure("PDF 中有无法识别的周次，请使用 AI 补充核对。") }
             let nsText = text as NSString
+            let fullRange = NSRange(location: 0, length: nsText.length)
+            let anchors = anchorRegex.matches(in: text, range: fullRange)
+            let allPeriodMarkers = periodMarkerRegex.matches(in: text, range: fullRange)
+            guard anchors.count == allPeriodMarkers.count else { throw AppFailure("PDF 中有无法识别的周次，请使用 AI 补充核对。") }
             for (index, match) in anchors.enumerated() {
-                let first = Int(capture(match, 1, text)) ?? 0
-                let last = Int(capture(match, 2, text)) ?? first
+                let first = Int(capture(match, 1, nsText)) ?? 0
+                let last = Int(capture(match, 2, nsText)) ?? first
                 guard first >= 1, last >= first, last <= profile.periods.count else { throw AppFailure("PDF 节次超出当前设置，请先增加每日课节数。") }
-                let weekText = capture(match, 3, text)
+                let weekText = capture(match, 3, nsText)
                 let weeks = try parseWeeks(weekText, totalWeeks: template.totalWeeks)
                 let start = match.range.location
                 let end = index + 1 < anchors.count ? anchors[index + 1].range.location : nsText.length
