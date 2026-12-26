@@ -17,6 +17,7 @@ public enum SpreadsheetExtractor {
     private static let maxZipEntryBytes = 8_000_000
     private static let maxTotalUncompressedBytes = 16_000_000
     private static let maxColumnCount = 64
+    private static let maxRowCount = 1_048_576
 
     /// Decodes UTF-8 (with optional BOM), UTF-16, or GB18030 text.
     public static func decodeText(_ data: Data) -> String? {
@@ -102,7 +103,8 @@ public enum SpreadsheetExtractor {
         return String(text.prefix(maxOutputCharacters))
     }
 
-    private static func columnLabel(for index: Int) -> String {
+    private static func columnLabel(for index: Int) -> String? {
+        guard index >= 0 && index < maxColumnCount else { return nil }
         var n = index + 1
         var chars: [Character] = []
         while n > 0 {
@@ -152,9 +154,10 @@ public enum SpreadsheetExtractor {
             let renderedCells = row.cells
                 .sorted { $0.column < $1.column }
                 .compactMap { cell -> String? in
+                    guard let label = columnLabel(for: cell.column) else { return nil }
                     let cleaned = cleanCellValue(cell.value)
                     guard !cleaned.isEmpty else { return nil }
-                    return "\(columnLabel(for: cell.column))=\(cleaned)"
+                    return "\(label)=\(cleaned)"
                 }
             if !renderedCells.isEmpty {
                 lines.append("行\(row.rowNumber): " + renderedCells.joined(separator: " | "))
@@ -422,10 +425,11 @@ public enum SpreadsheetExtractor {
             let sharedStrings: [String]
             var rows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
             var currentRowNumber = 0
+            var currentRowValid = false
             var currentRowCells: [(column: Int, value: String)] = []
             var nextColumn = 0
             var inCell = false
-            var cellColumn = 0
+            var cellColumn: Int?
             var cellType = ""
             var capturingValue = false
             var valueBuffer = ""
@@ -436,20 +440,54 @@ public enum SpreadsheetExtractor {
                 let local = elementName.split(separator: ":").last.map(String.init) ?? elementName
                 switch local {
                 case "row":
-                    currentRowNumber = attributes["r"].flatMap(Int.init) ?? (currentRowNumber + 1)
+                    if let rawRow = attributes["r"] {
+                        if let parsed = Int(rawRow), (1...SpreadsheetExtractor.maxRowCount).contains(parsed) {
+                            currentRowNumber = parsed
+                            currentRowValid = true
+                        } else {
+                            currentRowValid = false
+                            if let parsed = Int(rawRow), parsed > SpreadsheetExtractor.maxRowCount {
+                                currentRowNumber = SpreadsheetExtractor.maxRowCount
+                            }
+                        }
+                    } else if currentRowNumber < SpreadsheetExtractor.maxRowCount {
+                        currentRowNumber += 1
+                        currentRowValid = true
+                    } else {
+                        currentRowValid = false
+                    }
                     currentRowCells = []
                     nextColumn = 0
+                    inCell = false
+                    cellColumn = nil
+                    capturingValue = false
+                    valueBuffer = ""
                 case "c":
-                    inCell = true
                     cellType = attributes["t"] ?? ""
-                    if let ref = attributes["r"], let col = SpreadsheetExtractor.columnIndex(fromCellRef: ref) {
-                        cellColumn = col
-                        nextColumn = col + 1
-                    } else {
+                    capturingValue = false
+                    valueBuffer = ""
+                    guard currentRowValid else {
+                        inCell = false
+                        cellColumn = nil
+                        return
+                    }
+                    if let ref = attributes["r"] {
+                        if let col = SpreadsheetExtractor.columnIndex(fromCellRef: ref) {
+                            cellColumn = col
+                            nextColumn = col + 1
+                            inCell = true
+                        } else {
+                            cellColumn = nil
+                            inCell = false
+                        }
+                    } else if nextColumn < SpreadsheetExtractor.maxColumnCount {
                         cellColumn = nextColumn
                         nextColumn += 1
+                        inCell = true
+                    } else {
+                        cellColumn = nil
+                        inCell = false
                     }
-                    valueBuffer = ""
                 case "v", "t":
                     if inCell { capturingValue = true }
                 default:
@@ -467,24 +505,30 @@ public enum SpreadsheetExtractor {
                 case "v", "t":
                     capturingValue = false
                 case "c":
+                    if inCell, let col = cellColumn {
+                        let resolved: String
+                        if cellType == "s", let idx = Int(valueBuffer.trimmingCharacters(in: .whitespacesAndNewlines)),
+                           idx >= 0, idx < sharedStrings.count {
+                            resolved = sharedStrings[idx]
+                        } else if cellType == "b" {
+                            resolved = valueBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == "1" ? "TRUE" : "FALSE"
+                        } else {
+                            resolved = valueBuffer
+                        }
+                        if !resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            currentRowCells.append((col, resolved))
+                        }
+                    }
                     inCell = false
-                    let resolved: String
-                    if cellType == "s", let idx = Int(valueBuffer.trimmingCharacters(in: .whitespacesAndNewlines)),
-                       idx >= 0, idx < sharedStrings.count {
-                        resolved = sharedStrings[idx]
-                    } else if cellType == "b" {
-                        resolved = valueBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == "1" ? "TRUE" : "FALSE"
-                    } else {
-                        resolved = valueBuffer
-                    }
-                    if !resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        currentRowCells.append((cellColumn, resolved))
-                    }
+                    cellColumn = nil
+                    capturingValue = false
                     valueBuffer = ""
                 case "row":
-                    if !currentRowCells.isEmpty {
+                    if currentRowValid && !currentRowCells.isEmpty {
                         rows.append((currentRowNumber, currentRowCells))
                     }
+                    currentRowValid = false
+                    currentRowCells = []
                 default:
                     break
                 }
@@ -505,9 +549,10 @@ public enum SpreadsheetExtractor {
             var currentSheetName: String?
             var currentRows: [(rowNumber: Int, cells: [(column: Int, value: String)])] = []
             var currentRowNumber = 0
+            var currentRowValid = false
             var currentRowCells: [(column: Int, value: String)] = []
             var nextColumn = 0
-            var currentColumn = 0
+            var currentColumn: Int?
             var inData = false
             var buffer = ""
 
@@ -518,25 +563,54 @@ public enum SpreadsheetExtractor {
                     currentSheetName = attributes["ss:Name"] ?? attributes["Name"]
                     currentRows = []
                     currentRowNumber = 0
+                    currentRowValid = false
                 case "Row":
-                    if let idx = (attributes["ss:Index"] ?? attributes["Index"]).flatMap(Int.init) {
-                        currentRowNumber = idx
-                    } else {
+                    if let rawIndex = attributes["ss:Index"] ?? attributes["Index"] {
+                        if let idx = Int(rawIndex), (1...SpreadsheetExtractor.maxRowCount).contains(idx) {
+                            currentRowNumber = idx
+                            currentRowValid = true
+                        } else {
+                            currentRowValid = false
+                            if let idx = Int(rawIndex), idx > SpreadsheetExtractor.maxRowCount {
+                                currentRowNumber = SpreadsheetExtractor.maxRowCount
+                            }
+                        }
+                    } else if currentRowNumber < SpreadsheetExtractor.maxRowCount {
                         currentRowNumber += 1
+                        currentRowValid = true
+                    } else {
+                        currentRowValid = false
                     }
                     currentRowCells = []
                     nextColumn = 0
+                    currentColumn = nil
+                    inData = false
+                    buffer = ""
                 case "Cell":
-                    if let idx = (attributes["ss:Index"] ?? attributes["Index"]).flatMap(Int.init), idx >= 1 {
-                        currentColumn = idx - 1
-                        nextColumn = idx
-                    } else {
+                    inData = false
+                    buffer = ""
+                    guard currentRowValid else {
+                        currentColumn = nil
+                        return
+                    }
+                    if let rawIndex = attributes["ss:Index"] ?? attributes["Index"] {
+                        if let idx = Int(rawIndex), (1...SpreadsheetExtractor.maxColumnCount).contains(idx) {
+                            currentColumn = idx - 1
+                            nextColumn = idx
+                        } else {
+                            currentColumn = nil
+                            if let idx = Int(rawIndex), idx > SpreadsheetExtractor.maxColumnCount {
+                                nextColumn = SpreadsheetExtractor.maxColumnCount
+                            }
+                        }
+                    } else if nextColumn < SpreadsheetExtractor.maxColumnCount {
                         currentColumn = nextColumn
                         nextColumn += 1
+                    } else {
+                        currentColumn = nil
                     }
-                    buffer = ""
                 case "Data":
-                    inData = true
+                    inData = currentRowValid && currentColumn != nil
                     buffer = ""
                 default:
                     break
@@ -552,13 +626,21 @@ public enum SpreadsheetExtractor {
                 switch local {
                 case "Data":
                     inData = false
-                    if !buffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        currentRowCells.append((currentColumn, buffer))
+                    if currentRowValid, let col = currentColumn,
+                       !buffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        currentRowCells.append((col, buffer))
                     }
+                    buffer = ""
+                case "Cell":
+                    currentColumn = nil
+                    inData = false
+                    buffer = ""
                 case "Row":
-                    if !currentRowCells.isEmpty {
+                    if currentRowValid && !currentRowCells.isEmpty {
                         currentRows.append((currentRowNumber, currentRowCells))
                     }
+                    currentRowValid = false
+                    currentRowCells = []
                 case "Worksheet":
                     if !currentRows.isEmpty {
                         sheets.append((currentSheetName, currentRows))

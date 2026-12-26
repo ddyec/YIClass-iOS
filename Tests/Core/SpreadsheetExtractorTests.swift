@@ -213,6 +213,134 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     #expect(SpreadsheetExtractor.extract(ole2, filename: "legacy.xls") == nil)
 }
 
+@Test func spreadsheetExtractorHandlesOutOfRangeXMLRowAndColumnIndicesWithoutOverflow() {
+    // 1. OOXML .xlsx with Int.max, zero, negative, non-numeric, and maxRowCount rows followed by unindexed rows,
+    // plus boundary column BL (64) followed by an unindexed cell and out-of-range cell reference.
+    let workbook = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <sheets><sheet name="边界测试" sheetId="1" r:id="rId1"/></sheets>
+    </workbook>
+    """
+    let rels = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+    </Relationships>
+    """
+    let sheet1 = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>
+        <row r="9223372036854775807">
+          <c r="A1" t="inlineStr"><is><t>OverflowRow</t></is></c>
+        </row>
+        <row>
+          <c r="A2" t="inlineStr"><is><t>AfterOverflowRow</t></is></c>
+        </row>
+        <row r="0">
+          <c r="A1" t="inlineStr"><is><t>ZeroRow</t></is></c>
+        </row>
+        <row r="-5">
+          <c r="A1" t="inlineStr"><is><t>NegativeRow</t></is></c>
+        </row>
+        <row r="abc">
+          <c r="A1" t="inlineStr"><is><t>NonNumericRow</t></is></c>
+        </row>
+        <row r="1">
+          <c r="A1" t="inlineStr"><is><t>正常课程</t></is></c>
+          <c r="BL1" t="inlineStr"><is><t>第64列</t></is></c>
+          <c t="inlineStr"><is><t>第65列越界</t></is></c>
+          <c r="BM1" t="inlineStr"><is><t>显式越界列</t></is></c>
+        </row>
+        <row r="1048576">
+          <c r="A1048576" t="inlineStr"><is><t>最大有效行</t></is></c>
+        </row>
+        <row>
+          <c r="A1" t="inlineStr"><is><t>超出最大行后未索引</t></is></c>
+        </row>
+      </sheetData>
+    </worksheet>
+    """
+
+    let xlsx = makeZip(entries: [
+        ("xl/workbook.xml", Data(workbook.utf8), true),
+        ("xl/_rels/workbook.xml.rels", Data(rels.utf8), false),
+        ("xl/worksheets/sheet1.xml", Data(sheet1.utf8), true)
+    ])
+
+    let extractedXLSX = SpreadsheetExtractor.extract(xlsx, filename: "overflow.xlsx")
+    #expect(extractedXLSX != nil)
+    #expect(extractedXLSX!.contains("[工作表: 边界测试]"))
+    #expect(extractedXLSX!.contains("行1: A=正常课程 | BL=第64列"))
+    #expect(extractedXLSX!.contains("行1048576: A=最大有效行"))
+    #expect(!extractedXLSX!.contains("OverflowRow"))
+    #expect(!extractedXLSX!.contains("ZeroRow"))
+    #expect(!extractedXLSX!.contains("NegativeRow"))
+    #expect(!extractedXLSX!.contains("第65列越界"))
+    #expect(!extractedXLSX!.contains("显式越界列"))
+    #expect(!extractedXLSX!.contains("超出最大行后未索引"))
+
+    // 2. SpreadsheetML .xls with Int.max, zero, negative, non-numeric, and boundary Row/Cell ss:Index values
+    // followed by unindexed Row/Cell elements and subsequent valid cells.
+    let xmlXLS = """
+    <?xml version="1.0"?>
+    <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+      <Worksheet ss:Name="边界XML">
+        <Table>
+          <Row ss:Index="9223372036854775807">
+            <Cell><Data ss:Type="String">OverflowRow</Data></Cell>
+          </Row>
+          <Row>
+            <Cell><Data ss:Type="String">AfterOverflowRow</Data></Cell>
+          </Row>
+          <Row ss:Index="0">
+            <Cell><Data ss:Type="String">ZeroRow</Data></Cell>
+          </Row>
+          <Row ss:Index="-3">
+            <Cell><Data ss:Type="String">NegativeRow</Data></Cell>
+          </Row>
+          <Row ss:Index="1">
+            <Cell ss:Index="9223372036854775807"><Data ss:Type="String">OverflowCell</Data></Cell>
+            <Cell><Data ss:Type="String">AfterOverflowCell</Data></Cell>
+            <Cell ss:Index="0"><Data ss:Type="String">ZeroCell</Data></Cell>
+            <Cell ss:Index="-2"><Data ss:Type="String">NegativeCell</Data></Cell>
+            <Cell ss:Index="1"><Data ss:Type="String">有效A1</Data></Cell>
+            <Cell ss:Index="64"><Data ss:Type="String">有效BL1</Data></Cell>
+            <Cell><Data ss:Type="String">越界列65</Data></Cell>
+          </Row>
+          <Row>
+            <Cell><Data ss:Type="String">顺序行2</Data></Cell>
+          </Row>
+          <Row ss:Index="1048576">
+            <Cell><Data ss:Type="String">最大行</Data></Cell>
+          </Row>
+          <Row>
+            <Cell><Data ss:Type="String">超限行</Data></Cell>
+          </Row>
+        </Table>
+      </Worksheet>
+    </Workbook>
+    """
+
+    let extractedXML = SpreadsheetExtractor.extract(Data(xmlXLS.utf8), filename: "overflow.xls")
+    #expect(extractedXML != nil)
+    #expect(extractedXML!.contains("[工作表: 边界XML]"))
+    #expect(extractedXML!.contains("行1: A=有效A1 | BL=有效BL1"))
+    #expect(extractedXML!.contains("行2: A=顺序行2"))
+    #expect(extractedXML!.contains("行1048576: A=最大行"))
+    #expect(!extractedXML!.contains("OverflowRow"))
+    #expect(!extractedXML!.contains("AfterOverflowRow"))
+    #expect(!extractedXML!.contains("ZeroRow"))
+    #expect(!extractedXML!.contains("NegativeRow"))
+    #expect(!extractedXML!.contains("OverflowCell"))
+    #expect(!extractedXML!.contains("AfterOverflowCell"))
+    #expect(!extractedXML!.contains("ZeroCell"))
+    #expect(!extractedXML!.contains("NegativeCell"))
+    #expect(!extractedXML!.contains("越界列65"))
+    #expect(!extractedXML!.contains("超限行"))
+}
+
 @Test func chatMessageRoundTripsFilesAndReplyParsesTransferJSONDirectly() throws {
     let sampleFile = ChatFile(filename: "课表.pdf", mimeType: "application/pdf", data: Data("%PDF-1.7 test".utf8))
     let sampleImage = ChatImage(data: Data([0x89, 0x50, 0x4E, 0x47]), mimeType: "image/png")
