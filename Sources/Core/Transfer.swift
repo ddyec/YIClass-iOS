@@ -92,6 +92,20 @@ public enum TimetableTransfer {
             warning: envelope.timeProfile == nil
                 ? "此文件未包含课节时间，将使用你在设置中保存的统一时间。旧版导出不包含自定义时间，无法从文件恢复。" : nil)
     }
+    public static func decodeAsync(_ data: Data, calendar: Calendar = .current) async throws -> ImportPreview {
+        try Task.checkCancellation()
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let preview = try Self.decode(data, calendar: calendar)
+            try Task.checkCancellation()
+            return preview
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
     private static func deduplicatedSchedules(_ schedules: [CourseSchedule]) -> [CourseSchedule] {
         guard schedules.count > 1 else { return schedules }
         var seen = Set<CourseSchedule>()
@@ -121,6 +135,20 @@ public enum TimetableTransfer {
                 showWeekend: table.showWeekend, holidays: table.holidays.map { isoStyle.format($0) }),
             timeProfile: profile, courses: table.courses.map(CourseTransfer.init))
         return try JSONCoding.encoder(prettyPrinted: prettyPrinted).encode(envelope)
+    }
+    public static func encodeAsync(table: Timetable, profile: TimeProfile, prettyPrinted: Bool = true) async throws -> Data {
+        try Task.checkCancellation()
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let data = try Self.encode(table: table, profile: profile, prettyPrinted: prettyPrinted)
+            try Task.checkCancellation()
+            return data
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
     /// Normal import always keeps the user's shared time profile.
     public static func applying(_ preview: ImportPreview, to data: AppData, adoptTimes: Bool = false) throws -> AppData {
