@@ -13,6 +13,74 @@ private actor ResponsiveProbeActor {
     }
 }
 
+private final class AsyncSignal: Sendable {
+    private struct Waiter: Sendable {
+        let continuation: CheckedContinuation<Bool, Never>
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private struct State: Sendable {
+        var available = 0
+        var waiters: [UUID: Waiter] = [:]
+    }
+
+    private let state = Mutex(State())
+
+    func signal() {
+        let waiter: Waiter? = state.withLock { state in
+            if let (id, entry) = state.waiters.first {
+                state.waiters.removeValue(forKey: id)
+                return entry
+            }
+            state.available += 1
+            return nil
+        }
+        waiter?.timeoutTask?.cancel()
+        waiter?.continuation.resume(returning: true)
+    }
+
+    func wait(timeout: Duration) async -> Bool {
+        let id = UUID()
+        return await withCheckedContinuation { continuation in
+            let immediate = state.withLock { state -> Bool in
+                if state.available > 0 {
+                    state.available -= 1
+                    return true
+                }
+                state.waiters[id] = Waiter(continuation: continuation)
+                return false
+            }
+            if immediate {
+                continuation.resume(returning: true)
+                return
+            }
+            let timeoutTask = Task.detached { [weak self] in
+                do {
+                    try await Task.sleep(for: timeout)
+                } catch {
+                    return
+                }
+                guard let self else { return }
+                let timedOut = self.state.withLock { state in
+                    state.waiters.removeValue(forKey: id)
+                }
+                timedOut?.continuation.resume(returning: false)
+            }
+            let shouldCancel = state.withLock { state -> Bool in
+                guard var entry = state.waiters[id] else {
+                    return true
+                }
+                entry.timeoutTask = timeoutTask
+                state.waiters[id] = entry
+                return false
+            }
+            if shouldCancel {
+                timeoutTask.cancel()
+            }
+        }
+    }
+}
+
 private final class LockedBox<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
@@ -201,7 +269,7 @@ private final class ConcurrencyTracker: @unchecked Sendable {
 
 @Test func blockedFileCoordinationCancelsHookAndDoesNotStarveCooperativePool() async throws {
     let workerCount = max(2, ProcessInfo.processInfo.activeProcessorCount)
-    let started = DispatchSemaphore(value: 0)
+    let started = AsyncSignal()
     let cancelHookCount = LockedBox(0)
     let releaseSemaphores = (0..<workerCount).map { _ in DispatchSemaphore(value: 0) }
     let probe = ResponsiveProbeActor()
@@ -227,7 +295,7 @@ private final class ConcurrencyTracker: @unchecked Sendable {
 
     // Wait until all N blocking reads are actively stalled on the dedicated queue.
     for _ in 0..<workerCount {
-        #expect(started.wait(timeout: .now() + .seconds(2)) == .success)
+        #expect(await started.wait(timeout: .seconds(2)))
     }
 
     // Verify Swift's cooperative pool remains responsive while all N reads are stalled.
@@ -258,7 +326,7 @@ private final class ConcurrencyTracker: @unchecked Sendable {
 }
 
 @Test func chunkedReadCancellationAbortsEarlyAndRunsCleanupHooks() async {
-    let firstChunkRead = DispatchSemaphore(value: 0)
+    let firstChunkRead = AsyncSignal()
     let allowNextChunk = DispatchSemaphore(value: 0)
     let state = LockedBox((chunksRead: 0, handleClosed: false, securityScopeStopped: false))
 
@@ -295,7 +363,7 @@ private final class ConcurrencyTracker: @unchecked Sendable {
         }
     }
 
-    #expect(firstChunkRead.wait(timeout: .now() + .seconds(2)) == .success)
+    #expect(await firstChunkRead.wait(timeout: .seconds(2)))
     let cancelStart = ContinuousClock.now
     task.cancel()
     allowNextChunk.signal()
@@ -403,15 +471,15 @@ private final class ConcurrencyTracker: @unchecked Sendable {
     }
 
     // 2. Mid-flight cancellation during decode skips re-encoding.
-    let decodeStarted = DispatchSemaphore(value: 0)
-    let decodeGate = DispatchSemaphore(value: 0)
+    let decodeStarted = AsyncSignal()
+    let decodeGate = AsyncSignal()
     let midStages = LockedBox((decoded: false, encoded: false))
     let midTask = Task {
         let worker = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             midStages.withLock { $0.decoded = true }
             decodeStarted.signal()
-            _ = decodeGate.wait(timeout: .now() + .seconds(2))
+            _ = await decodeGate.wait(timeout: .seconds(2))
             try Task.checkCancellation()
             midStages.withLock { $0.encoded = true }
             return Data([0xFF, 0xD8])
@@ -423,7 +491,7 @@ private final class ConcurrencyTracker: @unchecked Sendable {
         }
     }
 
-    #expect(decodeStarted.wait(timeout: .now() + .seconds(2)) == .success)
+    #expect(await decodeStarted.wait(timeout: .seconds(2)))
     midTask.cancel()
     decodeGate.signal()
 
