@@ -1,3 +1,5 @@
+import CoreGraphics
+import CoreText
 import Foundation
 import PDFKit
 import YIClassCore
@@ -46,3 +48,60 @@ let manifest: [String: Any] = ["scheduledCourseNames": Set(scheduled.map(\.name)
 let json = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted,.sortedKeys])
 print(String(decoding: json, as: UTF8.self))
 print("PASS: PDFKit extraction → column reconstruction → complete import preview → application → export/reload")
+
+func makeOffGridPage(characterCount: Int) -> PDFPage {
+    let data = NSMutableData()
+    var mediaBox = CGRect(x: 0, y: 0, width: 2000, height: 792)
+    guard let consumer = CGDataConsumer(data: data as CFMutableData),
+          let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+        fatalError("Failed to create PDF context for off-grid budget test")
+    }
+    context.beginPDFPage(nil)
+    let font = CTFontCreateWithName("Helvetica" as CFString, 10, nil)
+    let attrs = [kCTFontAttributeName: font] as CFDictionary
+    let lineLength = 100
+    var remaining = characterCount
+    var y: CGFloat = 760
+    while remaining > 0 {
+        let count = min(lineLength, remaining)
+        let text = String(repeating: "A", count: count)
+        if let attributed = CFAttributedStringCreate(nil, text as CFString, attrs) {
+            let line = CTLineCreateWithAttributedString(attributed)
+            context.textPosition = CGPoint(x: 1500, y: y)
+            CTLineDraw(line, context)
+        }
+        remaining -= count
+        y -= 12
+        if y < 20 { y = 760 }
+    }
+    context.endPDFPage()
+    context.closePDF()
+    guard let doc = PDFDocument(data: data as Data),
+          let page = doc.page(at: 0) else {
+        fatalError("Failed to load generated off-grid PDF page")
+    }
+    return page
+}
+
+guard let offGridDoc = PDFDocument(url: URL(fileURLWithPath: path)) else {
+    fatalError("Failed to reload PDF fixture for cumulative budget test")
+}
+while offGridDoc.pageCount > 1 {
+    offGridDoc.removePage(at: offGridDoc.pageCount - 1)
+}
+let offGridPage1 = makeOffGridPage(characterCount: 1_000)
+let offGridPage2 = makeOffGridPage(characterCount: 1_000)
+let page0Count = offGridDoc.page(at: 0)?.string?.count ?? 0
+let offGridPage1Count = offGridPage1.string?.count ?? 0
+let offGridPage2Count = offGridPage2.string?.count ?? 0
+precondition(page0Count > 0 && offGridPage1Count >= 1_000 && offGridPage2Count >= 1_000)
+offGridDoc.insert(offGridPage1, at: offGridDoc.pageCount)
+offGridDoc.insert(offGridPage2, at: offGridDoc.pageCount)
+let cumulativeLimit = max(page0Count, max(offGridPage1Count, offGridPage2Count)) + 100
+precondition(page0Count + offGridPage1Count + offGridPage2Count > cumulativeLimit)
+do {
+    _ = try PDFGridReader.read(offGridDoc, maxCharacters: cumulativeLimit)
+    fatalError("Expected PDFGridReader.read to throw AppFailure when cumulative multi-page off-grid characters exceed maxCharacters")
+} catch is AppFailure {
+    print("PASS: multi-page off-grid cumulative character budget enforced")
+}
