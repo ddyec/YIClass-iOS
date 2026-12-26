@@ -7,6 +7,7 @@ struct CourseDetailSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var reminders = LessonReminderManager.shared
     @State private var editing = false
+    @State private var cachedConflicts: [CourseConflict] = []
 
     let tableID: UUID
     let courseID: UUID
@@ -24,10 +25,8 @@ struct CourseDetailSheet: View {
         store.data.timetables.first(where: { $0.id == tableID })?.courses ?? store.table.courses
     }
 
-    private var courseConflicts: [CourseConflict] {
-        ScheduleEngine.conflicts(courses: currentTableCourses).filter {
-            $0.firstCourseID == course.id || $0.secondCourseID == course.id
-        }
+    private func recomputeConflicts() {
+        cachedConflicts = ScheduleEngine.conflicts(forCourseID: courseID, in: currentTableCourses)
     }
 
     private var accentColor: Color {
@@ -116,7 +115,7 @@ struct CourseDetailSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 heroCard
                 detailCard
-                if !courseConflicts.isEmpty {
+                if !cachedConflicts.isEmpty {
                     conflictCard
                 }
                 Button {
@@ -141,6 +140,10 @@ struct CourseDetailSheet: View {
         .sheet(isPresented: $editing) {
             CourseEditor(tableID: tableID, course: course)
         }
+        .onAppear { recomputeConflicts() }
+        .onChange(of: currentTableCourses) { _, _ in recomputeConflicts() }
+        .onChange(of: courseID) { _, _ in recomputeConflicts() }
+        .onChange(of: tableID) { _, _ in recomputeConflicts() }
         .onChange(of: currentTableCourses.contains(where: { $0.id == courseID })) { _, stillExists in
             if !stillExists { dismiss() }
         }
@@ -234,10 +237,10 @@ struct CourseDetailSheet: View {
 
     private var conflictCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("课程时间冲突（\(courseConflicts.count) 组）", systemImage: "exclamationmark.triangle.fill")
+            Label("课程时间冲突（\(cachedConflicts.count) 组）", systemImage: "exclamationmark.triangle.fill")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.orange)
-            ForEach(courseConflicts) { conflict in
+            ForEach(cachedConflicts) { conflict in
                 let otherName = conflict.firstCourseID == course.id ? conflict.secondCourseName : conflict.firstCourseName
                 VStack(alignment: .leading, spacing: 3) {
                     Text("与「\(otherName)」冲突")

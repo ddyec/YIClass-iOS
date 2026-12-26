@@ -83,7 +83,8 @@ public struct AssistantTodo: Codable, Sendable {
     public var scheduledStart: String?
     public var scheduledEnd: String?
     public func materialize(now: Date = Date(), table: Timetable? = nil, profile: TimeProfile? = nil,
-                            calendar: Calendar = .current) throws -> TodoItem {
+                            calendar: Calendar = .current,
+                            upcomingLessons: [UUID: UpcomingCourseLesson]? = nil) throws -> TodoItem {
         var date: Date?
         if let deadline {
             let formatter = ISO8601DateFormatter()
@@ -96,9 +97,15 @@ public struct AssistantTodo: Codable, Sendable {
         }
         var resolvedNotes = notes ?? ""
         if let nextCourseID {
-            guard let table, let profile,
-                  let lesson = AssistantUpcomingCourses.nextLessons(table: table, profile: profile, now: now, calendar: calendar)
-                    .first(where: { $0.courseID == nextCourseID }) else {
+            let lesson: UpcomingCourseLesson?
+            if let upcomingLessons {
+                lesson = upcomingLessons[nextCourseID]
+            } else if let table, let profile {
+                lesson = AssistantUpcomingCourses.nextLessonsByCourseID(table: table, profile: profile, now: now, calendar: calendar)[nextCourseID]
+            } else {
+                lesson = nil
+            }
+            guard let lesson else {
                 throw AppFailure("该课程没有可确定的下一次上课时间，请核对当前课表或补充截止日期。")
             }
             // The locally resolved class start is authoritative, even if AI supplied a different date.
