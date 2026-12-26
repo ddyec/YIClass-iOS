@@ -194,6 +194,7 @@ struct ImportReviewView: View {
     @State private var startDate = Date()
     @State private var adoptTimes = false
     @State private var issue: String?
+    @State private var cachedConflicts: [CourseConflict] = []
     var body: some View {
         NavigationStack {
             Form {
@@ -204,10 +205,9 @@ struct ImportReviewView: View {
                     LabeledContent("学期", value: "\(preview.table.totalWeeks) 周")
                     if let warning = preview.warning { Text(warning).font(.footnote).foregroundStyle(.secondary) }
                 }
-                let importConflicts = ScheduleEngine.conflicts(courses: preview.table.courses)
-                if !importConflicts.isEmpty {
-                    Section("课程冲突明细（\(importConflicts.count) 组）") {
-                        ForEach(importConflicts) { conflict in
+                if !cachedConflicts.isEmpty {
+                    Section("课程冲突明细（\(cachedConflicts.count) 组）") {
+                        ForEach(cachedConflicts) { conflict in
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(conflict.title).font(.subheadline.weight(.medium)).foregroundStyle(.orange)
                                 Text(conflict.detail).font(.caption).foregroundStyle(.secondary)
@@ -239,7 +239,14 @@ struct ImportReviewView: View {
                 Button("好", role: .cancel) { issue = nil }
             } message: { Text(issue ?? "") }
             .navigationTitle("确认导入").navigationBarTitleDisplayMode(.inline)
-            .onAppear { importName = preview.table.name; startDate = preview.table.startDate }
+            .onAppear {
+                importName = preview.table.name
+                startDate = preview.table.startDate
+                cachedConflicts = ScheduleEngine.conflicts(courses: preview.table.courses)
+            }
+            .onChange(of: preview.table.courses) { _, courses in
+                cachedConflicts = ScheduleEngine.conflicts(courses: courses)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

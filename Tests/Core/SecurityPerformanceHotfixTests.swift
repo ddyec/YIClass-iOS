@@ -129,6 +129,100 @@ import Testing
     #expect(conflicts[0].secondCourseName == "冲突课程")
 }
 
+@Test func scopedCourseConflictsMatchFullScanParity() throws {
+    let courseA = Course(name: "高等数学", schedules: [
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [1, 2]),
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [3, 4]),
+        CourseSchedule(weekday: 3, periods: [3, 4], weekPattern: [1, 3, 5])
+    ])
+    let courseB = Course(name: "大学物理", schedules: [
+        CourseSchedule(weekday: 1, periods: [1, 2], weekPattern: [2, 3, 5])
+    ])
+    let courseC = Course(name: "线性代数", schedules: [
+        CourseSchedule(weekday: 3, periods: [4, 5], weekPattern: [3, 5])
+    ])
+    let courseD = Course(name: "体育", schedules: [
+        CourseSchedule(weekday: 5, periods: [7, 8], weekPattern: Array(1...16))
+    ])
+    let emptyCourse = Course(name: "未排课", schedules: [])
+
+    let courses = [courseA, courseB, courseC, courseD, emptyCourse]
+    let fullConflicts = ScheduleEngine.conflicts(courses: courses)
+
+    for course in courses {
+        let expected = fullConflicts.filter { $0.firstCourseID == course.id || $0.secondCourseID == course.id }
+        let actual = ScheduleEngine.conflicts(forCourseID: course.id, in: courses)
+        #expect(actual == expected)
+    }
+
+    // Zero-conflict course
+    #expect(ScheduleEngine.conflicts(forCourseID: courseD.id, in: courses).isEmpty)
+    // Empty schedules course
+    #expect(ScheduleEngine.conflicts(forCourseID: emptyCourse.id, in: courses).isEmpty)
+    // Missing course ID
+    #expect(ScheduleEngine.conflicts(forCourseID: UUID(), in: courses).isEmpty)
+    // Multi-conflict + split-week merging verification on courseA (first index) and courseC (later index)
+    let aConflicts = ScheduleEngine.conflicts(forCourseID: courseA.id, in: courses)
+    #expect(aConflicts.count == 2)
+    #expect(aConflicts[0].firstCourseID == courseA.id)
+    #expect(aConflicts[0].secondCourseID == courseB.id)
+    #expect(aConflicts[0].detail == "周一 第1-2节（第2-3周）")
+    #expect(aConflicts[1].firstCourseID == courseA.id)
+    #expect(aConflicts[1].secondCourseID == courseC.id)
+    #expect(aConflicts[1].detail == "周三 第4节（第3,5周）")
+
+    // Verify middle-position target preserves (left, right) ordering (both firstCourseID and secondCourseID roles)
+    let reordered = [courseB, courseA, courseC, courseD]
+    let reorderedFull = ScheduleEngine.conflicts(courses: reordered)
+    let reorderedA = ScheduleEngine.conflicts(forCourseID: courseA.id, in: reordered)
+    #expect(reorderedA == reorderedFull.filter { $0.firstCourseID == courseA.id || $0.secondCourseID == courseA.id })
+    #expect(reorderedA.count == 2)
+    #expect(reorderedA[0].firstCourseID == courseB.id)
+    #expect(reorderedA[0].secondCourseID == courseA.id)
+    #expect(reorderedA[1].firstCourseID == courseA.id)
+    #expect(reorderedA[1].secondCourseID == courseC.id)
+}
+
+@Test func scopedCourseConflictsBenchmark200Courses16Weeks() throws {
+    let allWeeks = Array(1...16)
+    let oddWeeks = Array(stride(from: 1, through: 15, by: 2))
+    let evenWeeks = Array(stride(from: 2, through: 16, by: 2))
+    var courses: [Course] = []
+    courses.reserveCapacity(200)
+    for i in 0..<200 {
+        let day = (i % 7) + 1
+        let startPeriod = ((i / 7) % 5) * 2 + 1
+        let weeks = (i % 3 == 0) ? allWeeks : (i % 3 == 1 ? oddWeeks : evenWeeks)
+        courses.append(Course(
+            name: "课程\(i)",
+            schedules: [CourseSchedule(weekday: day, periods: [startPeriod, startPeriod + 1], weekPattern: weeks)]
+        ))
+    }
+
+    let targetID = courses[100].id
+    let expected = ScheduleEngine.conflicts(courses: courses).filter {
+        $0.firstCourseID == targetID || $0.secondCourseID == targetID
+    }
+    let scoped = ScheduleEngine.conflicts(forCourseID: targetID, in: courses)
+    #expect(scoped == expected)
+    #expect(!scoped.isEmpty)
+
+    let clock = ContinuousClock()
+    let baselineDuration = clock.measure {
+        for _ in 0..<3 {
+            let filtered = ScheduleEngine.conflicts(courses: courses).filter {
+                $0.firstCourseID == targetID || $0.secondCourseID == targetID
+            }
+            #expect(filtered.count == expected.count)
+        }
+    }
+    let scopedDuration = clock.measure {
+        let result = ScheduleEngine.conflicts(forCourseID: targetID, in: courses)
+        #expect(result.count == expected.count)
+    }
+    #expect(scopedDuration < baselineDuration)
+}
+
 @Test func pdfImporterCapsSizeAndAvoidsReDoS() throws {
     let hugeColumns = Array(repeating: String(repeating: "a", count: 40_000), count: 7)
     let hugeDoc = PDFGridDocument(columns: hugeColumns, otherCourses: "")
