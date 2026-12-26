@@ -21,7 +21,7 @@ case "${1:-}" in
     codesign --force --sign - --entitlements "$WIDGET_BUNDLE/AppGroup.entitlements" --generate-entitlement-der "$WIDGET_BUNDLE"
     codesign --force --sign - --entitlements "$APP_BUNDLE/AppGroup.entitlements" --generate-entitlement-der "$APP_BUNDLE"
     codesign --verify --deep --strict "$APP_BUNDLE"
-    PACKAGE_SUFFIX="${YICLASS_PACKAGE_SUFFIX:-PASHF}"
+    PACKAGE_SUFFIX="${YICLASS_PACKAGE_SUFFIX:-HF}"
     APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Info.plist")
     VERSION_LABEL="${APP_VERSION}${PACKAGE_SUFFIX:+-$PACKAGE_SUFFIX}"
     IPA_NAME="YIClass-${VERSION_LABEL}.ipa"
