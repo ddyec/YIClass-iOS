@@ -23,6 +23,9 @@ public struct DayAgendaDocument: Codable, Equatable, Sendable {
     public var placements: [TodoPlacement]
     public init(todos: [TodoItem] = [], placements: [TodoPlacement] = []) { self.todos = todos; self.placements = placements }
     public func placement(for id: UUID) -> TodoPlacement? { placements.first { $0.todoID == id } }
+    public func placementsByTodoID() -> [UUID: TodoPlacement] {
+        Dictionary(placements.map { ($0.todoID, $0) }, uniquingKeysWith: { first, _ in first })
+    }
     public func validate() throws {
         guard schemaVersion == 1, revision >= 0, revision < 1_000_000_000 else { throw AppFailure("日程文件版本不受支持。") }
         guard Set(todos.map(\.id)).count == todos.count, Set(placements.map(\.todoID)).count == placements.count else { throw AppFailure("日程中存在重复的待办标识或时间安排。") }
@@ -95,8 +98,11 @@ public enum DayAgendaEngine {
         }
         return result.sorted { $0.startMinute == $1.startMinute ? $0.id < $1.id : $0.startMinute < $1.startMinute }
     }
+    public static func deadlines(fromRanked ranked: [TodoItem], on date: Date, calendar: Calendar = .current) -> [TodoItem] {
+        ranked.filter { $0.deadline.map { calendar.isDate($0, inSameDayAs: date) } ?? false }
+    }
     public static func deadlines(_ todos: [TodoItem], on date: Date, calendar: Calendar = .current) -> [TodoItem] {
-        TodoItem.ranked(todos, on: date, calendar: calendar).filter { $0.deadline.map { calendar.isDate($0, inSameDayAs: date) } ?? false }
+        deadlines(fromRanked: TodoItem.ranked(todos, on: date, calendar: calendar), on: date, calendar: calendar)
     }
     /// Allocate lanes per overlap cluster. Minimum visible card height is included
     /// so a short task cannot cover the card that follows it.

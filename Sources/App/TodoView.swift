@@ -14,6 +14,7 @@ struct TodoView: View {
                 TimelineView(.everyMinute) { context in
                     let reference = Calendar.current.isDateInToday(day) ? context.date : Calendar.current.startOfDay(for: day)
                     let items = TodoItem.ranked(store.data.todos, on: reference)
+                    let placementsByTodoID = store.agenda.placementsByTodoID()
                     VStack(spacing: 12) {
                         HStack {
                             Text("待办").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
@@ -40,11 +41,11 @@ struct TodoView: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 if let issue = store.agendaIssue { AgendaRecoveryPanel(issue: issue) }
                                 TodoPendingSection(count: items.count, add: { editing = TodoItem(title: "") }) {
-                                    ForEach(items) { item in card(item, reference: reference) }
+                                    ForEach(items) { item in card(item, reference: reference, placement: placementsByTodoID[item.id]) }
                                 }
                                 let completed = store.data.todos.filter { $0.completedAt != nil }.sorted { ($0.completedAt ?? .distantPast) > ($1.completedAt ?? .distantPast) }
                                 DisclosureGroup(isExpanded: $showCompleted) {
-                                    ForEach(completed) { item in card(item, reference: reference) }
+                                    ForEach(completed) { item in card(item, reference: reference, placement: placementsByTodoID[item.id]) }
                                     if completed.isEmpty { Text("暂无已完成事项").font(.caption).foregroundStyle(.secondary).padding(.top, 8) }
                                 } label: { Text("已完成 · \(completed.count)").font(.subheadline.weight(.medium)).foregroundStyle(.secondary) }
                                 .padding(.top, 8)
@@ -74,8 +75,8 @@ struct TodoView: View {
         }
     }
     private func move(_ offset: Int) { day = Calendar.current.date(byAdding: .day, value: offset, to: day) ?? day }
-    private func card(_ item: TodoItem, reference: Date) -> some View {
-        TodoTaskCard(item: item, reference: reference, placement: store.agenda.placement(for: item.id), complete: {
+    private func card(_ item: TodoItem, reference: Date, placement: TodoPlacement?) -> some View {
+        TodoTaskCard(item: item, reference: reference, placement: placement, complete: {
             var changed = item; changed.completedAt = item.completedAt == nil ? Date() : nil
             store.perform { try store.saveTodo(changed) }
         }, edit: { editing = item })

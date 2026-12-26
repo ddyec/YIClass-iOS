@@ -12,6 +12,8 @@ struct DayTimelineView: View {
         TimelineView(.everyMinute) { context in
             let reference = Calendar.current.isDate(date, inSameDayAs: context.date) ? context.date : date
             let items = DayAgendaEngine.items(data: store.data, agenda: store.agenda, on: reference)
+            let rankedTodos = TodoItem.ranked(store.data.todos, on: reference)
+            let placementsByTodoID = store.agenda.placementsByTodoID()
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
@@ -25,7 +27,7 @@ struct DayTimelineView: View {
                                 editing = TodoItem(title: "")
                             }.font(.subheadline)
                         }.id("agenda-top")
-                        let deadlines = DayAgendaEngine.deadlines(store.data.todos, on: date)
+                        let deadlines = DayAgendaEngine.deadlines(fromRanked: rankedTodos, on: date)
                         if !deadlines.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 Label("当天截止", systemImage: "flag").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -41,7 +43,7 @@ struct DayTimelineView: View {
                                 }
                             }.padding(12).background(.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
                         }
-                        let inbox = TodoItem.ranked(store.data.todos, on: reference).filter { $0.deadline == nil && store.agenda.placement(for: $0.id) == nil }
+                        let inbox = rankedTodos.filter { $0.deadline == nil && placementsByTodoID[$0.id] == nil }
                         if !inbox.isEmpty {
                             DisclosureGroup {
                                 ForEach(inbox) { todo in
