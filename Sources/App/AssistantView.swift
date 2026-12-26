@@ -40,6 +40,7 @@ struct AssistantView: View {
     @State private var messages: [ChatMessage] = []
     @State private var modelHistory: [ChatMessage] = []
     @State private var conversationHasUntrustedAttachment = false
+    @State private var inFlightPreviousConversationTaint: Bool?
     @State private var pendingReply: PendingAssistantReply?
     @State private var agendaSnapshot = DayAgendaDocument()
     @State private var selections: [String: String] = [:]
@@ -531,6 +532,7 @@ struct AssistantView: View {
             currentSubmissionHasAttachment: submissionHasUntrustedAttachment
         )
         conversationHasUntrustedAttachment = effectiveUntrustedAttachment
+        inFlightPreviousConversationTaint = previousConversationTaint
         let submission = AssistantSubmission(
             text: text,
             images: images,
@@ -638,11 +640,18 @@ struct AssistantView: View {
                     )
                 }
             }
-            if token == requestID { busy = false; requestTask = nil; persistConversation() }
+            if token == requestID {
+                busy = false
+                requestTask = nil
+                inFlightPreviousConversationTaint = nil
+                persistConversation()
+            }
         }
     }
     private func cancel() {
         requestID = UUID(); requestTask?.cancel(); requestTask = nil
+        let rollbackTaint = inFlightPreviousConversationTaint
+        inFlightPreviousConversationTaint = nil
         if busy, modelHistory.last?.role == "user" {
             let canceled = modelHistory.removeLast()
             if messages.last?.role == "user" {
@@ -652,6 +661,11 @@ struct AssistantView: View {
             }
             if modelHistory.isEmpty {
                 conversationHasUntrustedAttachment = false
+            } else {
+                conversationHasUntrustedAttachment = AssistantSafetyPolicy.conversationHasUntrustedAttachment(
+                    history: modelHistory,
+                    persistedFlag: rollbackTaint ?? conversationHasUntrustedAttachment
+                )
             }
         }
         busy = false
