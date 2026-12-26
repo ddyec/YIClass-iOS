@@ -879,11 +879,26 @@ private func makeZip(entries: [(name: String, content: Data, compress: Bool)]) -
     #expect(SpreadsheetExtractor.decodeTextPrefix(utf16Slice, maxBytes: 6) == "课表")
     #expect(SpreadsheetExtractor.decodeTextPrefix(utf16Slice, maxBytes: 100) == "课表测试")
 
-    // BOM-less UTF-16 behaves identically for <= maxBytes and > maxBytes
-    let bomlessUTF16 = String(repeating: "课表", count: 20).data(using: .utf16LittleEndian)!
+    // BOM-less UTF-16 (using U+FF0C whose 0xFF byte is invalid in both UTF-8 and GB18030)
+    // behaves identically (returns nil) for both <= maxBytes and > maxBytes.
+    let bomlessUTF16 = String(repeating: "课表，", count: 20).data(using: .utf16LittleEndian)!
     let smallResult = SpreadsheetExtractor.decodeTextPrefix(bomlessUTF16, maxBytes: bomlessUTF16.count + 16)
     let truncatedResult = SpreadsheetExtractor.decodeTextPrefix(bomlessUTF16, maxBytes: 16)
-    #expect((smallResult == nil) == (truncatedResult == nil))
+    #expect(smallResult == nil)
+    #expect(truncatedResult == nil)
+
+    #if canImport(CoreFoundation)
+    let gb18030 = String.Encoding(
+        rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        )
+    )
+    if let gbkData = "高等数学课表".data(using: gb18030) {
+        // Each GBK Hanzi is 2 bytes; cutting at 5 bytes must trim the trailing incomplete byte to "高等".
+        #expect(SpreadsheetExtractor.decodeTextPrefix(gbkData, maxBytes: 5) == "高等")
+        #expect(SpreadsheetExtractor.decodeTextPrefix(gbkData, maxBytes: 64) == "高等数学课表")
+    }
+    #endif
 
     // Invalid binary payload returns nil for both <= maxBytes and > maxBytes, including non-zero startIndex slices
     let binary = Data([0x80, 0xFF, 0xFE, 0x00, 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
