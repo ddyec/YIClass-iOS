@@ -37,3 +37,39 @@ import Testing
     #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .missingOrZero) == ImageAttachmentBounds.fallbackMaxPixelSize)
     #expect(ImageAttachmentBounds.conversionMaxPixelSize(for: .exceedsLimit) == nil)
 }
+
+@Test func byteCountValidationRejectsEmptyAndOversizedPayloads() {
+    #expect(ImageAttachmentBounds.isValidByteCount(0) == false)
+    #expect(ImageAttachmentBounds.isValidByteCount(-1) == false)
+    #expect(ImageAttachmentBounds.isValidByteCount(1) == true)
+    #expect(ImageAttachmentBounds.isValidByteCount(ImageAttachmentBounds.maxByteCount) == true)
+    #expect(ImageAttachmentBounds.isValidByteCount(ImageAttachmentBounds.maxByteCount + 1) == false)
+}
+
+@Test func thumbnailMaxPixelSizeEnforcesByteCountAndDimensionBounds() {
+    let validBytes = 1024
+    #expect(ImageAttachmentBounds.thumbnailMaxPixelSize(for: .valid(width: 1290, height: 2796), requestedMaxPixelSize: 480, byteCount: validBytes) == 480)
+    #expect(ImageAttachmentBounds.thumbnailMaxPixelSize(for: .valid(width: 1290, height: 2796), requestedMaxPixelSize: 16, byteCount: validBytes) == 32)
+    #expect(ImageAttachmentBounds.thumbnailMaxPixelSize(for: .valid(width: 1290, height: 2796), requestedMaxPixelSize: 50_000, byteCount: validBytes) == ImageAttachmentBounds.maxPixelDimension)
+    #expect(ImageAttachmentBounds.thumbnailMaxPixelSize(for: .missingOrZero, requestedMaxPixelSize: 4000, byteCount: validBytes) == ImageAttachmentBounds.fallbackMaxPixelSize)
+    #expect(ImageAttachmentBounds.thumbnailMaxPixelSize(for: .exceedsLimit, requestedMaxPixelSize: 240, byteCount: validBytes) == nil)
+    #expect(ImageAttachmentBounds.thumbnailMaxPixelSize(for: .valid(width: 100, height: 100), requestedMaxPixelSize: 240, byteCount: 0) == nil)
+    #expect(ImageAttachmentBounds.thumbnailMaxPixelSize(for: .valid(width: 100, height: 100), requestedMaxPixelSize: 240, byteCount: ImageAttachmentBounds.maxByteCount + 1) == nil)
+
+    let wideValidation = ImageAttachmentBounds.validateDimensions(width: 16_385, height: 100)
+    #expect(ImageAttachmentBounds.thumbnailMaxPixelSize(for: wideValidation, requestedMaxPixelSize: 240, byteCount: validBytes) == nil)
+    let highPixelValidation = ImageAttachmentBounds.validateDimensions(width: 10_000, height: 10_000)
+    #expect(ImageAttachmentBounds.thumbnailMaxPixelSize(for: highPixelValidation, requestedMaxPixelSize: 240, byteCount: validBytes) == nil)
+}
+
+@Test func rawFileFallbackBlocksImagesIncludingGenericOrMissingUTTypes() {
+    // Declared image UTType, image filename extension, or ImageIO-recognized image bytes must never slip into raw file fallback.
+    #expect(ImageAttachmentBounds.shouldAllowRawFileFallback(isPDF: false, conformsToImageType: true, hasImageFileExtension: false, recognizedAsImageData: false) == false)
+    #expect(ImageAttachmentBounds.shouldAllowRawFileFallback(isPDF: false, conformsToImageType: false, hasImageFileExtension: true, recognizedAsImageData: false) == false)
+    #expect(ImageAttachmentBounds.shouldAllowRawFileFallback(isPDF: false, conformsToImageType: false, hasImageFileExtension: false, recognizedAsImageData: true) == false)
+
+    // PDFs and non-image documents (spreadsheets, text, office files) continue to allow direct-to-AI fallback.
+    #expect(ImageAttachmentBounds.shouldAllowRawFileFallback(isPDF: true, conformsToImageType: false, hasImageFileExtension: false, recognizedAsImageData: false) == true)
+    #expect(ImageAttachmentBounds.shouldAllowRawFileFallback(isPDF: true, conformsToImageType: false, hasImageFileExtension: false, recognizedAsImageData: true) == true)
+    #expect(ImageAttachmentBounds.shouldAllowRawFileFallback(isPDF: false, conformsToImageType: false, hasImageFileExtension: false, recognizedAsImageData: false) == true)
+}

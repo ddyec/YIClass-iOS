@@ -46,7 +46,7 @@ enum ImportSource {
         }
 
         // 2. Images
-        if type?.conforms(to: .image) == true {
+        if isImage(data: data, type: type, filename: filename) {
             async let attachmentTask = ImageAttachment.read(data)
             async let recognizedTextTask: String = {
                 if allowDirectAIFallback {
@@ -144,7 +144,7 @@ enum ImportSource {
         type: UTType?,
         filename: String,
         preferRawFile: Bool
-    ) -> ImportPayload {
+    ) throws -> ImportPayload {
         if isPDF(data: data, type: type, filename: filename) {
             return buildPDFDirectAIFallback(
                 data: data,
@@ -154,10 +154,11 @@ enum ImportSource {
                 reason: "本地 PDF 解析超时或未识别出完整结构"
             )
         }
-        if type?.conforms(to: .image) == true {
+        if isImage(data: data, type: type, filename: filename) {
+            let sanitized = try ImageAttachment.readSynchronously(data)
             return ImportPayload(
                 text: "",
-                images: [ChatImage(data: data, mimeType: mimeType(for: type, filename: filename, defaultMIME: "image/jpeg"))],
+                images: [sanitized],
                 autoDeliverToAI: true,
                 fallbackReason: "本地图片解析未完成"
             )
@@ -172,6 +173,23 @@ enum ImportSource {
             filename: filename,
             auxiliaryText: auxiliaryText,
             reason: "本地解析未完成，已直接交付原文件"
+        )
+    }
+
+    static func isImage(data: Data, type: UTType?, filename: String) -> Bool {
+        let pdf = isPDF(data: data, type: type, filename: filename)
+        if pdf { return false }
+        let conformsToImageType = type?.conforms(to: .image) == true
+        let ext = (filename as NSString).pathExtension
+        let hasImageFileExtension = !ext.isEmpty && UTType(filenameExtension: ext)?.conforms(to: .image) == true
+        let recognizedAsImageData = (conformsToImageType || hasImageFileExtension)
+            ? false
+            : ImageAttachment.isRecognizedImageData(data)
+        return !ImageAttachmentBounds.shouldAllowRawFileFallback(
+            isPDF: false,
+            conformsToImageType: conformsToImageType,
+            hasImageFileExtension: hasImageFileExtension,
+            recognizedAsImageData: recognizedAsImageData
         )
     }
 

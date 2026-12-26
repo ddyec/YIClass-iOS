@@ -354,16 +354,24 @@ struct AssistantView: View {
             guard token == importID else { return }
             let loadedFile = activeImportFile
             cancelImport()
+            let timeoutToken = importID
             if allowFallback, let loadedFile {
-                let fallback = await Task.detached(priority: .userInitiated) {
-                    ImportSource.rawFallbackPayload(
-                        data: loadedFile.data,
-                        type: loadedFile.type,
-                        filename: filename,
-                        preferRawFile: rawFile
-                    )
-                }.value
-                deliverDirectlyToAI(fallback, filename: filename)
+                do {
+                    let fallback = try await Task.detached(priority: .userInitiated) {
+                        try ImportSource.rawFallbackPayload(
+                            data: loadedFile.data,
+                            type: loadedFile.type,
+                            filename: filename,
+                            preferRawFile: rawFile
+                        )
+                    }.value
+                    guard timeoutToken == importID else { return }
+                    deliverDirectlyToAI(fallback, filename: filename)
+                } catch is CancellationError { }
+                catch {
+                    guard timeoutToken == importID else { return }
+                    localError = error.localizedDescription
+                }
             } else {
                 localError = "读取或解析超时。请将文件下载到‘我的 iPhone’后重试，或改用课表表格/截图。"
             }
@@ -414,19 +422,30 @@ struct AssistantView: View {
             } catch is CancellationError { }
             catch {
                 if token == importID {
-                    if allowFallback, let loadedFile = activeImportFile {
+                    if allowFallback,
+                       let loadedFile = activeImportFile,
+                       !ImportSource.isImage(data: loadedFile.data, type: loadedFile.type, filename: filename) {
                         reading = false; importTask = nil; activeImportFile = nil
                         importTimeout?.cancel(); importTimeout = nil
-                        let fallback = await Task.detached(priority: .userInitiated) {
-                            ImportSource.rawFallbackPayload(
-                                data: loadedFile.data,
-                                type: loadedFile.type,
-                                filename: filename,
-                                preferRawFile: rawFile
-                            )
-                        }.value
-                        deliverDirectlyToAI(fallback, filename: filename)
-                        return
+                        do {
+                            let fallback = try await Task.detached(priority: .userInitiated) {
+                                try ImportSource.rawFallbackPayload(
+                                    data: loadedFile.data,
+                                    type: loadedFile.type,
+                                    filename: filename,
+                                    preferRawFile: rawFile
+                                )
+                            }.value
+                            guard token == importID else { return }
+                            deliverDirectlyToAI(fallback, filename: filename)
+                            return
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            guard token == importID else { return }
+                            localError = error.localizedDescription
+                            return
+                        }
                     }
                     localError = error.localizedDescription
                 }
