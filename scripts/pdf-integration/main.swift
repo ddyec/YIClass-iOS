@@ -51,7 +51,7 @@ print("PASS: PDFKit extraction → column reconstruction → complete import pre
 
 func makeOffGridPage(characterCount: Int) -> PDFPage {
     let data = NSMutableData()
-    var mediaBox = CGRect(x: 0, y: 0, width: 2000, height: 792)
+    var mediaBox = CGRect(x: 0, y: 0, width: 2400, height: 792)
     guard let consumer = CGDataConsumer(data: data as CFMutableData),
           let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
         fatalError("Failed to create PDF context for off-grid budget test")
