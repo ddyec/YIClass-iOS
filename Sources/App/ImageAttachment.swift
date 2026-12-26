@@ -31,13 +31,16 @@ enum ImageAttachment {
     ]
 
     static func read(_ data: Data) async throws -> ChatImage {
-        try await Task.detached(priority: .userInitiated) {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             guard !data.isEmpty,
                   data.count <= ImageAttachmentBounds.maxByteCount,
                   let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
                   let identifier = CGImageSourceGetType(source) else {
                 throw AppFailure("无法读取图片，请选择 20 MB 以下的图片。")
             }
+            try Task.checkCancellation()
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
             let declaredWidth = pixelDimension(from: properties?[kCGImagePropertyPixelWidth as String])
             let declaredHeight = pixelDimension(from: properties?[kCGImagePropertyPixelHeight as String])
@@ -59,8 +62,10 @@ enum ImageAttachment {
                orientation == 1,
                !hasSensitiveMetadata(in: properties ?? [:]),
                let mime = passThroughFormats.first(where: { type?.conforms(to: $0.0) == true })?.1 {
+                try Task.checkCancellation()
                 return ChatImage(data: data, mimeType: mime)
             }
+            try Task.checkCancellation()
             guard let image = decodeOrientedImage(
                 from: source,
                 validation: validation,
@@ -71,9 +76,11 @@ enum ImageAttachment {
             }
             // Re-encode without EXIF, GPS, TIFF, IPTC, or camera maker metadata
             // while keeping validated pixel resolution and baked-in visual orientation.
+            try Task.checkCancellation()
             if type?.conforms(to: .jpeg) == true {
                 var producedOutput = false
                 for quality in [CGFloat(0.92), CGFloat(0.85)] {
+                    try Task.checkCancellation()
                     if let encoded = encodeStripped(image, as: .jpeg, quality: quality) {
                         producedOutput = true
                         if encoded.count <= ImageAttachmentBounds.maxByteCount {
@@ -83,6 +90,7 @@ enum ImageAttachment {
                 }
                 throw AppFailure(producedOutput ? "转换后的图片超过 20 MB，请使用 JPEG 或 PNG。" : "图片格式无法转换，请使用 JPEG 或 PNG。")
             }
+            try Task.checkCancellation()
             guard let encoded = encodeStripped(image, as: .png) else {
                 throw AppFailure("图片格式无法转换，请使用 JPEG 或 PNG。")
             }
@@ -90,7 +98,12 @@ enum ImageAttachment {
                 throw AppFailure("转换后的图片超过 20 MB，请使用 JPEG 或 PNG。")
             }
             return ChatImage(data: encoded, mimeType: "image/png")
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private static func pixelDimension(from value: Any?) -> Int? {

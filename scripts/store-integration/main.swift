@@ -226,6 +226,28 @@ import UniformTypeIdentifiers
                 let outHeight = (props[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue
                 precondition(outWidth == 8 && outHeight == 16, "Orientation 6 should bake 16x8 into 8x16, got \(String(describing: outWidth))x\(String(describing: outHeight))")
                 print("PASS: JPEG GPS, EXIF, TIFF, IPTC metadata are stripped and orientation is baked before upload")
+
+                // Verify pre-cancelled ImageAttachment.read and DocumentFileReader.read throw CancellationError
+                let cancelledImageTask = Task {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    return try await ImageAttachment.read(jpegOut as Data)
+                }
+                cancelledImageTask.cancel()
+                do {
+                    _ = try await cancelledImageTask.value
+                    fatalError("Pre-cancelled ImageAttachment.read should throw CancellationError")
+                } catch is CancellationError { }
+
+                let cancelledDocTask = Task {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    return try await DocumentFileReader.read(providerCopy, maximumBytes: 20_000_000)
+                }
+                cancelledDocTask.cancel()
+                do {
+                    _ = try await cancelledDocTask.value
+                    fatalError("Pre-cancelled DocumentFileReader.read should throw CancellationError")
+                } catch is CancellationError { }
+                print("PASS: pre-cancelled ImageAttachment.read and DocumentFileReader.read throw CancellationError")
             }
         }
         // Verify legacy oversized-metadata library loads and saves without breaking existing users (PR #23)

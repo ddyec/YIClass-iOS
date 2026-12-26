@@ -32,6 +32,8 @@ struct SettingsView: View {
     @State private var importingAgenda = false
     @State private var agendaSelection: AgendaImportSelection?
     @State private var reading = false
+    @State private var importTask: Task<Void, Never>?
+    @State private var importID = UUID()
     @State private var aiImport = false
     @State private var exporting = false
     @State private var document = JSONDocument(data: Data())
@@ -102,18 +104,7 @@ struct SettingsView: View {
             .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
             .background {
                 DocumentImportPicker(isPresented: $importingAgenda, contentTypes: [.json]) { url in
-                    guard let url else { return }
-                    let expected = store.agenda
-                    reading = true
-                    Task {
-                        defer { reading = false }
-                        do {
-                            let file = try await DocumentFileReader.read(url, maximumBytes: 5_000_000)
-                            let document = try JSONCoding.decode(DayAgendaDocument.self, from: file.data)
-                            try document.validate()
-                            agendaSelection = AgendaImportSelection(document: document, expected: expected)
-                        } catch { store.error = "日程导入失败：" + error.localizedDescription }
-                    }
+                    if let url { importAgendaFile(url) }
                 }.frame(width: 0, height: 0)
             }
             .sheet(item: $agendaSelection) { selection in
@@ -148,6 +139,7 @@ struct SettingsView: View {
             .confirmationDialog("删除“\(store.table.name)”？", isPresented: $deleting, titleVisibility: .visible) {
                 Button("删除课表", role: .destructive) { store.perform { try store.deleteTable(store.table.id) } }
             }
+            .onDisappear { cancelImport() }
         }
     }
     private var widgetSettings: some View {
@@ -173,14 +165,65 @@ struct SettingsView: View {
         }
     }
 
-    private func importChosenFile(_ url: URL) {
+    private func cancelImport() {
+        importID = UUID()
+        importTask?.cancel()
+        importTask = nil
+        reading = false
+    }
+
+    private func importAgendaFile(_ url: URL) {
+        cancelImport()
+        let token = UUID()
+        importID = token
+        let expected = store.agenda
         reading = true
-        Task {
+        importTask = Task {
+            defer {
+                if token == importID {
+                    reading = false
+                    importTask = nil
+                }
+            }
+            do {
+                let file = try await DocumentFileReader.read(url, maximumBytes: 5_000_000)
+                try Task.checkCancellation()
+                guard token == importID else { return }
+                let document = try JSONCoding.decode(DayAgendaDocument.self, from: file.data)
+                try document.validate()
+                agendaSelection = AgendaImportSelection(document: document, expected: expected)
+            } catch is CancellationError { }
+            catch {
+                if token == importID {
+                    store.error = "日程导入失败：" + error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func importChosenFile(_ url: URL) {
+        cancelImport()
+        let token = UUID()
+        importID = token
+        reading = true
+        importTask = Task {
+            defer {
+                if token == importID {
+                    reading = false
+                    importTask = nil
+                }
+            }
             do {
                 let file = try await DocumentFileReader.read(url, maximumBytes: 10_000_000)
+                try Task.checkCancellation()
+                guard token == importID else { return }
                 selection = ImportSelection(preview: try TimetableTransfer.decode(file.data))
-            } catch { store.error = error.localizedDescription }
-            reading = false
+            } catch is CancellationError { }
+            catch {
+                if token == importID {
+                    store.error = error.localizedDescription
+                }
+            }
         }
     }
 
